@@ -1,6 +1,7 @@
 import type { SiteOptions } from '@/lib/options';
 import { isRequestHttps, timeSafeEqual, validateAuthToken, getAuthCookies } from '@/lib/auth';
-import type { Database } from '@/db';
+import { getDb } from '@/db';
+import { env } from 'cloudflare:workers';
 import { safeAdminRedirectUrl } from '@/lib/admin-auth';
 import type { I18n, I18nMessage } from '@/lib/i18n';
 import { normalizeI18nMessage, resolveI18nMessage } from '@/lib/i18n';
@@ -137,9 +138,9 @@ export function clearAdminFlash(request: Request): string {
   return setCookie('', request, 0);
 }
 
-export async function getAdminUserForFlash(request: Request, db: Database, options: SiteOptions): Promise<number | null> {
+export async function getAdminUserForFlash(request: Request, options: SiteOptions): Promise<number | null> {
   const { token } = getAuthCookies(request.headers.get('cookie'));
   if (!token || !options.secret) return null;
-  const auth = await validateAuthToken(token, options.secret, db);
+  const auth = await validateAuthToken(token, options.secret, getDb(env.DB, 'first-primary'));
   return auth?.uid ?? null;
 }

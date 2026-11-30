@@ -175,9 +175,12 @@ export async function finalizeRequestResponse(
     { request: finalization.request, i18n: finalization.i18n },
     finalization.pluginCtx,
   );
-  if (finalization.autoLocale) {
+  const hasContentPassword = (finalization.request.method === 'GET' || finalization.request.method === 'HEAD')
+    && new URL(finalization.request.url).searchParams.has('password');
+  if (finalization.autoLocale || hasContentPassword) {
     const headers = new Headers(finalized.headers);
-    headers.set('Vary', mergeVary(headers.get('Vary'), ['Accept-Language']));
+    if (finalization.autoLocale) headers.set('Vary', mergeVary(headers.get('Vary'), ['Accept-Language']));
+    if (hasContentPassword) headers.set('Cache-Control', 'private, no-store');
     finalized = new Response(finalized.body, {
       status: finalized.status,
       statusText: finalized.statusText,

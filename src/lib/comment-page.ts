@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, sql, type SQLWrapper } from 'drizzle-orm';
 import { schema, type Database } from '@/db';
 import type { SiteOptions } from '@/lib/options';
 
@@ -25,6 +25,30 @@ export interface CommentPage {
 
 const COMMENT_PAGE_SIZE_MAX = 100;
 const THREAD_PREVIEW_ROW_LIMIT = 200;
+
+interface CommentCursor {
+  created: number | null;
+  coid: number;
+}
+
+/** Match SQLite's default NULL ordering: first in ASC, last in DESC. */
+function afterCommentCursor(
+  { created, coid }: CommentCursor,
+  order: 'ASC' | 'DESC',
+  createdColumn: SQLWrapper,
+  idColumn: SQLWrapper,
+) {
+  const comparison = order === 'ASC' ? sql`>` : sql`<`;
+  if (created === null) {
+    const afterNull = sql`(${createdColumn} IS NULL AND ${idColumn} ${comparison} ${coid})`;
+    return order === 'ASC' ? sql`(${afterNull} OR ${createdColumn} IS NOT NULL)` : afterNull;
+  }
+  const afterValue = sql`(
+    ${createdColumn} ${comparison} ${created}
+    OR (${createdColumn} = ${created} AND ${idColumn} ${comparison} ${coid})
+  )`;
+  return order === 'DESC' ? sql`(${afterValue} OR ${createdColumn} IS NULL)` : afterValue;
+}
 
 function replyPageUrl(requestUrl: URL, parent: number | null, page?: number): string {
   const url = new URL(requestUrl);
@@ -237,7 +261,7 @@ export async function loadCommentPage(
   if (!threaded) {
     // Keyset page: index-only boundary seek, then (created, coid) range.
     // Page 1 needs no seek; deeper pages avoid OFFSET over full comment rows.
-    let cursor: { created: number; coid: number } | null = null;
+    let cursor: CommentCursor | null = null;
     if (pageOffset > 0) {
       const [boundary] = await db
         .select({ created: schema.comments.created, coid: schema.comments.coid })
@@ -247,20 +271,12 @@ export async function loadCommentPage(
         .limit(1)
         .offset(pageOffset - 1);
       if (!boundary) return { rows: [], pagination };
-      cursor = { created: boundary.created ?? 0, coid: boundary.coid };
+      cursor = boundary;
     }
 
     const cursorWhere = cursor
-      ? order === 'DESC'
-        ? sql`(
-            ${schema.comments.created} < ${cursor.created}
-            OR (${schema.comments.created} = ${cursor.created} AND ${schema.comments.coid} < ${cursor.coid})
-          )`
-        : sql`(
-            ${schema.comments.created} > ${cursor.created}
-            OR (${schema.comments.created} = ${cursor.created} AND ${schema.comments.coid} > ${cursor.coid})
-          )`
-      : null;
+      ? afterCommentCursor(cursor, order, schema.comments.created, schema.comments.coid)
+      : undefined;
     const rows = await db
       .select()
       .from(schema.comments)
@@ -320,9 +336,9 @@ export async function loadCommentPage(
   const coidOrderSql = order === 'DESC' ? sql`DESC` : sql`ASC`;
   // Seek the root boundary with an index-friendly OFFSET on (created, coid)
   // only, then keyset-select the page of roots for the recursive thread CTE.
-  let rootCursor: { created: number; coid: number } | null = null;
+  let rootCursor: CommentCursor | null = null;
   if (pageOffset > 0) {
-    const boundaryRows = await db.all<{ created: number; coid: number }>(sql`
+    const boundaryRows = await db.all<CommentCursor>(sql`
       SELECT candidate.created AS created, candidate.coid AS coid
       FROM ${schema.comments} AS candidate
       WHERE candidate.cid = ${cid}
@@ -342,19 +358,11 @@ export async function loadCommentPage(
     `);
     const boundary = boundaryRows[0];
     if (!boundary) return { rows: [], pagination };
-    rootCursor = { created: boundary.created ?? 0, coid: boundary.coid };
+    rootCursor = boundary;
   }
 
   const rootCursorSql = rootCursor
-    ? order === 'DESC'
-      ? sql`AND (
-          candidate.created < ${rootCursor.created}
-          OR (candidate.created = ${rootCursor.created} AND candidate.coid < ${rootCursor.coid})
-        )`
-      : sql`AND (
-          candidate.created > ${rootCursor.created}
-          OR (candidate.created = ${rootCursor.created} AND candidate.coid > ${rootCursor.coid})
-        )`
+    ? sql`AND ${afterCommentCursor(rootCursor, order, sql`candidate.created`, sql`candidate.coid`)}`
     : sql``;
 
   const rows = await db.all<CommentRow & { hasMoreReplies: number }>(sql`

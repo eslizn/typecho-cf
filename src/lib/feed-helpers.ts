@@ -60,7 +60,7 @@ export async function getFeedRuntime(locals: App.Locals, request?: Request) {
 }
 
 export async function buildFeedItem(
-  post: { cid: number; slug: string | null; type: string | null; created: number | null; title: string | null; text?: string | null },
+  post: { cid: number; slug: string | null; type: string | null; created: number | null; title: string | null; text?: string | null; category?: string | null },
   siteUrl: string,
   permalinkPattern: string | undefined,
   pagePattern: string | undefined,

@@ -193,6 +193,19 @@ describe('POST /api/comment', () => {
     expect(res.headers.get('location')).toContain(`/post/${content.slug}/#comments`);
   });
 
+  it('uses the post category in its permalink when there is no referer', async () => {
+    await seedOptions(testDb, { permalinkPattern: '/{category}/{slug}.html' });
+    const content = await seedContent(testDb);
+    const [category] = await testDb.insert(schema.metas).values({ type: 'category', slug: 'news' }).returning();
+    await testDb.insert(schema.relationships).values({ cid: content.cid, mid: category.mid });
+    const request = makeCommentRequest({
+      cid: String(content.cid), text: 'Great post!', author: 'Alice', mail: 'alice@example.com',
+    });
+    const response = await POST({ request, locals: {} } as any);
+    expect(response.status).toBe(302);
+    expect(response.headers.get('location')).toBe(`/news/${content.slug}.html#comments`);
+  });
+
 
   it('stores comment with correct IP from CF-Connecting-IP', async () => {
     await seedOptions(testDb);

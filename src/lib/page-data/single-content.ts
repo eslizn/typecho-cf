@@ -1,6 +1,7 @@
 import { eq, and, desc, asc, lt, gt } from 'drizzle-orm';
 import { schema } from '@/db';
 import { buildPermalink, buildCategoryLink, buildTagLink } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { renderMarkdownFiltered } from '@/lib/markdown';
 import { generateCommentToken, timeSafeEqual } from '@/lib/auth';
 import { loadCommentPage } from '@/lib/comment-page';
@@ -124,15 +125,16 @@ export async function preparePostData(
         .select({ mid: schema.metas.mid, name: schema.metas.name, slug: schema.metas.slug, type: schema.metas.type })
         .from(schema.relationships)
         .innerJoin(schema.metas, eq(schema.relationships.mid, schema.metas.mid))
-        .where(eq(schema.relationships.cid, cidNum)),
+        .where(eq(schema.relationships.cid, cidNum))
+        .orderBy(schema.metas.mid),
       db
-        .select({ cid: schema.contents.cid, title: schema.contents.title, slug: schema.contents.slug, type: schema.contents.type, created: schema.contents.created })
+        .select({ cid: schema.contents.cid, title: schema.contents.title, slug: schema.contents.slug, type: schema.contents.type, created: schema.contents.created, category: permalinkCategorySql(options.permalinkPattern) })
         .from(schema.contents)
         .where(and(publishedPostCondition(), lt(schema.contents.created, contentRow.created || 0)))
         .orderBy(desc(schema.contents.created))
         .limit(1),
       db
-        .select({ cid: schema.contents.cid, title: schema.contents.title, slug: schema.contents.slug, type: schema.contents.type, created: schema.contents.created })
+        .select({ cid: schema.contents.cid, title: schema.contents.title, slug: schema.contents.slug, type: schema.contents.type, created: schema.contents.created, category: permalinkCategorySql(options.permalinkPattern) })
         .from(schema.contents)
         .where(and(publishedPostCondition(), gt(schema.contents.created, contentRow.created || 0)))
         .orderBy(asc(schema.contents.created))
@@ -161,7 +163,7 @@ export async function preparePostData(
     : {};
 
   const permalink = singleOptions.permalink ?? buildPermalink(
-    { cid: contentRow.cid, slug: contentRow.slug, type: contentRow.type, created: contentRow.created, category: categories[0]?.slug },
+    { cid: contentRow.cid, slug: contentRow.slug, type: contentRow.type, created: contentRow.created, category: categories.find(category => category.slug)?.slug },
     urls.siteUrl,
     options.permalinkPattern as string | undefined,
     undefined,

@@ -1,8 +1,10 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { discoverThemes } from '@/integrations/theme-loader';
+import { pathToFileURL } from 'node:url';
+import type { HookParameters } from 'astro';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import themeLoaderIntegration, { discoverThemes } from '@/integrations/theme-loader';
 
 const temporaryRoots: string[] = [];
 
@@ -38,6 +40,27 @@ afterEach(() => {
 });
 
 describe('theme loader local file dependencies', () => {
+  it('registers themes during sync but only copies assets when they are needed', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'typecho-theme-loader-'));
+    temporaryRoots.push(root);
+    const themeName = 'typecho-theme-fixture';
+    writeTheme(join(root, 'src', 'themes', themeName), undefined);
+    writeFileSync(join(root, 'package.json'), JSON.stringify({
+      dependencies: { [themeName]: `file:src/themes/${themeName}` },
+    }));
+
+    const hook = themeLoaderIntegration().hooks['astro:config:setup']!;
+    const updateConfig = vi.fn();
+    const config = { root: pathToFileURL(root) };
+    const asset = join(root, 'public', 'themes', themeName, 'style.css');
+
+    await hook({ command: 'sync', config, updateConfig } as unknown as HookParameters<'astro:config:setup'>);
+    expect(updateConfig).toHaveBeenCalledOnce();
+    expect(existsSync(asset)).toBe(false);
+    await hook({ command: 'build', config, updateConfig } as unknown as HookParameters<'astro:config:setup'>);
+    expect(readFileSync(asset, 'utf8')).toBe('body {}');
+  });
+
   it('prefers the current source manifest over a stale node_modules snapshot', () => {
     const root = mkdtempSync(join(tmpdir(), 'typecho-theme-loader-'));
     temporaryRoots.push(root);

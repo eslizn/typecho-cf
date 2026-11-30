@@ -4,6 +4,7 @@ import { generateRss2 } from '@/lib/feed';
 import { clampFeedItems, buildFeedItem, getFeedRuntime, renderFeedResponse } from '@/lib/feed-helpers';
 import { eq, and, desc } from 'drizzle-orm';
 import { publicFeedCondition, publishedPostCondition } from '@/lib/content-visibility';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 
 export const GET: APIRoute = async ({ request, locals, params }) => {
   const slug = params.slug || '';
@@ -16,7 +17,7 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
 
   const limit = clampFeedItems(options.feedItems);
   const rows = await db
-    .select({ contents: schema.contents })
+    .select({ contents: schema.contents, category: permalinkCategorySql(options.permalinkPattern) })
     .from(schema.contents)
     .innerJoin(schema.relationships, eq(schema.contents.cid, schema.relationships.cid))
     .where(
@@ -30,9 +31,9 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
     .limit(limit);
 
   const items = [];
-  for (const { contents: p } of rows) {
+  for (const { contents: p, category } of rows) {
     items.push(
-      await buildFeedItem(p, urls.siteUrl, options.permalinkPattern as string | undefined, undefined, pluginCtx, !!(options.feedFullText), i18n, options.timezone),
+      await buildFeedItem({ ...p, category }, urls.siteUrl, options.permalinkPattern as string | undefined, undefined, pluginCtx, !!(options.feedFullText), i18n, options.timezone),
     );
   }
 

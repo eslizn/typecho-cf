@@ -3,8 +3,9 @@ import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
 import { schema } from '@/db';
-import { eq } from 'drizzle-orm';
+import { eq, getTableColumns } from 'drizzle-orm';
 import { buildPermalink } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -13,7 +14,9 @@ if (!hasPermission(ctx.user!.group || 'visitor', 'contributor')) return new Resp
 const coid = Number.parseInt(Astro.url.searchParams.get('coid') || '0', 10);
 const comment = await ctx.db.query.comments.findFirst({ where: eq(schema.comments.coid, coid) });
 if (!comment) return new Response(ctx.i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 });
-const content = await ctx.db.query.contents.findFirst({ where: eq(schema.contents.cid, comment.cid || 0) });
+const [content] = await ctx.db
+  .select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(ctx.options.permalinkPattern) })
+  .from(schema.contents).where(eq(schema.contents.cid, comment.cid || 0)).limit(1);
 if (!content || (ctx.user!.group !== 'administrator' && content.authorId !== ctx.user!.uid)) return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
 const contentUrl = buildPermalink(content, ctx.urls.siteUrl, ctx.options.permalinkPattern, ctx.options.pagePattern, ctx.options.timezone);
 ---

@@ -2,6 +2,7 @@ import type { APIRoute } from 'astro';
 import { getDb, schema } from '@/db';
 import { loadOptions, computeUrls } from '@/lib/options';
 import { buildPermalink } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { escapeXml } from '@/lib/escape';
 import { and, desc, eq, isNull, lte, lt, or } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
@@ -33,6 +34,7 @@ export const GET: APIRoute = async ({ params, url }) => {
       type: schema.contents.type,
       modified: schema.contents.modified,
       created: schema.contents.created,
+      category: permalinkCategorySql(options.permalinkPattern),
     })
     .from(schema.contents)
     .where(and(...conditions))
@@ -41,7 +43,7 @@ export const GET: APIRoute = async ({ params, url }) => {
 
   const items = rows.map((row) => {
     const loc = buildPermalink(
-      { cid: row.cid, slug: row.slug, type: row.type, created: row.created },
+      row,
       urls.siteUrl,
       options.permalinkPattern as string | undefined,
       options.pagePattern as string | undefined,

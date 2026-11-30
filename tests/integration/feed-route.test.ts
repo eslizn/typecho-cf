@@ -30,6 +30,37 @@ import { GET as tagFeed } from '@/pages/tag/[slug]/feed.xml';
 import { GET as authorFeed } from '@/pages/author/[uid]/feed.xml';
 
 describe('public archive feeds', () => {
+  it('uses the canonical category on main, comment and archive item links', async () => {
+    testDb = await createTestDb();
+    await seedOptions({ permalinkPattern: '/{category}/{slug}.html' });
+    const [author] = await testDb.insert(schema.users).values({ name: 'writer' }).returning();
+    const [primary, secondary, tag] = await testDb.insert(schema.metas).values([
+      { name: 'Primary', slug: 'primary', type: 'category' },
+      { name: 'Secondary', slug: 'secondary', type: 'category' },
+      { name: 'Tagged', slug: 'tagged', type: 'tag' },
+    ]).returning();
+    const post = await seedContent('open-post', { authorId: author.uid });
+    await testDb.insert(schema.relationships).values([tag, secondary, primary].map(term => ({ cid: post.cid, mid: term.mid })));
+    await seedComment(post.cid, 'Comment');
+
+    const endpoints = [
+      [GET, { type: '' }],
+      [GET, { type: 'comments' }],
+      [categoryFeed, { slug: 'secondary' }],
+      [tagFeed, { slug: 'tagged' }],
+      [authorFeed, { uid: String(author.uid) }],
+    ] as const;
+    for (const [endpoint, params] of endpoints) {
+      const request = new Request('https://example.com/feed/');
+      const response = await endpoint({ request, params, locals: {} } as any);
+      const xml = await response.text();
+      expect(response.status).toBe(200);
+      expect(xml).toContain('https://example.com/primary/open-post.html');
+      expect(xml).not.toContain('/uncategorized/open-post.html');
+      expect(xml).not.toContain('/secondary/open-post.html');
+    }
+  });
+
   it.each([['category', categoryFeed, '0'], ['tag', tagFeed, '1'], ['author', authorFeed, '0']] as const)(
     'excludes password-protected content from the %s feed',
     async (type, endpoint, feedFullText) => {

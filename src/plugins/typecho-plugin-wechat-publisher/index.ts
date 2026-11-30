@@ -3,7 +3,8 @@ import type { I18n, PluginInitContext, TimezoneSetting } from 'typecho/plugin-sd
 import type { Database } from 'typecho/db';
 import { schema } from 'typecho/db';
 import { env } from 'cloudflare:workers';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import sanitizeHtml from 'sanitize-html';
 import en from './locales/en.json';
 import zhCN from './locales/zh-CN.json';
@@ -560,8 +561,14 @@ async function syncPostToWeChat(
   if (!Number.isInteger(cid) || cid <= 0) throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.postIdInvalid', '文章 ID 不正确'));
   if (!db) throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.databaseUnavailable', '数据库不可用'));
 
+  const permalinkPattern = typeof options?.permalinkPattern === 'string' ? options.permalinkPattern : undefined;
   const post = await db.query.contents.findFirst({
     where: eq(schema.contents.cid, cid),
+    extras: fields => ({
+      category: permalinkCategorySql(
+        config.sourceUrlMode === 'permalink' ? permalinkPattern : undefined, sql`${fields.cid}`,
+      ).as('permalink_category'),
+    }),
   });
   if (!post || !['post', 'post_draft'].includes(post.type || '')) {
     throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.postNotFound', '文章不存在或不是文章类型'));
@@ -604,12 +611,7 @@ async function syncPostToWeChat(
     || user?.name
     || '';
   const sourceUrl = config.sourceUrlMode === 'permalink' && post.type === 'post'
-    ? buildPermalink({
-        cid: post.cid,
-        slug: post.slug,
-        type: post.type,
-        created: post.created,
-      }, siteUrl, options?.permalinkPattern as string | undefined, options?.pagePattern as string | undefined,
+    ? buildPermalink(post, siteUrl, permalinkPattern, options?.pagePattern as string | undefined,
         typeof options?.timezone === 'string' ? options.timezone as TimezoneSetting : undefined)
     : '';
 

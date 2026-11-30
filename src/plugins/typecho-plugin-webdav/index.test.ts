@@ -23,6 +23,25 @@ import { MAX_AUTH_FAILURE_STATES } from './config';
 import { getStorageOps } from './adapters';
 import type { StorageMount } from './types';
 
+const { lookupPrimaryUser, mockGetDb } = vi.hoisted(() => ({
+  lookupPrimaryUser: vi.fn(),
+  mockGetDb: vi.fn(),
+}));
+
+vi.mock('typecho/db', async importOriginal => ({
+  ...await importOriginal<typeof import('typecho/db')>(),
+  getDb: mockGetDb,
+}));
+
+beforeEach(() => {
+  mockGetDb.mockReset();
+  mockGetDb.mockReturnValue({ query: { users: { findFirst: lookupPrimaryUser } } });
+  lookupPrimaryUser.mockReset();
+  lookupPrimaryUser.mockResolvedValue({
+    uid: 1, name: 'admin', authCode: 'admin-auth', group: 'administrator',
+  });
+});
+
 const VALID_MOUNTS = [
   {
     mount: 'media',
@@ -1202,6 +1221,7 @@ describe('typecho-plugin-webdav admin panel', () => {
 
     expect(result.handled).toBe(true);
     expect(result.response.status).toBe(200);
+    expect(mockGetDb).toHaveBeenCalledWith(null, 'first-primary');
     const body = await result.response.json();
     expect(body.success).toBe(true);
     expect(body.data.prefixes).toEqual(['media/', 'backup/']);

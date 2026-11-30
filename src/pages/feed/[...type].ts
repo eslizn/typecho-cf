@@ -1,11 +1,12 @@
 import type { APIRoute } from 'astro';
 import { schema, type Database } from '@/db';
 import { buildPermalink } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { renderContent } from '@/lib/markdown';
 import { generateRss2, generateAtom, generateRss1, type FeedItem } from '@/lib/feed';
 import { applyFilterSafely } from '@/lib/plugin';
 import { getFeedRuntime, renderFeedResponse } from '@/lib/feed-helpers';
-import { eq, and, desc, lte, sql, or } from 'drizzle-orm';
+import { eq, and, desc, getTableColumns, lte, sql, or } from 'drizzle-orm';
 import { publicFeedCondition, publishedPostCondition } from '@/lib/content-visibility';
 
 const FEED_ITEMS_DEFAULT = 10;
@@ -36,7 +37,7 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
     ),
   );
   const posts = await db
-    .select()
+    .select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
     .from(schema.contents)
     .where(
       and(
@@ -100,7 +101,7 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
     let item: FeedItem = {
       title: post.title || i18n.t('feed.untitled', {}, 'Untitled'),
       link: buildPermalink(
-        { cid: post.cid, slug: post.slug, type: post.type, created: post.created },
+        post,
         urls.siteUrl,
         options.permalinkPattern as string | undefined,
         undefined,
@@ -144,7 +145,7 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
 
 async function generateCommentsFeed(
   db: Database,
-  options: any,
+  options: import('@/lib/options').SiteOptions,
   urls: any,
   pluginCtx: Parameters<typeof applyFilterSafely>[0],
   i18n: import('@/lib/i18n').I18n,
@@ -153,7 +154,7 @@ async function generateCommentsFeed(
   isRss1: boolean
 ) {
   const recentRows = await db
-    .select({ comment: schema.comments, content: schema.contents })
+    .select({ comment: schema.comments, content: schema.contents, category: permalinkCategorySql(options.permalinkPattern) })
     .from(schema.comments)
     .innerJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
     .where(and(
@@ -176,11 +177,11 @@ async function generateCommentsFeed(
   };
 
   const items: FeedItem[] = [];
-  for (const { comment, content } of recentRows) {
+  for (const { comment, content, category } of recentRows) {
     let item: FeedItem = {
     title: i18n.t('feed.comment.title', { author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous') }, `${comment.author || 'Anonymous'}'s comment`),
     link: `${buildPermalink(
-      { cid: content.cid, slug: content.slug, type: content.type, created: content.created },
+      { ...content, category },
       urls.siteUrl,
       options.permalinkPattern as string | undefined,
       options.pagePattern as string | undefined,

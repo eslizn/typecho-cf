@@ -1,9 +1,10 @@
-import { eq, sql } from 'drizzle-orm';
+import { eq, getTableColumns, sql } from 'drizzle-orm';
 import { schema, type Database } from '@/db';
 import { applyFilter, doHook, type HookContext } from '@/lib/plugin';
 import type { SiteOptions } from '@/lib/options';
 import { normalizeHttpUrl } from '@/lib/url';
 import { buildPermalink } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { invalidateSiteCache } from '@/lib/cache';
 import { verifyFeedbackSource } from '@/lib/feedback-verification';
 
@@ -29,7 +30,9 @@ export async function saveIncomingFeedback(
   db: Database, pluginCtx: HookContext, options: SiteOptions,
   input: { cid: number; author: string; mail?: string; url: string; text: string; type: 'trackback' | 'pingback'; ip: string; agent: string },
 ): Promise<number | Response> {
-  const content = await db.query.contents.findFirst({ where: eq(schema.contents.cid, input.cid) });
+  const [content] = await db
+    .select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
+    .from(schema.contents).where(eq(schema.contents.cid, input.cid)).limit(1);
   if (!content || !['post', 'page'].includes(content.type || '') || content.status !== 'publish') {
     return new Response('not-found', { status: 404 });
   }

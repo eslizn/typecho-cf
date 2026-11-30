@@ -5,6 +5,7 @@ import { buildGravatarUrl } from '@/lib/gravatar';
 import { eq, desc, sql } from 'drizzle-orm';
 import { schema } from '@/db';
 import { buildPermalink, formatDate } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { parsePageNumber, parsePositiveInteger, withQueryParams } from '@/lib/input';
 import { commentModerationScope } from '@/lib/comment-moderation';
 
@@ -61,6 +62,7 @@ const [countResult, commentsList, statusCounts] = await db.batch([
     // D1 batch rows use SQL column names as keys.
     contentType: sql<string | null>`${schema.contents.type}`.as('content_type'),
     contentCreated: sql<number | null>`${schema.contents.created}`.as('content_created'),
+    category: permalinkCategorySql(options.permalinkPattern),
   }).from(schema.comments)
     .leftJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
     .where(where)
@@ -198,7 +200,7 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
                     <div class="comment-date">
                       {formatDate(comment.created || 0, 'Y-m-d H:i', options.timezone, ctx.i18n.locale)} {ctx.i18n.t('admin.comment.dateAt', {}, 'at')}
                       <a href={buildPermalink(
-                        { cid: comment.cid, slug: comment.contentSlug, type: comment.contentType, created: comment.contentCreated },
+                        { cid: comment.cid, slug: comment.contentSlug, type: comment.contentType, created: comment.contentCreated, category: comment.category },
                         urls.siteUrl,
                         options.permalinkPattern as string | undefined,
                         options.pagePattern as string | undefined,

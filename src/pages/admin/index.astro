@@ -2,9 +2,10 @@
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
-import { eq, and, sql, desc } from 'drizzle-orm';
+import { eq, and, sql, desc, getTableColumns } from 'drizzle-orm';
 import { schema } from '@/db';
 import { buildPermalink, formatDate } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -43,7 +44,8 @@ const [
   db.select({ count: sql<number>`count(*)` }).from(schema.comments)
     .leftJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
     .where(visibleCommentCondition('spam')),
-  db.select().from(schema.contents)
+  db.select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
+    .from(schema.contents)
     .where(and(eq(schema.contents.type, 'post'), eq(schema.contents.status, 'publish')))
     .orderBy(desc(schema.contents.created))
     .limit(10),
@@ -56,6 +58,7 @@ const [
     contentSlug: schema.contents.slug,
     contentType: sql<string | null>`${schema.contents.type}`.as('content_type'),
     contentCreated: sql<number | null>`${schema.contents.created}`.as('content_created'),
+    category: permalinkCategorySql(options.permalinkPattern),
   }).from(schema.comments)
     .leftJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
     .where(visibleCommentCondition('approved'))
@@ -107,7 +110,7 @@ const isContributor = hasPermission(user!.group || 'visitor', 'contributor');
           recentPosts.map((post) => (
             <li>
               <span>{formatDate(post.created || 0, 'n.j', options.timezone, ctx.i18n.locale)}</span>
-              <a href={buildPermalink({ cid: post.cid, slug: post.slug, type: post.type, created: post.created }, urls.siteUrl, options.permalinkPattern as string | undefined, undefined, options.timezone)} class="title">
+              <a href={buildPermalink(post, urls.siteUrl, options.permalinkPattern, undefined, options.timezone)} class="title">
                 {post.title || ctx.i18n.t('core.content.untitled', {}, 'Untitled')}
               </a>
             </li>
@@ -128,7 +131,7 @@ const isContributor = hasPermission(user!.group || 'visitor', 'contributor');
             <li>
               <span>{formatDate(comment.created || 0, 'n.j', options.timezone, ctx.i18n.locale)}</span>
               <a href={`${buildPermalink(
-                { cid: comment.cid, slug: comment.contentSlug, type: comment.contentType, created: comment.contentCreated },
+                { cid: comment.cid, slug: comment.contentSlug, type: comment.contentType, created: comment.contentCreated, category: comment.category },
                 urls.siteUrl,
                 options.permalinkPattern as string | undefined,
                 options.pagePattern as string | undefined,

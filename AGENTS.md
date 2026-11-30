@@ -359,9 +359,10 @@ WebDAV 插件的文件管理器是完整参考实现：`admin:page` 返回包含
 
 - 格式：`uid:sha256(secret+uid:authCode)`
 - 存储于 Cookie：`__typecho_uid` 和 `__typecho_authCode`
-- 每次请求由 `src/lib/context.ts` 的 `createContext()` 验证
+- 每次请求由 `src/lib/context.ts` 的 `createContext()` 验证；会话签名与用户角色查询使用新的 D1 `first-primary` 会话，普通业务读取继续复用请求 DB。管理 API、内置插件后台和其他 Cookie 会话校验沿用这个约束
 - Cookie 的 `Secure` 标志由 `shouldUseSecureCookie(request)` 决定（HTTPS / `x-forwarded-proto: https` 时设为 true）
 - 边缘缓存只对既没有认证 Cookie、也没有 `Authorization` 头的请求生效（`hasAuthCookies` + `Authorization` 闸门，避免登录态或 Bearer 鉴权保护的插件 HTTP 面被缓存命中或回填）
+- 含内容解锁参数 `password` 的 GET/HEAD 请求不得读取或写入公共缓存；响应声明 `Cache-Control: private, no-store`
 
 ### 8.3 CSRF 保护
 
@@ -432,6 +433,7 @@ WebDAV 插件的文件管理器是完整参考实现：`admin:page` 返回包含
 - 搜索优先走 FTS5 trigram（`src/lib/fulltext.ts`，仅当每个空白分隔词都 ≥ `FTS_MIN_CHARS` 且 FTS 就绪时启用，MATCH 按词 AND 匹配）；其余情况回退 LIKE 并套 `[2,50]` 字符护栏，长度不在范围内时短路 `1=0`
 - Feed 路由的条数受 `options.feedItems` 控制并 clamp 到 `[5,50]`；description 始终走 excerpt，content:encoded 仅在 `feedFullText` 开启时才输出
 - `/sitemap.xml` 是站点地图索引，每个 `/sitemap/{part}.xml` 分片最多包含 1000 条 URL；分片按 `(modified DESC, cid DESC)` 使用游标读取，只包含已发布且非未来的文章/页面，并使用当前 canonical permalink；`/robots.txt` 始终公布索引 URL
+- 文章固定链接使用 `{category}` 时，使用有非空 slug 的关联分类中 `mid` 最小的一条；无匹配分类时才使用 `uncategorized`。站内正文、列表和对外发布的链接应遵循同一规则
 
 ### 9.2 管理后台页面
 

@@ -6,7 +6,8 @@ import type {
   PluginRouteResolverContext,
   PluginRouteResult,
 } from 'typecho/plugin-sdk';
-import type { Database } from 'typecho/db';
+import { getDb, type Database } from 'typecho/db';
+import { env } from 'cloudflare:workers';
 import { validateAuthToken, getAuthCookies, requireAdminCSRF } from '@/lib/auth';
 import { isSameOriginRequest } from '@/lib/admin-auth';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
@@ -67,17 +68,15 @@ function jsonResponse(
 interface AdminAuthResult {
   uid: number;
   user: Record<string, unknown>;
-  options: Record<string, unknown>;
-  db: Database;
 }
 
-async function authenticateAdmin(request: Request, db: Database, options: Record<string, unknown>): Promise<AdminAuthResult | Response> {
+async function authenticateAdmin(request: Request, options: Record<string, unknown>): Promise<AdminAuthResult | Response> {
   const { token } = getAuthCookies(request.headers.get('cookie'));
   if (!token || !options.secret) {
     return new Response('Unauthorized', { status: 401, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
   }
 
-  const auth = await validateAuthToken(token, String(options.secret), db);
+  const auth = await validateAuthToken(token, String(options.secret), getDb(env.DB, 'first-primary'));
   if (!auth) {
     return new Response('Unauthorized', { status: 401, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
   }
@@ -88,8 +87,6 @@ async function authenticateAdmin(request: Request, db: Database, options: Record
   return {
     uid: auth.uid,
     user: auth.user as unknown as Record<string, unknown>,
-    options,
-    db,
   };
 }
 
@@ -454,7 +451,7 @@ export default function init({ addHook, pluginId, registerTranslations, register
         }
         try {
           const options = extra.options || {};
-          const authResult = await authenticateAdmin(extra.request, extra.db, options);
+          const authResult = await authenticateAdmin(extra.request, options);
           if (authResult instanceof Response) {
             const msg = authResult.status === 403
               ? translate(extra.i18n, 'core.error.forbidden', 'Forbidden.')

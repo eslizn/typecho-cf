@@ -24,7 +24,7 @@ afterEach(async () => {
   await disposeTestDb(db);
 });
 
-async function addComment(created: number, parent = 0) {
+async function addComment(created: number | null, parent = 0) {
   const [row] = await db.insert(schema.comments).values({
     cid: 1,
     created,
@@ -37,6 +37,25 @@ async function addComment(created: number, parent = 0) {
 }
 
 describe('loadCommentPage', () => {
+  it.each([[0, 'ASC'], [0, 'DESC'], [1, 'ASC'], [1, 'DESC']] as const)(
+    'preserves nullable timestamp ordering on every page (threaded=%i, order=%s)',
+    async (commentsThreaded, commentsOrder) => {
+      const rows = [];
+      for (const created of [null, null, -1, 0, 1]) rows.push(await addComment(created));
+      const expected = rows.map(row => row.coid);
+      if (commentsOrder === 'DESC') expected.reverse();
+      const actual: number[] = [];
+      for (let page = 1; page <= rows.length; page++) {
+        const result = await loadCommentPage(
+          db as any, 1, options({ commentsThreaded, commentsOrder, commentsPageSize: 1 }),
+          `https://example.com/post?commentPage=${page}`, rows.length,
+        );
+        actual.push(...result.rows.map(row => row.coid));
+      }
+      expect(actual).toEqual(expected);
+    },
+  );
+
   it('evicts old root counts when more than 200 fresh entries are written', async () => {
     const batch = vi.spyOn(db, 'batch');
     for (let cid = 1; cid <= 201; cid++) {

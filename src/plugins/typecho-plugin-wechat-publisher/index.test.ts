@@ -55,6 +55,7 @@ function mockDb(syncState?: Record<string, unknown> | null, attachments: any[] =
             cid: 7,
             title: '同步测试',
             slug: 'sync-test',
+            category: 'columns',
             type: 'post',
             text: postText ?? '<!--markdown-->正文\n\n![图](/usr/uploads/a.jpg)',
             created: 1_700_000_000,
@@ -197,7 +198,7 @@ describe('typecho-plugin-wechat-publisher', () => {
         expect(body.articles[0]).toMatchObject({
           title: '同步测试',
           thumb_media_id: 'cover-media-id',
-          content_source_url: 'https://blog.example/archives/7/',
+          content_source_url: 'https://blog.example/columns/sync-test.html',
         });
         expect(body.articles[0].content).toContain('https://mmbiz.qpic.cn/body.jpg');
         return new Response(JSON.stringify({ media_id: 'draft-media-id' }), {
@@ -215,6 +216,7 @@ describe('typecho-plugin-wechat-publisher', () => {
       user: { uid: 3, group: 'contributor', screenName: '当前用户' },
       options: {
         siteUrl: 'https://blog.example',
+        permalinkPattern: '/{category}/{slug}.html',
         'plugin:typecho-plugin-wechat-publisher': JSON.stringify({
           appId: 'appid',
           appSecret: 'secret',

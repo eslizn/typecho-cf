@@ -181,7 +181,7 @@ export async function toPostListItem(
   const author = authorMap.get(displayPost.authorId || 0);
   const categories = categoryMap.get(displayPost.cid) || [];
   const permalink = buildPermalink(
-    { cid: displayPost.cid, slug: displayPost.slug, type: displayPost.type, created: displayPost.created, category: categories[0]?.slug },
+    { cid: displayPost.cid, slug: displayPost.slug, type: displayPost.type, created: displayPost.created, category: categories.find(category => category.slug)?.slug },
     siteUrl,
     permalinkPattern,
     undefined,

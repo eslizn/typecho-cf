@@ -311,7 +311,8 @@ async function prepareArchiveData(
             inArray(schema.relationships.cid, chunk),
             eq(schema.metas.type, 'category'),
           )
-        ),
+        )
+        .orderBy(schema.metas.mid),
     );
 
     const authorChunks = authorMap ? [] : chunkArray(authorIds, D1_SAFE_IN_LIST_SIZE);

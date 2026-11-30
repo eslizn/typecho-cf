@@ -297,7 +297,7 @@ export default function themeLoaderIntegration(): AstroIntegration {
   return {
     name: 'typecho-theme-loader',
     hooks: {
-      'astro:config:setup': ({ config, updateConfig }) => {
+      'astro:config:setup': ({ command, config, updateConfig }) => {
         const rootDir = config.root ? config.root.pathname.replace(/^\/([A-Z]:)/, '$1') : process.cwd();
         const publicDir = join(rootDir, 'public');
 
@@ -309,8 +309,9 @@ export default function themeLoaderIntegration(): AstroIntegration {
           for (const theme of discoveredThemes) {
             const compCount = Object.keys(theme.components).length;
             console.log(`  - ${theme.manifest.name || theme.id} (${theme.packageName}) [${compCount} component(s)]`);
-            // Copy theme assets to public directory
-            copyThemeAssets(theme, publicDir);
+            // Type generation needs the registry, not served assets. Do not
+            // write into the public directory a concurrent build is reading.
+            if (command !== 'sync') copyThemeAssets(theme, publicDir);
           }
         } else {
           console.log('[theme-loader] No npm themes found. Only the built-in default theme is available.');

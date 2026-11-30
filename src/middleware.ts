@@ -85,11 +85,13 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // Capability-compatible HTTP surfaces authenticate with Bearer tokens. A
   // public cache hit must never bypass that authorization header.
   const hasAuthorization = context.request.headers.has('authorization');
+  const hasContentPassword = target.originalUrl.searchParams.has('password');
   const isCacheable =
     options.cacheEnabled &&
     isGetRequest &&
     !hasAuth &&
     !hasAuthorization &&
+    !hasContentPassword &&
     // path is the pagination-normalized effective path. The cacheable URL
     // space follows the admin permalink settings (post/page/category) plus
     // the fixed public surfaces; admin/api/usr are guarded inside the policy.
@@ -379,7 +381,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // the browser on an unstyled/blank API response. JSON and AJAX callers keep
   // the original machine-readable response.
   if (isAdminHtmlFormRequest(context.request) && path.startsWith('/api/admin/') && response.status >= 400) {
-    const uid = await getAdminUserForFlash(context.request, db, options);
+    const uid = await getAdminUserForFlash(context.request, options);
     if (uid) {
       let message: string | I18nMessage = response.status >= 500
         ? i18nMessage('admin.error.operationFailed', 'Operation failed')
@@ -464,7 +466,7 @@ function isReservedCorePath(path: string): boolean {
 }
 
 // Retire stale public responses after changes to visibility or pagination.
-const PUBLIC_RESPONSE_CACHE_REVISION = '2';
+const PUBLIC_RESPONSE_CACHE_REVISION = '3';
 
 function withCacheVersion(requestUrl: string, cacheVersion?: number, bundleName?: string): string {
   const url = normalizeCacheKeyUrl(requestUrl);

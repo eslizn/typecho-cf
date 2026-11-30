@@ -172,7 +172,7 @@ async function buildContext(locals: InternalLocals, request: Request): Promise<R
   const { token } = getAuthCookies(cookieHeader);
 
   if (token && options.secret) {
-    const result = await validateAuthToken(token, options.secret, db);
+    const result = await validateAuthToken(token, options.secret, getDb(env.DB, 'first-primary'));
     if (result) {
       ctx.user = result.user;
       ctx.isLoggedIn = true;

@@ -97,7 +97,8 @@ export async function requireAdminAction(
     return textError(401, i18nMessage('core.error.unauthorized', 'Unauthorized'), undefined, errorI18n);
   }
 
-  const auth = await validateAuthToken(token, options.secret, db);
+  // A replica can still show an old authCode or role immediately after revocation.
+  const auth = await validateAuthToken(token, options.secret, getDb(env.DB, 'first-primary'));
   if (!auth) {
     return textError(401, i18nMessage('core.error.unauthorized', 'Unauthorized'), undefined, errorI18n);
   }

@@ -8,13 +8,14 @@ import { getClientIp, getRequestCoreContextFromLocals, getRequestI18n } from '@/
 import { buildPermalink } from '@/lib/content';
 import { normalizeHttpUrl } from '@/lib/url';
 import { isSameOriginRequest } from '@/lib/admin-auth';
-import { eq, and, sql } from 'drizzle-orm';
+import { eq, and, getTableColumns, sql } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { InputError, inputErrorMessage, readBoundedFormData } from '@/lib/input';
 import { validateFilteredComment, WriteFilterError } from '@/lib/write-filter';
 import { textError } from '@/lib/http';
 import { i18nMessage } from '@/lib/i18n';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 
 export const POST: APIRoute = async ({ request, locals }) => {
   const core = getRequestCoreContextFromLocals(locals);
@@ -67,10 +68,11 @@ export const POST: APIRoute = async ({ request, locals }) => {
   // Content lookup and optional session validation are independent.
   const cookieHeader = request.headers.get('cookie');
   const { token } = getAuthCookies(cookieHeader);
-  const [content, authResult] = await Promise.all([
-    db.query.contents.findFirst({ where: eq(schema.contents.cid, cid) }),
+  const [[content], authResult] = await Promise.all([
+    db.select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
+      .from(schema.contents).where(eq(schema.contents.cid, cid)).limit(1),
     token && options.secret
-      ? validateAuthToken(token, options.secret, db)
+      ? validateAuthToken(token, options.secret, getDb(env.DB, 'first-primary'))
       : Promise.resolve(null),
   ]);
 
@@ -305,7 +307,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
   }
 
   const contentUrl = buildPermalink(
-    { cid: content.cid, slug: content.slug, type: content.type, created: content.created },
+    content,
     options.siteUrl || '',
     options.permalinkPattern as string | undefined,
     options.pagePattern as string | undefined,

@@ -265,6 +265,26 @@ describe('Middleware: no redirect loops when DB is ready', () => {
     matchSpy.mockRestore();
   });
 
+  it.each(['GET', 'HEAD'])('keeps password-bearing %s responses out of shared caches', async method => {
+    const cacheTarget = '/archives/123/';
+    const request = new Request(`${SITE}${cacheTarget}?password=fixture`, { method });
+    const next = vi.fn(async () => new Response('fixture', { headers: { 'Cache-Control': 'public, max-age=300' } }));
+    const match = vi.spyOn(caches.default, 'match');
+    const put = vi.spyOn(caches.default, 'put');
+    match.mockClear();
+    put.mockClear();
+    try {
+      const response = await onRequest({ request, locals: {} } as any, next) as Response;
+      expect(next).toHaveBeenCalledOnce();
+      expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(match.mock.calls.map(([key]) => String(key instanceof Request ? key.url : key)).join()).not.toContain(cacheTarget);
+      expect(put.mock.calls.map(([key]) => String(key instanceof Request ? key.url : key)).join()).not.toContain(cacheTarget);
+    } finally {
+      match.mockRestore();
+      put.mockRestore();
+    }
+  });
+
   it('rewrites the default bare-slug page form to the unified content entry', async () => {
     await testDb.insert(schema.contents).values({
       cid: 777, title: 'About', slug: 'about-default', type: 'page', status: 'publish',

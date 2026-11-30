@@ -3,9 +3,10 @@ import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
 import { canUseContentEditor } from '@/lib/admin-auth';
-import { desc, eq, and } from 'drizzle-orm';
+import { desc, eq, and, getTableColumns } from 'drizzle-orm';
 import { schema } from '@/db';
 import { buildPermalink } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { applyFilterSafely } from '@/lib/plugin';
 import { escapeHtml, safeJsonForScript } from '@/lib/escape';
 import { formatDateTimeLocal } from '@/lib/timezone';
@@ -33,6 +34,7 @@ type ContentRow = typeof schema.contents.$inferSelect;
 type MetaRow = typeof schema.metas.$inferSelect;
 interface PostAttachmentItem { cid: number; title: string | null; url: string; size: number; isImage: boolean; }
 let post: ContentRow | null = null;
+let permalinkCategory: string | null = null;
 let isEdit = false;
 let postCategories: number[] = [];
 let postTags: string[] = [];
@@ -43,7 +45,8 @@ let attachments: PostAttachmentItem[] = [];
 const cidNum = cid ? parseInt(cid, 10) : 0;
 if (cidNum > 0) {
   const [postRows, batchRels, batchTagRows, batchFieldRows, categoryRows, attachmentRows] = await db.batch([
-    db.select().from(schema.contents).where(eq(schema.contents.cid, cidNum)).limit(1),
+    db.select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
+      .from(schema.contents).where(eq(schema.contents.cid, cidNum)).limit(1),
     db.select({ mid: schema.relationships.mid }).from(schema.relationships)
       .where(eq(schema.relationships.cid, cidNum)),
     db.select({ name: schema.metas.name }).from(schema.metas)
@@ -60,7 +63,11 @@ if (cidNum > 0) {
   let rels = batchRels;
   let tagRows = batchTagRows;
   let fieldRows = batchFieldRows;
-  post = postRows[0] || null;
+  if (postRows[0]) {
+    const { category, ...row } = postRows[0];
+    post = row;
+    permalinkCategory = category;
+  }
   // Row-level ownership: a contributor may only open their own drafts.
   // Without this the page leaks another author's body/password to any
   // contributor who guesses a cid, even though the write endpoint already
@@ -127,7 +134,9 @@ if (cidNum > 0) {
 const isMarkdown = !post || (post.text && post.text.indexOf('<!--markdown-->') >= 0);
 
 // Build preview URL using permalink pattern
-const previewUrl = isEdit && post ? buildPermalink(post, urls.siteUrl, options.permalinkPattern, undefined, options.timezone) : '';
+const previewUrl = isEdit && post
+  ? buildPermalink({ ...post, category: permalinkCategory }, urls.siteUrl, options.permalinkPattern, undefined, options.timezone)
+  : '';
 const writePostHookExtra = { options, post, user, isEdit, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime };
 const writePostOptionHtml = await applyFilterSafely(ctx, 'admin:writePost:option', '', writePostHookExtra);
 const writePostAdvanceOptionHtml = await applyFilterSafely(ctx, 'admin:writePost:advanceOption', '', writePostHookExtra);

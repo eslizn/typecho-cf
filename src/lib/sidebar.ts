@@ -7,6 +7,7 @@ import { eq, desc, and, gt, gte, lt, lte, or, sql } from 'drizzle-orm';
 import type { Database } from '@/db';
 import { schema } from '@/db';
 import { buildPermalink, buildCategoryLink, buildDateLink } from '@/lib/content';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { applyFilterSafely, type HookContext } from '@/lib/plugin';
 import { publishedPostCondition, nowSeconds } from '@/lib/content-visibility';
 import { getMonthBounds, getTimezoneDateParts, type TimezoneSetting } from '@/lib/timezone';
@@ -108,6 +109,7 @@ export async function loadSidebarData(
         slug: schema.contents.slug,
         type: schema.contents.type,
         created: schema.contents.created,
+        category: permalinkCategorySql(permalinkPattern),
       })
       .from(schema.contents)
       .where(publishedPostCondition())
@@ -125,6 +127,7 @@ export async function loadSidebarData(
         contentSlug: schema.contents.slug,
         contentType: schema.contents.type,
         contentCreated: schema.contents.created,
+        category: permalinkCategorySql(permalinkPattern),
       })
       .from(schema.comments)
       .innerJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
@@ -165,7 +168,7 @@ export async function loadSidebarData(
   const recentPosts = recentPostRows.map((p) => ({
     title: p.title || ctx.i18n?.t('core.content.untitled', {}, 'Untitled') || 'Untitled',
     permalink: buildPermalink(
-      { cid: p.cid, slug: p.slug, type: p.type, created: p.created },
+      p,
       siteUrl,
       permalinkPattern,
       undefined,
@@ -177,7 +180,7 @@ export async function loadSidebarData(
     author: c.author || ctx.i18n?.t('core.comment.anonymous', {}, 'Anonymous') || 'Anonymous',
     excerpt: (c.text || '').replace(/<[^>]+>/g, '').substring(0, 35) + (c.text && c.text.length > 35 ? '...' : ''),
     permalink: `${buildPermalink(
-      { cid: c.cid ?? 0, slug: c.contentSlug, type: c.contentType, created: c.contentCreated },
+      { cid: c.cid ?? 0, slug: c.contentSlug, type: c.contentType, created: c.contentCreated, category: c.category },
       siteUrl,
       permalinkPattern,
       pagePattern,

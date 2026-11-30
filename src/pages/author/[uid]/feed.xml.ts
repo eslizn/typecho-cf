@@ -2,7 +2,8 @@ import type { APIRoute } from 'astro';
 import { schema } from '@/db';
 import { generateRss2 } from '@/lib/feed';
 import { clampFeedItems, buildFeedItem, getFeedRuntime, renderFeedResponse } from '@/lib/feed-helpers';
-import { eq, and, desc } from 'drizzle-orm';
+import { eq, and, desc, getTableColumns } from 'drizzle-orm';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { publicFeedCondition, publishedPostCondition } from '@/lib/content-visibility';
 
 export const GET: APIRoute = async ({ request, locals, params }) => {
@@ -18,7 +19,7 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
 
   const limit = clampFeedItems(options.feedItems);
   const posts = await db
-    .select()
+    .select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
     .from(schema.contents)
     .where(
       and(

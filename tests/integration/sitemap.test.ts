@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import * as schema from '@/db/schema';
 import { createTestDb, disposeTestDb, type TestDatabase } from '../helpers';
-import { resetOptionsSnapshot } from '@/lib/options';
+import { computeUrls, loadOptions, resetOptionsSnapshot } from '@/lib/options';
+import type { RequestContext } from '@/lib/context';
+import { prepareIndexData, preparePostData } from '@/lib/page-data';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { advanceOptionsSnapshotGeneration } from '@/lib/options-snapshot-generation';
 import { resetCacheVersionMemo } from '@/lib/cache';
 
@@ -62,6 +65,42 @@ function indexLocations(xml: string): URL[] {
 }
 
 describe('GET /sitemap.xml and sitemap shards', () => {
+  it('publishes the same category permalink as the archive and post detail', async () => {
+    await testDb.update(schema.options)
+      .set({ value: '/{category}/{slug}.html' })
+      .where(eq(schema.options.name, 'permalinkPattern'));
+    const [post] = await testDb.insert(schema.contents).values({
+      slug: 'article', type: 'post', status: 'publish', created: 1_000, modified: 1_000,
+    }).returning();
+    const terms = await testDb.insert(schema.metas).values([
+      { type: 'category', slug: null },
+      { type: 'tag', slug: 'not-a-category' },
+      { type: 'category', slug: 'primary' },
+      { type: 'category', slug: 'secondary' },
+    ]).returning();
+    await testDb.insert(schema.relationships).values(terms.toReversed().map(term => ({ cid: post.cid, mid: term.mid })));
+    const db = testDb as unknown as RequestContext['db'];
+    const options = await loadOptions(db);
+    const ctx = { db, options, urls: computeUrls(options), activatedPlugins: new Set<string>() } as RequestContext;
+    const canonical = `${SITE_URL}/primary/article.html`;
+    const archive = await prepareIndexData(ctx, SITE_URL, {}, new URL(SITE_URL));
+    const detail = await preparePostData(ctx, post.cid, canonical, null);
+    expect(archive.posts[0].permalink).toBe(canonical);
+    expect(detail).toMatchObject({ post: { permalink: canonical } });
+    // Relation queries alias the outer table, unlike the Sitemap SELECT.
+    const relationPost = await db.query.contents.findFirst({
+      where: eq(schema.contents.cid, post.cid),
+      extras: fields => ({
+        category: permalinkCategorySql(options.permalinkPattern, sql`${fields.cid}`).as('permalink_category'),
+      }),
+    });
+    expect(relationPost?.category).toBe('primary');
+
+    const url = new URL(`${SITE_URL}/sitemap/1.xml`);
+    const shard = await sitemapShard({ params: { part: '1' }, url, locals: {} } as any);
+    expect(indexLocations(await shard.text()).map(location => location.href)).toEqual([canonical]);
+  });
+
   it('covers more than 5000 public URLs without gaps or duplicates across keyset shards', async () => {
     await insertManyPosts(5005);
     await testDb.insert(schema.contents).values([

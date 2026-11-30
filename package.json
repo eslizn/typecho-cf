@@ -39,8 +39,8 @@
     "test:coverage": "vitest run --coverage"
   },
   "dependencies": {
-    "@astrojs/cloudflare": "^14.4.8",
-    "astro": "^7.4.12",
+    "@astrojs/cloudflare": "^14.4.9",
+    "astro": "^7.4.13",
     "drizzle-orm": "^0.45.4",
     "marked": "^18.2.1",
     "sanitize-html": "^2.18.2",

@@ -74,8 +74,9 @@ describe('ensure queues deployment helper', () => {
     });
     const runner = vi.fn(() => commandResult(0));
     const logger = { log: vi.fn() } as unknown as Console;
+    const sourceConfigPath = join(rootDir, 'wrangler.jsonc');
     const result = await ensureQueues({ rootDir, runner, logger, queueMode: 'no-queue' });
-    expect(result).toMatchObject({ queueNames: [], created: [], configPath: join(rootDir, 'wrangler.jsonc') });
+    expect(result).toMatchObject({ queueNames: [], created: [], configPath: sourceConfigPath });
     expect(runner).not.toHaveBeenCalled();
 
     const buildConfigPath = getQueueBuildConfigPath(rootDir, 'no-queue');
@@ -92,7 +93,7 @@ describe('ensure queues deployment helper', () => {
       env: { preview: { vars: { SITE_TITLE: 'Preview' }, triggers: { crons: [] } } },
     });
     expect(getQueueBuildConfigPath(rootDir, 'with-queue')).toBeUndefined();
-    expect(readFileSync(result.configPath, 'utf8')).toContain('"queues"');
+    expect(readFileSync(sourceConfigPath, 'utf8')).toContain('"queues"');
   });
 
   it('selects no-queue mode only through an explicit valid value', async () => {

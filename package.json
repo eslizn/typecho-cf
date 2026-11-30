@@ -1,7 +1,7 @@
 {
   "name": "typecho",
   "type": "module",
-  "packageManager": "pnpm@12.21.0",
+  "packageManager": "pnpm@12.23.0",
   "version": "0.1.0",
   "description": "Typecho blog rewrite with Astro + Cloudflare Workers + D1",
   "cloudflare": {

@@ -42,7 +42,7 @@
     "@astrojs/cloudflare": "^14.4.9",
     "astro": "^7.4.13",
     "drizzle-orm": "^0.45.4",
-    "marked": "^18.2.1",
+    "marked": "^18.3.0",
     "sanitize-html": "^2.18.2",
     "semver": "^7.8.6",
     "typecho-plugin-ai": "workspace:*",

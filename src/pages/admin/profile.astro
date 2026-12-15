@@ -107,6 +107,7 @@ const profileBottomHtml = await applyFilterSafely(ctx, 'admin:profile:bottom', '
         </ul>
         <input type="hidden" name="screenName" value={user!.screenName || ''} />
         <input type="hidden" name="mail" value={user!.mail || ''} />
+        <input type="hidden" name="url" value={user!.url || ''} />
         <ul class="typecho-option typecho-option-submit">
           <li>
             <button type="submit" class="btn primary">{ctx.i18n.t('admin.profile.updatePassword', {}, 'Update password')}</button>

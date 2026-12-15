@@ -191,4 +191,36 @@ describe('task envelope', () => {
   ])('rejects invalid local slots: %j', (input) => {
     expect(() => parseTaskEnvelope(input)).toThrow();
   });
+
+  it('rejects deeply nested payloads beyond the depth guard', () => {
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 70; i += 1) {
+      deep = { nested: deep };
+    }
+    expect(() => createTaskEnvelope({ ...validEnvelope, payload: deep })).toThrow(/depth/i);
+    expect(() => parseTaskEnvelope({ ...validEnvelope, payload: deep })).toThrow(/depth/i);
+  });
+
+  it.each([
+    { password: 'secret' },
+    { nested: { user_password: 'secret' } },
+    { cookie: 'session=abc' },
+    { authorization: 'Bearer tok' },
+    { csrfToken: 'tok' },
+    { access_token: 'tok' },
+    { apiKey: 'key-123' },
+    { headers: { authorization: 'Bearer tok' } },
+    { items: [{ clientSecret: 'shh' }] },
+  ])('rejects sensitive payload keys per AGENTS.md §13.2: %j', (payload) => {
+    expect(() => createTaskEnvelope({ ...validEnvelope, payload })).toThrow(/sensitive field/i);
+    expect(() => parseTaskEnvelope({ ...validEnvelope, payload })).toThrow(/sensitive field/i);
+  });
+
+  it('allows non-sensitive boolean/metadata flags such as hasPassword and maxTokens', () => {
+    const envelope = createTaskEnvelope({
+      ...validEnvelope,
+      payload: { cid: 42, hasPassword: true, isPasswordProtected: false, maxTokens: 512 },
+    });
+    expect(envelope.payload).toEqual({ cid: 42, hasPassword: true, isPasswordProtected: false, maxTokens: 512 });
+  });
 });

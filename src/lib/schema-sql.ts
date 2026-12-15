@@ -39,7 +39,7 @@ function buildCreateTable(table: SQLiteTable): string {
       }
     }
 
-    if (col.notNull && !col.primary) {
+    if (col.notNull) {
       parts.push('NOT NULL');
     }
 

@@ -134,4 +134,30 @@ describe('Cloudflare task queue provider', () => {
       metrics: { backlogCount: 2, backlogBytes: 512 },
     });
   });
+
+  it('validates settings through plugin:config:beforeSave', () => {
+    let beforeSave: Function | undefined;
+    init({
+      pluginId: DEFAULT_QUEUE_PROVIDER_ID,
+      registerCapability: vi.fn(),
+      registerTranslations: vi.fn(),
+      addHook: (point: string, _owner: string, handler: Function) => {
+        if (point === 'plugin:config:beforeSave') beforeSave = handler;
+      },
+    } as unknown as PluginInitContext);
+
+    expect(beforeSave).toBeTypeOf('function');
+    expect(beforeSave!({ success: true }, {
+      pluginId: DEFAULT_QUEUE_PROVIDER_ID,
+      settings: { queueName: 'my-queue', accountId: 'acc_1', apiToken: '' },
+    })).toMatchObject({ success: false });
+
+    expect(beforeSave!({ success: true }, {
+      pluginId: DEFAULT_QUEUE_PROVIDER_ID,
+      settings: { queueName: ' my-queue ', accountId: 'acc_1', apiToken: 'tok_1' },
+    })).toEqual({
+      success: true,
+      settings: { queueName: 'my-queue', accountId: 'acc_1', apiToken: 'tok_1' },
+    });
+  });
 });

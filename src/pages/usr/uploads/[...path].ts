@@ -20,6 +20,14 @@ export const GET: APIRoute = async ({ params, locals, request }) => {
     if (!metadata) {
       return new Response(i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 });
     }
+    const ifNoneMatch = request.headers.get('if-none-match');
+    if (ifNoneMatch && etagMatches(ifNoneMatch, metadata.httpEtag)) {
+      const notModifiedHeaders = new Headers({
+        ETag: metadata.httpEtag,
+        'Cache-Control': 'public, max-age=0, must-revalidate',
+      });
+      return await applySecurityHeaders(new Response(null, { status: 304, headers: notModifiedHeaders }), { request, upload: true });
+    }
     const cacheUrl = new URL(request.url);
     cacheUrl.searchParams.set('__typecho_upload_etag', metadata.httpEtag);
     const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
@@ -34,13 +42,14 @@ export const GET: APIRoute = async ({ params, locals, request }) => {
 
     const headers = new Headers();
     const mimeType = object.httpMetadata?.contentType || 'application/octet-stream';
+    const baseMime = mimeType.split(';', 1)[0].trim().toLowerCase();
     headers.set('Content-Type', mimeType);
 
     // G5-6: SVGs may contain inline scripts. Even though the upload
     // pipeline already pins Content-Disposition: attachment for them,
     // we re-pin here in case the bucket has older entries created
-    // before the SVG hardening landed.
-    if (mimeType === 'image/svg+xml') {
+    // before the SVG hardening landed (including parameterized MIME values).
+    if (baseMime === 'image/svg+xml') {
       headers.set('Content-Disposition', object.httpMetadata?.contentDisposition || 'attachment');
     } else if (object.httpMetadata?.contentDisposition) {
       headers.set('Content-Disposition', object.httpMetadata.contentDisposition);
@@ -87,4 +96,21 @@ function browserRevalidatedResponse(response: Response): Response {
     statusText: response.statusText,
     headers,
   });
+}
+
+function stripWeakPrefix(etag: string): string {
+  const trimmed = etag.trim();
+  return trimmed.startsWith('W/') ? trimmed.slice(2).trim() : trimmed;
+}
+
+function etagMatches(ifNoneMatch: string, currentEtag: string): boolean {
+  const current = stripWeakPrefix(currentEtag);
+  if (!current) return false;
+  const trimmed = ifNoneMatch.trim();
+  if (trimmed === '*') return true;
+  for (const part of trimmed.split(',')) {
+    const candidate = stripWeakPrefix(part);
+    if (candidate === '*' || candidate === current) return true;
+  }
+  return false;
 }

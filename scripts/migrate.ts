@@ -26,13 +26,17 @@
 import { createClient, type Client } from '@libsql/client/node';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { execSync, exec } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const execAsync = promisify(exec);
+const projectRoot = path.resolve(__dirname, '..');
+const WRANGLER_CLI = require.resolve('wrangler');
+const execFileAsync = promisify(execFile);
 
 // ─── CLI Arguments ───────────────────────────────────────────────────────────
 
@@ -45,6 +49,13 @@ interface MigrateOptions {
   siteUrl: string;       // New site URL for attachment rewriting
   d1Name: string;        // D1 database name
   r2Bucket: string;      // R2 bucket name
+}
+
+export function validateTablePrefix(prefix: string): string {
+  if (!/^[A-Za-z0-9_]*$/.test(prefix)) {
+    throw new Error(`Invalid table prefix: ${JSON.stringify(prefix)} (only ASCII letters, digits, and underscores are allowed)`);
+  }
+  return prefix;
 }
 
 function parseArgs(): MigrateOptions {
@@ -66,8 +77,15 @@ function parseArgs(): MigrateOptions {
         opts.source = args[++i]; break;
       case '--uploads': case '-u':
         opts.uploads = args[++i]; break;
-      case '--target': case '-t':
-        opts.target = args[++i] as 'cloudflare' | 'local'; break;
+      case '--target': case '-t': {
+        const value = args[++i];
+        if (value !== 'local' && value !== 'cloudflare') {
+          console.error(`❌ Invalid --target value: ${JSON.stringify(value)} (expected "local" or "cloudflare")`);
+          process.exit(1);
+        }
+        opts.target = value;
+        break;
+      }
       case '--prefix':
         opts.prefix = args[++i]; break;
       case '--dry-run': case '-n':
@@ -81,6 +99,13 @@ function parseArgs(): MigrateOptions {
       case '--help': case '-h':
         printHelp(); process.exit(0);
     }
+  }
+
+  try {
+    opts.prefix = validateTablePrefix(opts.prefix ?? '');
+  } catch (err) {
+    console.error(`❌ ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
   }
 
   if (!opts.source) {
@@ -140,7 +165,7 @@ class SourceReader {
 
   constructor(dbPath: string, prefix: string) {
     this.db = createClient({ url: pathToFileURL(dbPath).href });
-    this.prefix = prefix;
+    this.prefix = validateTablePrefix(prefix);
   }
 
   private table(name: string): string {
@@ -158,7 +183,9 @@ class SourceReader {
 
   private async selectAll(name: string): Promise<SourceRow[]> {
     if (!await this.tableExists(name)) return [];
-    const result = await this.db.execute(`SELECT * FROM ${this.table(name)}`);
+    const tableName = this.table(name);
+    const quotedTable = `"${tableName.replace(/"/g, '""')}"`;
+    const result = await this.db.execute(`SELECT * FROM ${quotedTable}`);
     return result.rows as SourceRow[];
   }
 
@@ -203,12 +230,12 @@ class SourceReader {
  * We keep old hashes as-is with a $PHPASS$ prefix marker,
  * so the app can recognize them and prompt for password reset.
  *
- * If already in our $SHA256$ format, keep as-is.
+ * If already in our $PBKDF2$ or legacy $SHA256$ format, keep as-is.
  */
-function convertPasswordHash(hash: string | null): string {
+export function convertPasswordHash(hash: string | null): string {
   if (!hash) return '';
-  // Already our format
-  if (hash.startsWith('$SHA256$')) return hash;
+  // Already Typecho-CF format
+  if (hash.startsWith('$PBKDF2$') || hash.startsWith('$SHA256$')) return hash;
   // PHP phpass format: $P$B... or $H$...
   if (hash.startsWith('$P$') || hash.startsWith('$H$')) {
     return `$PHPASS$${hash}`;
@@ -365,7 +392,7 @@ function transformOptionValue(name: string, value: string | null, siteUrl: strin
  * In the new system, attachment text is JSON:
  *   {"name":"image.jpg","path":"usr/uploads/2024/03/image.jpg","size":12345,"type":"image/jpeg","url":"https://..."}
  */
-function rewriteAttachmentText(text: string | null, siteUrl: string): string | null {
+export function rewriteAttachmentText(text: string | null, siteUrl: string): string | null {
   if (!text) return text;
 
   // Try JSON parse first (already new format)
@@ -382,11 +409,13 @@ function rewriteAttachmentText(text: string | null, siteUrl: string): string | n
   // Parse PHP serialized attachment data
   const phpMeta = parsePhpSerializedAttachment(text);
   if (phpMeta) {
+    const parsedSize = Number(phpMeta.size);
+    const rawMime = phpMeta.mime || (phpMeta.type?.includes('/') ? phpMeta.type : '');
     const newMeta: Record<string, any> = {
       name: phpMeta.name || '',
       path: phpMeta.path ? phpMeta.path.replace(/^\//, '') : '',
-      size: phpMeta.size || 0,
-      type: phpMeta.type || guessMimeType(phpMeta.name || ''),
+      size: Number.isFinite(parsedSize) && parsedSize >= 0 ? parsedSize : 0,
+      type: rawMime || guessMimeType(phpMeta.name || ''),
     };
     if (siteUrl && newMeta.path) {
       newMeta.url = `${siteUrl.replace(/\/$/, '')}/${newMeta.path}`;
@@ -559,35 +588,42 @@ class WranglerWriter extends TargetWriter {
   private r2Bucket: string;
   private tempDir: string;
   private isLocal: boolean;
+  private seq = 0;
 
   constructor(d1Name: string, r2Bucket: string, isLocal: boolean) {
     super();
     this.d1Name = d1Name;
     this.r2Bucket = r2Bucket;
     this.isLocal = isLocal;
-    this.tempDir = path.join(path.resolve(__dirname, '..'), '.migrate-temp');
+    this.tempDir = path.join(projectRoot, '.migrate-temp');
   }
 
   private get locationFlag(): string {
     return this.isLocal ? '--local' : '--remote';
   }
 
-  private exec(cmd: string): string {
-    try {
-      return execSync(cmd, { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] });
-    } catch (e: any) {
-      throw new Error(`Command failed: ${cmd}\n${e.stderr || e.message}`);
+  private execWrangler(args: string[]): string {
+    const result = spawnSync(process.execPath, [WRANGLER_CLI, ...args], {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: projectRoot,
+      windowsHide: true,
+    });
+    if (result.error || result.status !== 0) {
+      const detail = result.stderr || result.stdout || result.error?.message || `exit code ${result.status}`;
+      throw new Error(`wrangler ${args.join(' ')} failed:\n${detail}`);
     }
+    return result.stdout || '';
   }
 
   private execD1SQL(sql: string): void {
     // Write SQL to temp file then execute via wrangler
-    const tmpFile = path.join(this.tempDir, `migrate_${Date.now()}.sql`);
+    const tmpFile = path.join(this.tempDir, `migrate_${Date.now()}_${++this.seq}.sql`);
     fs.writeFileSync(tmpFile, sql, 'utf-8');
     try {
-      this.exec(`wrangler d1 execute ${this.d1Name} ${this.locationFlag} --file="${tmpFile}"`);
+      this.execWrangler(['d1', 'execute', this.d1Name, this.locationFlag, '--file', tmpFile]);
     } finally {
-      fs.unlinkSync(tmpFile);
+      fs.rmSync(tmpFile, { force: true });
     }
   }
 
@@ -597,10 +633,15 @@ class WranglerWriter extends TargetWriter {
     const target = this.isLocal ? 'local' : 'remote';
     console.log(`  🔄 Applying D1 migrations (${target})...`);
     try {
-      this.exec(`wrangler d1 migrations apply ${this.d1Name} ${this.locationFlag}`);
+      this.execWrangler(['d1', 'migrations', 'apply', this.d1Name, this.locationFlag]);
       console.log('  ✅ D1 migrations applied');
     } catch (e: any) {
-      console.log('  ⚠️  D1 migrations may already be applied:', e.message?.substring(0, 100));
+      const message = e instanceof Error ? e.message : String(e);
+      if (/already exists|already applied/i.test(message)) {
+        console.log('  ⚠️  D1 schema/migrations already present, continuing:', message.split('\n')[0]);
+      } else {
+        throw e;
+      }
     }
   }
 
@@ -819,12 +860,16 @@ class WranglerWriter extends TargetWriter {
 
   async uploadFile(relativePath: string, absolutePath: string): Promise<boolean> {
     const r2Key = `usr/uploads/${relativePath}`;
-    const cmd = `wrangler r2 object put "${this.r2Bucket}/${r2Key}" --file="${absolutePath}" ${this.locationFlag}`;
+    const args = ['r2', 'object', 'put', `${this.r2Bucket}/${r2Key}`, '--file', absolutePath, this.locationFlag];
     try {
-      await execAsync(cmd, { encoding: 'utf-8' });
+      await execFileAsync(process.execPath, [WRANGLER_CLI, ...args], {
+        encoding: 'utf-8',
+        cwd: projectRoot,
+        windowsHide: true,
+      });
       return true;
     } catch (e: any) {
-      throw new Error(`Upload failed: ${cmd}\n${e.stderr || e.message}`);
+      throw new Error(`Upload failed (${r2Key}):\n${e.stderr || e.message}`);
     }
   }
 
@@ -1019,6 +1064,7 @@ async function main() {
   console.log('╚══════════════════════════════════════════════╝');
 
   if (stats.errors.length > 0) {
+    process.exitCode = 1;
     console.log();
     console.log(`⚠️  ${stats.errors.length} error(s) during migration:`);
     for (const err of stats.errors.slice(0, 20)) {
@@ -1034,30 +1080,32 @@ async function main() {
     console.log('🔍 This was a dry run. No changes were made.');
     console.log('   Remove --dry-run to perform the actual migration.');
   } else {
-    console.log('✅ Migration complete!');
+    console.log(stats.errors.length > 0 ? '⚠️  Migration finished with errors.' : '✅ Migration complete!');
     if (opts.target === 'local') {
       console.log();
       console.log('📌 Next steps:');
-      console.log('   1. Copy data/typecho.db to .wrangler/state/v3/d1/ (or use wrangler d1 execute --local)');
-      console.log('   2. Run: npx wrangler dev');
+      console.log('   1. Reset legacy user passwords:');
+      console.log('      pnpm run ops user reset-password --user <username>');
+      console.log('   2. Start local dev server: pnpm run dev');
       console.log();
-      console.log('   ⚠️  User passwords from old Typecho use PHP phpass format.');
-      console.log('   They are marked with $PHPASS$ prefix and will need to be reset');
-      console.log('   via the admin panel (or use the forgot password flow).');
+      console.log('   ⚠️  User passwords from old Typecho use PHP phpass format ($PHPASS$ marker)');
+      console.log('   and must be reset before signing in.');
     } else {
       console.log();
       console.log('📌 Next steps:');
-      console.log('   1. Verify data at: https://dash.cloudflare.com/ → D1 → typecho-cf-db');
-      console.log('   2. Deploy: npx wrangler deploy');
+      console.log(`   1. Verify data at: https://dash.cloudflare.com/ → D1 → ${opts.d1Name}`);
+      console.log('   2. Reset legacy user passwords:');
+      console.log('      pnpm run ops user reset-password --user <username> --target cloudflare');
+      console.log('   3. Deploy: pnpm run deploy');
       console.log();
-      console.log('   ⚠️  User passwords from old Typecho use PHP phpass format.');
-      console.log('   They are marked with $PHPASS$ prefix and will need to be reset.');
+      console.log('   ⚠️  User passwords from old Typecho use PHP phpass format ($PHPASS$ marker)');
+      console.log('   and must be reset before signing in.');
     }
   }
 }
 
 const isMainModule = Boolean(process.argv[1]) &&
-  import.meta.url === pathToFileURL(process.argv[1]).href;
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isMainModule) {
   main().catch(err => {

@@ -296,6 +296,61 @@ describe('plugin loader declared dependencies', () => {
       message: expect.stringContaining('but 3.2.1 is installed'),
     }]);
   });
+
+  it('preserves manifest fields when id is omitted and normalizes ./ entry paths', () => {
+    const root = mkdtempSync(join(tmpdir(), 'typecho-plugin-loader-'));
+    temporaryRoots.push(root);
+
+    const pkgName = 'typecho-plugin-no-id';
+    const dir = join(root, 'src', 'plugins', pkgName);
+    mkdirSync(join(dir, 'dist'), { recursive: true });
+    writePackage(dir, {
+      name: pkgName,
+      version: '1.2.3',
+      keywords: ['typecho', 'plugin'],
+      typecho: {
+        plugin: {
+          name: 'Custom Display Name',
+          entry: './dist/main.js',
+          config: { enabled: { type: 'checkbox', label: 'Enabled', default: '1' } },
+        },
+      },
+    });
+    writeFileSync(join(dir, 'dist', 'main.js'), 'export default function init() {}');
+    writePackage(root, { dependencies: { [pkgName]: `file:src/plugins/${pkgName}` } });
+
+    const [plugin] = discoverPlugins(root);
+    expect(plugin.id).toBe(pkgName);
+    expect(plugin.manifest.name).toBe('Custom Display Name');
+    expect(plugin.manifest.config).toEqual({ enabled: { type: 'checkbox', label: 'Enabled', default: '1' } });
+    expect(plugin.entryFile).toBe('dist/main.js');
+    expect(plugin.importPath).toBe(`/src/plugins/${pkgName}/dist/main.js`);
+  });
+
+  it('does not flag installed non-plugin libraries whose name contains plugin', () => {
+    const root = mkdtempSync(join(tmpdir(), 'typecho-plugin-loader-'));
+    temporaryRoots.push(root);
+
+    const host = 'typecho-plugin-host';
+    const helperLib = 'markdown-it-plugin-helper';
+    writePlugin(join(root, 'node_modules', host), host);
+    writePackage(join(root, 'node_modules', host), {
+      name: host,
+      version: '1.0.0',
+      keywords: ['typecho', 'plugin'],
+      typecho: { plugin: { id: host, name: host } },
+      dependencies: { [helperLib]: '^1.0.0' },
+    });
+    writePackage(join(root, 'node_modules', helperLib), {
+      name: helperLib,
+      version: '1.0.0',
+      keywords: ['markdown'],
+    });
+    writePackage(root, { dependencies: { [host]: '1.0.0' } });
+
+    const [plugin] = discoverPlugins(root);
+    expect(plugin.issues).toEqual([]);
+  });
 });
 
 

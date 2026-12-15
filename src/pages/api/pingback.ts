@@ -1,5 +1,5 @@
 import type { APIRoute } from 'astro';
-import { and, eq, inArray, lte } from 'drizzle-orm';
+import { and, eq, inArray, isNull, lte, or } from 'drizzle-orm';
 import { getDb, schema, type Database } from '@/db';
 import { loadOptions, type SiteOptions } from '@/lib/options';
 import { getRequestCoreContextFromLocals, getClientIp } from '@/lib/context';
@@ -9,13 +9,28 @@ import { trackSlidingWindow } from '@/lib/login-rate-limit';
 import { compilePermalinkPattern, decodePathnameForMatching, DEFAULT_PERMALINK_PATTERNS } from '@/lib/permalink-pattern';
 import { nowSeconds } from '@/lib/content-visibility';
 import { env } from 'cloudflare:workers';
-import { InputError, readBoundedText } from '@/lib/input';
+import { InputError, parsePositiveInteger, readBoundedText } from '@/lib/input';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 
+function unescapeXmlEntities(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
 function xmlParams(xml: string): string[] {
-  const pattern = /<param>\s*<value>(?:<string>)?([\s\S]*?)(?:<\/string>)?<\/value>\s*<\/param>/gi;
+  const pattern = /<param>\s*<value>\s*(?:<string>([\s\S]*?)<\/string>|([\s\S]*?))\s*<\/value>\s*<\/param>/gi;
   return [...xml.matchAll(pattern)]
-    .map(match => match[1].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>'));
+    .map(match => unescapeXmlEntities((match[1] ?? match[2] ?? '').trim()));
+}
+
+function isPingbackMethod(xml: string): boolean {
+  const methodMatch = xml.match(/<methodName>\s*([^<\s]+)\s*<\/methodName>/i);
+  if (!methodMatch) return true;
+  return methodMatch[1].toLowerCase() === 'pingback.ping';
 }
 
 export const POST: APIRoute = async ({ request, locals }) => {
@@ -27,6 +42,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
   let xml: string;
   try { xml = await readBoundedText(request, REQUEST_BODY_LIMITS.publicForm); }
   catch (error) { return new Response(error instanceof Error ? error.message : 'invalid', { status: error instanceof InputError ? error.status : 400 }); }
+  if (!isPingbackMethod(xml)) return new Response('invalid-method', { status: 400 });
   const [source, target] = xmlParams(xml);
   if (!source || !target) return new Response('invalid', { status: 400 });
 
@@ -96,12 +112,13 @@ export async function resolvePingbackTarget(
     const conditions = [
       eq(schema.contents.status, 'publish'),
       inArray(schema.contents.type, attempt.types),
-      // A scheduled post's URL is not live yet: it must not accept pings.
+      // A scheduled or password-protected row must not accept pings.
       lte(schema.contents.created, nowSeconds()),
+      or(isNull(schema.contents.password), eq(schema.contents.password, '')),
     ];
     if (match.groups.cid) {
-      const cid = parseInt(match.groups.cid, 10);
-      if (Number.isFinite(cid) && cid > 0) conditions.push(eq(schema.contents.cid, cid));
+      const cid = parsePositiveInteger(match.groups.cid);
+      if (cid) conditions.push(eq(schema.contents.cid, cid));
       else continue;
     } else if (match.groups.slug) {
       conditions.push(eq(schema.contents.slug, match.groups.slug));

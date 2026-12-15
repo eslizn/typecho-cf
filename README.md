@@ -181,8 +181,8 @@ pnpm run ops db migrate --target local --dry-run \
 密码哈希算法不兼容（PHP phpass → PBKDF2-SHA256），迁移后需重置密码：
 
 ```bash
-pnpm run ops user reset-password                    # 本地
-pnpm run ops user reset-password --target cloudflare # Cloudflare
+pnpm run ops user reset-password --user <username>                     # 本地
+pnpm run ops user reset-password --user <username> --target cloudflare # Cloudflare
 ```
 
 ---

@@ -56,8 +56,8 @@ const { options, urls, user, csrfToken } = ctx;
           </ul>
           <p>
             {ctx.i18n.t('admin.field.feedItems', {}, 'Feed items')}
-            <input type="text" id="postsListSize" name="postsListSize" class="text-s mono admin-width-40"
-              value={options.postsListSize || '10'} />
+            <input type="text" id="feedItems" name="feedItems" class="text-s mono admin-width-40"
+              value={options.feedItems || '10'} />
             {ctx.i18n.t('admin.unit.articles', {}, 'posts')}
           </p>
         </li>

@@ -194,6 +194,12 @@ function copyKnownRequestFields(value: Record<string, unknown>, request: AiChatR
   for (const key of scalarKeys) {
     if (Object.hasOwn(value, key)) (request as unknown as Record<string, unknown>)[key] = value[key];
   }
+  for (const penaltyKey of ['presence_penalty', 'frequency_penalty'] as const) {
+    const raw = (request as unknown as Record<string, unknown>)[penaltyKey];
+    if (raw !== undefined && (typeof raw !== 'number' || !Number.isFinite(raw) || raw < -2 || raw > 2)) {
+      throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, `${penaltyKey} must be a number between -2 and 2.`);
+    }
+  }
 }
 
 function parseMessage(value: unknown): AiChatMessage {
@@ -301,7 +307,7 @@ function parseFunctionCallChoice(value: unknown): NonNullable<AiChatRequest['fun
   return { name: call.name };
 }
 
-function authenticateBearer(request: Request, tokens: ReadonlyArray<string>): Response | null {
+export function hasValidBearerToken(request: Request, tokens: ReadonlyArray<string>): boolean {
   const header = request.headers.get('authorization') || '';
   const match = /^Bearer[ \t]+([^ \t\r\n]+)$/i.exec(header);
   const candidate = match && match[1].length <= 4096 ? match[1] : '';
@@ -313,11 +319,17 @@ function authenticateBearer(request: Request, tokens: ReadonlyArray<string>): Re
     const matches = token.length > 0 ? timeSafeEqual(candidate, token) : false;
     if (matches) valid = true;
   }
+  return valid;
+}
+
+function authenticateBearer(request: Request, tokens: ReadonlyArray<string>): Response | null {
   const key = getClientIp(request) || 'unknown';
   const now = Date.now();
   const current = failedAuth.get(key);
   if (current && current.resetAt <= now) failedAuth.delete(key);
-  if (valid) {
+  // A valid Bearer token is still accepted even if the IP hit the invalid-token
+  // rate limit, so shared-NAT bad actors cannot lock out legitimate callers.
+  if (hasValidBearerToken(request, tokens)) {
     failedAuth.delete(key);
     return null;
   }
@@ -349,15 +361,13 @@ function authenticateBearer(request: Request, tokens: ReadonlyArray<string>): Re
       if (failedAuth.size <= AUTH_FAILURE_MAX_KEYS) break;
     }
   }
-  {
-    return openAiErrorResponse(
-      'Invalid or missing bearer token.',
-      'authentication_error',
-      'invalid_api_key',
-      401,
-      { 'WWW-Authenticate': 'Bearer' },
-    );
-  }
+  return openAiErrorResponse(
+    'Invalid or missing bearer token.',
+    'authentication_error',
+    'invalid_api_key',
+    401,
+    { 'WWW-Authenticate': 'Bearer' },
+  );
 }
 
 function methodNotAllowed(method: string): Response {

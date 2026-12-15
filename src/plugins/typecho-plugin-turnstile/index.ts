@@ -60,11 +60,12 @@ function addCspSource(directives: CspDirectives, key: string, sources: string[])
 }
 
 async function verifyTurnstile(token: string, secret: string, remoteIp: string): Promise<TurnstileVerifyResponse> {
-  const body = new URLSearchParams({
+  const params: Record<string, string> = {
     secret,
     response: token,
-    remoteip: remoteIp,
-  });
+  };
+  if (remoteIp) params.remoteip = remoteIp;
+  const body = new URLSearchParams(params);
 
   const resp = await fetchWithTimeout(
     'https://challenges.cloudflare.com/turnstile/v0/siteverify',
@@ -87,12 +88,19 @@ function buildSnippet(options: Record<string, unknown> | undefined, formId: stri
 
   const headHtml = `<script is:inline>
 (function() {
+  window.__typechoTurnstileFindInput = window.__typechoTurnstileFindInput || function(form, inputName) {
+    var inputs = form.getElementsByTagName("input");
+    for (var i = 0; i < inputs.length; i += 1) {
+      if (inputs[i].name === inputName) return inputs[i];
+    }
+    return null;
+  };
   window.__typechoTurnstilePending = window.__typechoTurnstilePending || null;
   window.__typechoTurnstileSubmit = window.__typechoTurnstileSubmit || function(token) {
     var pending = window.__typechoTurnstilePending;
     if (!pending || !pending.form) return;
 
-    var old = pending.form.querySelector('input[name="' + pending.inputName + '"]');
+    var old = window.__typechoTurnstileFindInput(pending.form, pending.inputName);
     if (old && old.parentNode) old.parentNode.removeChild(old);
 
     var field = document.createElement("input");
@@ -152,8 +160,8 @@ function buildSnippet(options: Record<string, unknown> | undefined, formId: stri
   const appearanceAttr = escapeAttr(config.appearance);
   const onDemand = config.appearance === 'execute' || config.appearance === 'interaction-only';
   const executionAttr = escapeAttr(onDemand ? 'execute' : 'render');
-  const input = JSON.stringify(config.input);
-  const targetFormId = JSON.stringify(formId);
+  const input = safeJsonForScript(config.input);
+  const targetFormId = safeJsonForScript(formId);
   const containerIdValue = `typecho-turnstile-${formId}`;
   const containerIdAttr = escapeAttr(containerIdValue);
   const statusIdAttr = escapeAttr(`${containerIdValue}-status`);
@@ -187,7 +195,7 @@ function buildSnippet(options: Record<string, unknown> | undefined, formId: stri
   const placementHtml = formId === 'comment-form' ? `<script is:inline>
 (function() {
   var formId = ${targetFormId};
-  var containerId = ${JSON.stringify(containerIdValue)};
+  var containerId = ${safeJsonForScript(containerIdValue)};
   function placeWidget() {
     var form = document.getElementById(formId);
     var container = document.getElementById(containerId);
@@ -196,7 +204,11 @@ function buildSnippet(options: Record<string, unknown> | undefined, formId: stri
     var submit = form.querySelector('[type="submit"]');
     if (!widget || !submit || widget.parentNode === form) return;
     var submitBlock = submit.closest('p') || submit;
-    form.insertBefore(widget, submitBlock);
+    if (submitBlock.parentNode === form) {
+      form.insertBefore(widget, submitBlock);
+    } else if (submitBlock.parentNode) {
+      submitBlock.parentNode.insertBefore(widget, submitBlock);
+    }
   }
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", placeWidget);
@@ -218,11 +230,11 @@ function buildSnippet(options: Record<string, unknown> | undefined, formId: stri
     bodyHtml: `${widgetHtml}${placementHtml}<script is:inline>
 (function() {
   var inputName = ${input};
-  var containerId = ${JSON.stringify(containerIdValue)};
+  var containerId = ${safeJsonForScript(containerIdValue)};
   var messages = ${messages};
 
   function getTokenField(form) {
-    return form.querySelector('input[name="' + inputName + '"]');
+    return window.__typechoTurnstileFindInput(form, inputName);
   }
 
   function hasToken(form) {

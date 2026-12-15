@@ -6,5 +6,9 @@
   "plugin.typecho-plugin-queue.config.accountId.label": "Cloudflare 账户 ID",
   "plugin.typecho-plugin-queue.config.accountId.description": "可选。用于读取账户级队列配置与指标。",
   "plugin.typecho-plugin-queue.config.apiToken.label": "Cloudflare API Token",
-  "plugin.typecho-plugin-queue.config.apiToken.description": "可选。仅需 Queues Read 权限，保存在站点数据库的插件配置中。"
+  "plugin.typecho-plugin-queue.config.apiToken.description": "可选。仅需 Queues Read 权限，保存在站点数据库的插件配置中。",
+  "plugin.typecho-plugin-queue.error.invalidQueueName": "队列名称长度需为 1-255 个字符，且不能包含空白或控制字符。",
+  "plugin.typecho-plugin-queue.error.invalidAccountId": "Cloudflare 账户 ID 长度需为 1-64 位，仅支持字母、数字、下划线或连字符。",
+  "plugin.typecho-plugin-queue.error.invalidApiToken": "Cloudflare API Token 最多 512 个字符，且不能包含空白或控制字符。",
+  "plugin.typecho-plugin-queue.error.incompleteApiCredentials": "Cloudflare 账户 ID 与 API Token 需同时填写，或同时留空。"
 }

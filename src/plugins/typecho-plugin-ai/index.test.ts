@@ -158,9 +158,12 @@ describe('typecho-plugin-ai', () => {
       }),
     });
 
-    // Only aliases are published: an enabled model without an alias, a model
-    // behind a non-public base URL, and a disabled model all stay private.
-    expect(service.listOptions()).toEqual([{ value: 'chat', label: 'chat' }]);
+    // Enabled text chat models behind valid public HTTPS providers are published
+    // under their alias when set, or their upstream model name when unaliased.
+    expect(service.listOptions()).toEqual([
+      { value: 'chat', label: 'chat' },
+      { value: 'glm-4.7-air', label: 'glm-4.7-air' },
+    ]);
   });
 
   it('reports the capability failure to authenticated callers only', async () => {
@@ -245,6 +248,22 @@ describe('typecho-plugin-ai', () => {
 
     const upstreamName = selectAiModel(config(), { model: 'gpt-upstream', messages: [] });
     expect(upstreamName).toEqual({ reason: 'model-not-found' });
+
+    const unaliasedConfig = config({
+      providers: [{
+        name: 'primary',
+        baseUrl: BASE_URL,
+        apiKey: 'secret-key',
+        models: [{
+          model: 'glm-4.7-air',
+          enabled: true,
+          capabilities: ['ai.chat.generate'],
+          modalities: ['text'],
+        }],
+      }],
+    });
+    const unaliased = selectAiModel(unaliasedConfig, { model: 'glm-4.7-air', messages: [] });
+    expect(unaliased.candidate?.logicalModel).toBe('glm-4.7-air');
   });
 
   it('validates enabled upstream models through /models and falls back to one model endpoint', async () => {
@@ -1147,5 +1166,55 @@ describe('typecho-plugin-ai', () => {
       path: '/ai/v1/models', config: empty, service,
     });
     expect(unreachable?.status).toBe(401);
+  });
+
+  it('hides internal capability failure reason on 503 unless a valid Bearer token is presented', async () => {
+    const { context, hooks } = initContext();
+    init(context);
+    const route = hooks.get('request:route')!;
+    const options = {
+      'plugin:typecho-plugin-ai': JSON.stringify({
+        providers: [],
+        http: { enabled: true, basePath: '/ai', tokens: [{ id: 't1', token: 'valid-secret-token-12345' }] },
+      }),
+    };
+
+    const unauth = await route({ handled: false }, {
+      request: new Request('https://example.com/ai/v1/models', {
+        headers: { authorization: 'Bearer wrong-token' },
+      }),
+      path: '/ai/v1/models',
+      options,
+    });
+    expect(unauth.handled).toBe(true);
+    expect(unauth.response.status).toBe(503);
+    expect((await unauth.response.json()).error.code).toBe('no-available-model');
+
+    const authed = await route({ handled: false }, {
+      request: new Request('https://example.com/ai/v1/models', {
+        headers: { authorization: 'Bearer valid-secret-token-12345' },
+      }),
+      path: '/ai/v1/models',
+      options,
+    });
+    expect(authed.handled).toBe(true);
+    expect(authed.response.status).toBe(503);
+    expect((await authed.response.json()).error.code).toBe('unavailable');
+  });
+
+  it('rejects out-of-range presence_penalty and frequency_penalty values', () => {
+    expect(() => parseChatRequest({
+      messages: [{ role: 'user', content: 'hi' }],
+      presence_penalty: 3,
+    })).toThrow();
+    expect(() => parseChatRequest({
+      messages: [{ role: 'user', content: 'hi' }],
+      frequency_penalty: -2.5,
+    })).toThrow();
+    expect(parseChatRequest({
+      messages: [{ role: 'user', content: 'hi' }],
+      presence_penalty: 1.5,
+      frequency_penalty: -1.5,
+    })).toMatchObject({ presence_penalty: 1.5, frequency_penalty: -1.5 });
   });
 });

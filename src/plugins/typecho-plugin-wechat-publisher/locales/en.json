@@ -47,5 +47,9 @@
   "plugin.typecho-plugin-wechat-publisher.message.operation.uploadArticle": "Upload body image",
   "plugin.typecho-plugin-wechat-publisher.message.operation.createDraft": "Create WeChat draft",
   "plugin.typecho-plugin-wechat-publisher.message.operation.updateDraft": "Update WeChat draft",
-  "plugin.typecho-plugin-wechat-publisher.message.draftMediaMissing": "WeChat did not return a draft media ID."
+  "plugin.typecho-plugin-wechat-publisher.message.draftMediaMissing": "WeChat did not return a draft media ID.",
+  "plugin.typecho-plugin-wechat-publisher.message.imageBodyMissing": "The image response had no body.",
+  "plugin.typecho-plugin-wechat-publisher.message.imageTooLarge": "A single image exceeds the 10 MiB limit. Compress the image and try again.",
+  "plugin.typecho-plugin-wechat-publisher.message.syncImagesTooLarge": "Total images for this sync exceed the 30 MiB limit. Reduce or compress images and try again.",
+  "plugin.typecho-plugin-wechat-publisher.message.tooManyImages": "Post contains more than {limit} images. Reduce the image count and try again."
 }

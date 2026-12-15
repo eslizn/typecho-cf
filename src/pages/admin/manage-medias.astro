@@ -37,22 +37,15 @@ const [countResult, attachmentRows] = await db.batch([
   db.select({ count: sql<number>`count(*)` }).from(schema.contents).where(where),
   db.select({
     attachment: schema.contents,
-    authorName: sql<string | null>`(
-      SELECT ${schema.users.name} FROM ${schema.users}
-      WHERE ${schema.users.uid} = ${schema.contents.authorId}
-      LIMIT 1
-    )`,
-    authorScreenName: sql<string | null>`(
-      SELECT ${schema.users.screenName} FROM ${schema.users}
-      WHERE ${schema.users.uid} = ${schema.contents.authorId}
-      LIMIT 1
-    )`,
+    authorName: schema.users.name,
+    authorScreenName: schema.users.screenName,
     parentTitle: sql<string | null>`(
       SELECT parent.title FROM ${schema.contents} AS parent
       WHERE parent.cid = ${schema.contents.parent}
       LIMIT 1
     )`,
   }).from(schema.contents)
+    .leftJoin(schema.users, eq(schema.users.uid, schema.contents.authorId))
     .where(where)
     .orderBy(desc(schema.contents.created))
     .limit(pageSize)

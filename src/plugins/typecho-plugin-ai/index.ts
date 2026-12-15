@@ -13,6 +13,7 @@ import { AI_ERROR_CODES } from './errors';
 import { createAiChatService } from './chat';
 import {
   handleAiHttpRequest,
+  hasValidBearerToken,
   isAiHttpEndpointPath,
   isAiHttpRoutePath,
   openAiErrorResponse,
@@ -217,9 +218,12 @@ export default function init({
       if (!service) {
         console.error({ event: 'ai_http_capability_unavailable', reason, path: extra.path });
         // An authenticated caller gets the concrete resolution failure so the
-        // surface is diagnosable; an anonymous probe only learns that the
-        // endpoint cannot answer.
-        const authorized = extra.request.headers.has('authorization');
+        // surface is diagnosable; an anonymous or unauthenticated probe only
+        // learns that the endpoint cannot answer.
+        const authorized = hasValidBearerToken(
+          extra.request,
+          config.http.tokens.map(entry => entry.token),
+        );
         const response = openAiErrorResponse(
           'The AI capability is unavailable.',
           'server_error',

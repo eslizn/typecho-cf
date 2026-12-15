@@ -170,10 +170,18 @@ export async function loadCommentPage(
     : asc(schema.comments.created);
   const coidOrder = order === 'DESC' ? desc(schema.comments.coid) : asc(schema.comments.coid);
   const display = options.commentsPageDisplay === 'first' ? 'first' : 'last';
-  const approvedForContent = and(
-    eq(schema.comments.cid, cid),
-    eq(schema.comments.status, 'approved'),
-  );
+  const showCommentOnly = !!options.commentsShowCommentOnly;
+  const typeClause = (alias: string) => (showCommentOnly ? sql.raw(` AND ${alias}.type = 'comment'`) : sql``);
+  const approvedForContent = showCommentOnly
+    ? and(
+        eq(schema.comments.cid, cid),
+        eq(schema.comments.status, 'approved'),
+        eq(schema.comments.type, 'comment'),
+      )
+    : and(
+        eq(schema.comments.cid, cid),
+        eq(schema.comments.status, 'approved'),
+      );
 
   if (!enabled) {
     const rows = await db.select()
@@ -202,16 +210,19 @@ export async function loadCommentPage(
         WHERE parent_comment.coid = ${schema.comments.parent}
           AND parent_comment.cid = ${cid}
           AND parent_comment.status = 'approved'
+          ${typeClause('parent_comment')}
       )
     )`,
   );
 
   // contents.commentsNum (maintained by the comment write/moderation paths)
-  // is a single PK read the caller already did — prefer it over a count(*)
-  // scan of every comment on the content.
-  const hasStoredCount = typeof commentsNum === 'number' && Number.isFinite(commentsNum) && commentsNum >= 0;
+  // includes trackbacks/pingbacks, so only use it when all feedback types are shown.
+  const hasStoredCount = !showCommentOnly
+    && typeof commentsNum === 'number'
+    && Number.isFinite(commentsNum)
+    && commentsNum >= 0;
 
-  const rootCacheKey = `${cacheVersion}\0${cid}\0${threaded}\0${order}`;
+  const rootCacheKey = `${cacheVersion}\0${cid}\0${threaded}\0${order}\0${showCommentOnly ? 1 : 0}`;
   const cachedRootCount = threaded ? readCachedRootCount(rootCacheKey) : undefined;
 
   const countStatements: any[] = [];
@@ -306,6 +317,7 @@ export async function loadCommentPage(
         hasReplies: sql<number>`EXISTS (
           SELECT 1 FROM typecho_comments AS child
           WHERE child.cid = ${cid} AND child.status = 'approved'
+            ${typeClause('child')}
             AND child.parent = typecho_comments.coid
         )`,
       }).from(schema.comments)
@@ -343,6 +355,7 @@ export async function loadCommentPage(
       FROM ${schema.comments} AS candidate
       WHERE candidate.cid = ${cid}
         AND candidate.status = 'approved'
+        ${typeClause('candidate')}
         AND (
           candidate.parent = 0
           OR NOT EXISTS (
@@ -351,6 +364,7 @@ export async function loadCommentPage(
             WHERE parent_comment.coid = candidate.parent
               AND parent_comment.cid = ${cid}
               AND parent_comment.status = 'approved'
+              ${typeClause('parent_comment')}
           )
         )
       ORDER BY candidate.created ${orderSql}, candidate.coid ${coidOrderSql}
@@ -371,6 +385,7 @@ export async function loadCommentPage(
       FROM ${schema.comments} AS candidate
       WHERE candidate.cid = ${cid}
         AND candidate.status = 'approved'
+        ${typeClause('candidate')}
         AND (
           candidate.parent = 0
           OR NOT EXISTS (
@@ -379,6 +394,7 @@ export async function loadCommentPage(
             WHERE parent_comment.coid = candidate.parent
               AND parent_comment.cid = ${cid}
               AND parent_comment.status = 'approved'
+              ${typeClause('parent_comment')}
           )
         )
         ${rootCursorSql}
@@ -395,6 +411,7 @@ export async function loadCommentPage(
       INNER JOIN ${schema.comments} AS child ON child.coid IN (
         SELECT reply.coid FROM ${schema.comments} AS reply
         WHERE reply.cid = ${cid} AND reply.status = 'approved'
+          ${typeClause('reply')}
           AND reply.parent = parent_comment.coid
         ORDER BY reply.created ${orderSql}, reply.coid ${coidOrderSql}
         LIMIT ${pageSize}
@@ -406,6 +423,7 @@ export async function loadCommentPage(
     SELECT comment.*, EXISTS (
       SELECT 1 FROM ${schema.comments} AS child
       WHERE child.cid = ${cid} AND child.status = 'approved'
+        ${typeClause('child')}
         AND child.parent = comment.coid AND child.coid NOT IN (SELECT coid FROM thread)
     ) AS hasMoreReplies
     FROM thread

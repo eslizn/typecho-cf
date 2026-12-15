@@ -5,6 +5,7 @@ import { generateRandomString } from '@/lib/auth';
 import {
   getCachedOptions,
   setCachedOptions,
+  recordCacheVersion,
   resetCacheVersionMemo,
   peekCacheVersion,
 } from '@/lib/cache';
@@ -154,11 +155,12 @@ type OptionsSnapshot = {
   /** Stamp observed when the snapshot was built — must match peekCacheVersion. */
   cacheVersion: string;
 };
-type PendingOptionsLoad = { promise: Promise<SiteOptions>; generation: number };
+type PendingOptionsLoad = { promise: Promise<SiteOptions>; generation: number; cacheVersion: string };
 let optionSnapshot: OptionsSnapshot | null = null;
 let pendingOptionLoad: PendingOptionsLoad | null = null;
 
-function invalidateOptionsSnapshot(): void {
+/** Drop the in-isolate parsed options snapshot and advance its generation. */
+export function invalidateOptionsSnapshot(): void {
   advanceOptionsSnapshotGeneration();
   optionSnapshot = null;
   pendingOptionLoad = null;
@@ -170,18 +172,20 @@ export function resetOptionsSnapshot(): void {
   pendingOptionLoad = null;
 }
 
-async function executeOptionBatch(db: Database, statements: any[]): Promise<void> {
+async function executeOptionBatch(db: Database, statements: any[]): Promise<unknown[]> {
   if (typeof (db as any).batch === 'function') {
-    await (db as any).batch(statements);
-    return;
+    const results = await (db as any).batch(statements);
+    return Array.isArray(results) ? results : [];
   }
   // Lightweight plugin adapters and unit-test doubles may implement only
   // Drizzle statements. Production D1 always takes the single-round-trip path.
-  for (const statement of statements) await statement;
+  const results: unknown[] = [];
+  for (const statement of statements) results.push(await statement);
+  return results;
 }
 
 function cacheVersionUpsert(db: Database) {
-  return db
+  const stmt = db
     .insert(schema.options)
     .values({ name: 'cacheVersion', user: 0, value: '1' })
     .onConflictDoUpdate({
@@ -190,6 +194,21 @@ function cacheVersionUpsert(db: Database) {
         value: sql`cast(coalesce(${schema.options.value}, '0') as integer) + 1`,
       },
     });
+  return typeof (stmt as any).returning === 'function'
+    ? stmt.returning({ value: schema.options.value })
+    : stmt;
+}
+
+function applyReturnedCacheVersion(batchResults: unknown[]): void {
+  const last = batchResults[batchResults.length - 1];
+  const stamp = Array.isArray(last)
+    ? (last[0] as { value?: string | null } | undefined)?.value
+    : undefined;
+  if (typeof stamp === 'string' && stamp.length > 0) {
+    recordCacheVersion(stamp);
+  } else {
+    resetCacheVersionMemo();
+  }
 }
 
 /**
@@ -201,7 +220,10 @@ function cacheVersionUpsert(db: Database) {
  * `opts.secret === undefined` so downstream code can fail fast rather
  * than picking up a race-generated value that varies between requests.
  */
-export async function loadOptions(db: Database): Promise<SiteOptions> {
+export async function loadOptions(
+  db: Database,
+  getPrimaryDb?: () => Database,
+): Promise<SiteOptions> {
   const now = Date.now();
   const generation = getOptionsSnapshotGeneration();
   // Cross-PoP writes bump cacheVersion in D1. The memo bound is ~60s, so a
@@ -226,21 +248,29 @@ export async function loadOptions(db: Database): Promise<SiteOptions> {
     pendingOptionLoad = null;
   }
 
-  if (pendingOptionLoad?.generation === generation) {
+  if (
+    pendingOptionLoad &&
+    pendingOptionLoad.generation === generation &&
+    pendingOptionLoad.cacheVersion === currentVersion
+  ) {
     return { ...await pendingOptionLoad.promise };
   }
 
-  const pending = loadOptionsFresh(db);
-  const pendingRecord = { promise: pending, generation };
+  const pending = loadOptionsFresh(db, currentVersion, getPrimaryDb);
+  const pendingRecord = { promise: pending, generation, cacheVersion: currentVersion };
   pendingOptionLoad = pendingRecord;
   try {
     const value = await pending;
-    if (getOptionsSnapshotGeneration() === generation) {
+    const loadedVersion = String(value.cacheVersion ?? 0);
+    const loadedNum = Number(loadedVersion);
+    const expectedNum = Number(currentVersion);
+    const isStaleReplica = Number.isFinite(loadedNum) && Number.isFinite(expectedNum) && loadedNum < expectedNum;
+    if (getOptionsSnapshotGeneration() === generation && !isStaleReplica) {
       optionSnapshot = {
         value,
         expiresAt: Date.now() + OPTIONS_SNAPSHOT_TTL_MS,
         generation,
-        cacheVersion: currentVersion,
+        cacheVersion: loadedVersion,
       };
     }
     return { ...value };
@@ -251,15 +281,7 @@ export async function loadOptions(db: Database): Promise<SiteOptions> {
   }
 }
 
-async function loadOptionsFresh(db: Database): Promise<SiteOptions> {
-  // Try cache first — key is versioned by cacheVersion so cross-PoP
-  // writes automatically bust the entry (one D1 read is much cheaper
-  // than reloading all rows).
-  const cached = await getCachedOptions(db);
-  if (cached) {
-    return normalizeOptions(cached);
-  }
-
+async function readOptionsRows(db: Database): Promise<SiteOptions> {
   const rows = await db
     .select()
     .from(schema.options)
@@ -294,7 +316,35 @@ async function loadOptionsFresh(db: Database): Promise<SiteOptions> {
     }
   }
 
-  const normalizedOptions = normalizeOptions(opts);
+  return normalizeOptions(opts);
+}
+
+async function loadOptionsFresh(
+  db: Database,
+  expectedVersion?: string,
+  getPrimaryDb?: () => Database,
+): Promise<SiteOptions> {
+  // Try cache first — key is versioned by cacheVersion so cross-PoP
+  // writes automatically bust the entry (one D1 read is much cheaper
+  // than reloading all rows).
+  const cached = await getCachedOptions(db);
+  if (cached) {
+    return normalizeOptions(cached);
+  }
+
+  let normalizedOptions = await readOptionsRows(db);
+  const expectedNum = expectedVersion !== undefined ? Number(expectedVersion) : NaN;
+  const loadedNum = Number(normalizedOptions.cacheVersion ?? 0);
+  if (
+    getPrimaryDb &&
+    Number.isFinite(expectedNum) &&
+    Number.isFinite(loadedNum) &&
+    loadedNum < expectedNum
+  ) {
+    // D1 read replica is behind the already-observed cacheVersion; reload once
+    // from primary so the isolate neither returns nor caches stale options.
+    normalizedOptions = await readOptionsRows(getPrimaryDb());
+  }
 
   // Write to cache for subsequent requests, keyed by the version stamp
   // present at read time.
@@ -330,7 +380,7 @@ export async function ensureSecret(db: Database): Promise<string> {
   const secret = generateRandomString(32);
   // The initial read may race another isolate. Only fill a missing/empty
   // value; an established signing key must never be overwritten.
-  await executeOptionBatch(db, [
+  const results = await executeOptionBatch(db, [
     db.insert(schema.options)
       .values({ name: 'secret', user: 0, value: secret })
       .onConflictDoUpdate({
@@ -340,7 +390,7 @@ export async function ensureSecret(db: Database): Promise<string> {
       }),
     cacheVersionUpsert(db),
   ]);
-  resetCacheVersionMemo();
+  applyReturnedCacheVersion(results);
   invalidateOptionsSnapshot();
   const persisted = await getOption(db, 'secret');
   if (!persisted) throw new Error('Failed to initialize site signing key');
@@ -377,12 +427,13 @@ export async function setOption(db: Database, name: string, value: string, userI
     });
   if (name === 'cacheVersion') {
     await write;
+    recordCacheVersion(value);
   } else {
-    await executeOptionBatch(db, [
+    const results = await executeOptionBatch(db, [
       write,
       cacheVersionUpsert(db),
     ]);
-    resetCacheVersionMemo();
+    applyReturnedCacheVersion(results);
   }
   invalidateOptionsSnapshot();
 }
@@ -396,12 +447,13 @@ export async function deleteOption(db: Database, name: string, userId = 0): Prom
     .where(and(eq(schema.options.name, name), eq(schema.options.user, userId)));
   if (name === 'cacheVersion') {
     await remove;
+    resetCacheVersionMemo();
   } else {
-    await executeOptionBatch(db, [
+    const results = await executeOptionBatch(db, [
       remove,
       cacheVersionUpsert(db),
     ]);
-    resetCacheVersionMemo();
+    applyReturnedCacheVersion(results);
   }
   invalidateOptionsSnapshot();
 }
@@ -423,7 +475,8 @@ export async function setOptionsBatch(
 ): Promise<void> {
   const keys = Object.keys(entries);
   if (keys.length === 0) return;
-  const statements = keys.map((name) =>
+  const hasExplicitCacheVersion = Object.prototype.hasOwnProperty.call(entries, 'cacheVersion');
+  const statements: any[] = keys.map((name) =>
     db
       .insert(schema.options)
       .values({ name, user: userId, value: entries[name] })
@@ -432,11 +485,15 @@ export async function setOptionsBatch(
         set: { value: entries[name] },
       })
   );
-  statements.push(cacheVersionUpsert(db));
-  await executeOptionBatch(db, statements);
-  // The batch wrote a new version without going through bumpCacheVersion().
-  // Force the next local read to observe it instead of serving the old memo.
-  resetCacheVersionMemo();
+  if (!hasExplicitCacheVersion) {
+    statements.push(cacheVersionUpsert(db));
+  }
+  const results = await executeOptionBatch(db, statements);
+  if (hasExplicitCacheVersion) {
+    recordCacheVersion(entries.cacheVersion);
+  } else {
+    applyReturnedCacheVersion(results);
+  }
   invalidateOptionsSnapshot();
 }
 

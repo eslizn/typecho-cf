@@ -226,6 +226,21 @@ describe('formatDate()', () => {
     const result = formatDate(ts, 'Y-m-d \\a\\t H:i', 'UTC');
     expect(result).toBe('2026-03-15 at 12:30');
   });
+
+  it('formats English ordinal day suffixes (S)', () => {
+    const dayTs = (day: number) => Math.floor(Date.UTC(2026, 2, day, 12, 0, 0) / 1000);
+    expect(formatDate(dayTs(1), 'F jS, Y', 'UTC')).toBe('March 1st, 2026');
+    expect(formatDate(dayTs(2), 'jS', 'UTC')).toBe('2nd');
+    expect(formatDate(dayTs(3), 'jS', 'UTC')).toBe('3rd');
+    expect(formatDate(dayTs(4), 'jS', 'UTC')).toBe('4th');
+    expect(formatDate(dayTs(11), 'jS', 'UTC')).toBe('11th');
+    expect(formatDate(dayTs(12), 'jS', 'UTC')).toBe('12th');
+    expect(formatDate(dayTs(13), 'jS', 'UTC')).toBe('13th');
+    expect(formatDate(dayTs(21), 'jS', 'UTC')).toBe('21st');
+    expect(formatDate(dayTs(22), 'jS', 'UTC')).toBe('22nd');
+    expect(formatDate(dayTs(23), 'jS', 'UTC')).toBe('23rd');
+    expect(formatDate(dayTs(31), 'jS', 'UTC')).toBe('31st');
+  });
 });
 
 // ---------------------------------------------------------------------------

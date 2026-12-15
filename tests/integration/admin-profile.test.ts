@@ -86,7 +86,11 @@ describe('POST /api/admin/profile', () => {
     expect(user!.mail).toBe('newadmin@example.com');
   });
 
-  it('updates password when provided', async () => {
+  it('updates password when provided and preserves existing url when omitted', async () => {
+    const { eq } = await import('drizzle-orm');
+    await testDb.update(schema.users)
+      .set({ url: 'https://homepage.example/' })
+      .where(eq(schema.users.uid, 1));
     const cookie = await makeAuthCookie(testDb, 1, AUTH_CODE, SECRET);
     const formData = new URLSearchParams({
       mail: 'admin@example.com',
@@ -106,6 +110,7 @@ describe('POST /api/admin/profile', () => {
 
     const user = await testDb.query.users.findFirst();
     expect(await verifyPassword('newpassword123', user!.password!)).toBe(true);
+    expect(user!.url).toBe('https://homepage.example/');
     expect(user!.authCode).not.toBe(AUTH_CODE);
     const oldToken = cookie
       .split('; ')

@@ -106,13 +106,15 @@ if (cidNum > 0) {
     isEdit = true;
     postCategories = rels.map(r => r.mid);
     postTags = tagRows.map(t => t.name || '');
-    customFields = fieldRows.map(f => ({
-      name: f.name,
-      type: f.type || 'str',
-      value: f.type === 'int' ? String(f.int_value || 0)
-           : f.type === 'float' ? String(f.float_value || 0)
-           : (f.str_value || ''),
-    }));
+    customFields = fieldRows
+      .filter(f => !f.name.startsWith('_plugin:'))
+      .map(f => ({
+        name: f.name,
+        type: f.type || 'str',
+        value: f.type === 'int' ? String(f.int_value || 0)
+             : f.type === 'float' ? String(f.float_value || 0)
+             : (f.str_value || ''),
+      }));
     attachments = attachmentRows.map(row => {
       let meta: Record<string, unknown> = {};
       try { meta = JSON.parse(row.text || '{}'); } catch {}
@@ -206,7 +208,7 @@ const editorMessagesJson = safeJsonForScript({
   <form action="/api/admin/content" method="post" name="write_post">
     <input type="hidden" name="_" value={csrfToken} />
     <div class="col-mb-12 col-tb-9" role="main">
-      {isEdit && post.type === 'post_draft' && (
+      {isEdit && (post.type === 'post_draft' || post.type === 'revision') && (
         <cite class="edit-draft-notice">{t('admin.notice.editingDraft', {}, 'You are editing an unpublished draft.')}</cite>
       )}
 

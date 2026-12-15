@@ -135,7 +135,7 @@
               }
             },
             "sessionCookie": {
-              "type": "textarea",
+              "type": "password",
               "label": "登录 Cookie",
               "default": "",
               "description": "可选。登录天翼云盘后从浏览器复制 Cookie 填入，可绕过账号密码登录（Workers 出口无法访问 cloud.189.cn 或登录需要验证码时，必须使用 Cookie 模式）。",
@@ -159,6 +159,21 @@
               "type": "text",
               "label": "Endpoint",
               "default": "",
+              "description": "默认要求公网 HTTPS 地址；如需连接 HTTP 或本地/内网 MinIO，请开启下方「允许不安全/本地端点」。",
+              "showWhen": {
+                "field": "provider",
+                "value": "s3"
+              }
+            },
+            "allowInsecureEndpoint": {
+              "type": "select",
+              "label": "允许不安全/本地端点",
+              "default": "false",
+              "options": {
+                "false": "禁止（仅公网 HTTPS）",
+                "true": "允许（HTTP / 本地或内网地址）"
+              },
+              "description": "仅在连接自建 MinIO 等本地/内网或 HTTP S3 服务时开启。",
               "showWhen": {
                 "field": "provider",
                 "value": "s3"

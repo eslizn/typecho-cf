@@ -15,13 +15,22 @@ import { escapeHtml } from '@/lib/escape';
 export const POST: APIRoute = async ({ request }) => {
   const coreI18n = createCoreRequestI18n(request).i18n;
   let i18n = coreI18n;
-  // Origin check — prevent CSRF
+  // Origin check — prevent CSRF (allow configured siteUrl origin behind TLS proxy)
   const origin = request.headers.get('origin');
   if (!origin) return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, i18n);
+
+  const db = getDb(env.DB);
+  const primaryDb = getDb(env.DB, 'first-primary');
+  const options = await loadOptions(db);
+  i18n = getRequestI18n(request, options);
+
+  const allowedOrigins = new Set<string>([new URL(request.url).origin]);
+  if (options.siteUrl) {
+    try { allowedOrigins.add(new URL(options.siteUrl).origin); } catch { /* ignore invalid siteUrl */ }
+  }
   try {
-    const requestUrl = new URL(request.url);
     const originUrl = new URL(origin);
-    if (originUrl.origin !== requestUrl.origin) {
+    if (!allowedOrigins.has(originUrl.origin)) {
       return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, i18n);
     }
   } catch { return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, i18n); }
@@ -37,10 +46,6 @@ export const POST: APIRoute = async ({ request }) => {
   const password = formData.get('password')?.toString() || '';
   const confirm = formData.get('confirm')?.toString() || '';
 
-  const db = getDb(env.DB);
-  const options = await loadOptions(db);
-  i18n = getRequestI18n(request, options);
-
   if (!token || !password) {
     return textError(400, i18nMessage('auth.resetIncomplete', 'Required reset parameters are missing.'), undefined, i18n);
   }
@@ -54,7 +59,7 @@ export const POST: APIRoute = async ({ request }) => {
     return textError(400, i18nMessage('auth.resetMismatch', 'The two passwords do not match.'), undefined, i18n);
   }
 
-  const parsed = await parseResetToken(token, db);
+  const parsed = await parseResetToken(token, primaryDb);
 
   if (!parsed.valid || !parsed.uid) {
     const msg = parsed.error === 'expired'

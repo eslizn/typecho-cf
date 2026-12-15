@@ -114,6 +114,15 @@ describe('parseCronExpression', () => {
     expect(sevenExpression.matches(dateFields({ dayOfWeek: 7 }))).toBe(true);
   });
 
+  it('bounds stepped day-of-week start/step at Saturday (6) instead of wrapping onto Sunday', () => {
+    const expression = parseCronExpression('0 0 * * 1/2');
+    expect(expression.matches(dateFields({ dayOfWeek: 1 }))).toBe(true);
+    expect(expression.matches(dateFields({ dayOfWeek: 3 }))).toBe(true);
+    expect(expression.matches(dateFields({ dayOfWeek: 5 }))).toBe(true);
+    expect(expression.matches(dateFields({ dayOfWeek: 0 }))).toBe(false);
+    expect(expression.matches(dateFields({ dayOfWeek: 7 }))).toBe(false);
+  });
+
   it.each([
     '',
     '* * * *',

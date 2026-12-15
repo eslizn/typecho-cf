@@ -183,7 +183,7 @@ following reserved paths cannot be claimed and only produce a warning:
 
 ## Capability sharing
 
-Capability is a new generic mechanism, separate from Hooks, Manifest `requires`, and npm package dependencies. The host only handles registration, version matching, activation state, and owner lifecycle; it does not know the business meaning of a capability. A plugin registers an implementation during `init()` through its `PluginInitContext`, and a consumer resolves it with the current request runtime context:
+Capability is a new generic mechanism, separate from Hooks, Manifest, and npm package dependencies. The host only handles registration, version matching, activation state, and owner lifecycle; it does not know the business meaning of a capability. A plugin registers an implementation during `init()` through its `PluginInitContext`, and a consumer resolves it with the current request runtime context:
 
 A provider registers only within its own `init()` lifecycle; the host binds the owner automatically:
 
@@ -684,7 +684,7 @@ function options(settings: Record<string, unknown>) {
 ### Running
 
 ```sh
-npx vitest run src/plugins/<plugin-name>/index.test.ts
+pnpm exec vitest run src/plugins/<plugin-name>/index.test.ts
 ```
 
 ### Checklist for New Plugins

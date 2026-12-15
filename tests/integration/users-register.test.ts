@@ -142,4 +142,34 @@ describe('users/register endpoint (G1-5)', () => {
       removePluginHooks(pluginId);
     }
   });
+
+  it('rate limits repeated registration attempts from the same IP with 429', async () => {
+    await seedRegistrationOpen();
+    for (let i = 0; i < 10; i += 1) {
+      const req = new Request(`${SITE_URL}/api/users/register`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          origin: SITE_URL,
+          'cf-connecting-ip': '203.0.113.55',
+        },
+        body: new URLSearchParams({ name: 'x', mail: 'bad', password: 'short' }).toString(),
+      });
+      const res = await POST({ request: req, locals: {} } as any);
+      expect(res.status).toBe(400);
+    }
+
+    const blockedReq = new Request(`${SITE_URL}/api/users/register`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        origin: SITE_URL,
+        'cf-connecting-ip': '203.0.113.55',
+      },
+      body: new URLSearchParams({ name: 'alice', mail: 'alice@example.com', password: 'strong-secret-123' }).toString(),
+    });
+    const blockedRes = await POST({ request: blockedReq, locals: {} } as any);
+    expect(blockedRes.status).toBe(429);
+    expect(Number(blockedRes.headers.get('Retry-After'))).toBeGreaterThan(0);
+  });
 });

@@ -7,7 +7,7 @@ Typecho-CF 的 AI 能力插件：把多个 OpenAI 兼容 Provider/模型收敛�
 | Capability | 版本 | 说明 |
 |------------|------|------|
 | `ai.chat.generate` | 1 | 对话生成。请求/响应类型见 `types.ts`，实现由 `createAiChatService()` 提供；可选 `onProgress` 回调会报告阶段、TTFT、输入/输出 Token、速率和估算标记 |
-| `ai.models.list` | 1 | 发布可选的对话模型清单：**只包含已设置 `alias`**、已启用、支持文本对话且 `baseUrl` 为公网 HTTPS 的模型；按别名跨 Provider 合并去重。服务实现 `listOptions(): Array<{ value, label? }>` |
+| `ai.models.list` | 1 | 发布可选的对话模型清单：包含所有已启用、支持文本对话且 `baseUrl` 为公网 HTTPS 的模型；配置了 `alias` 时使用别名，未配置 `alias` 时使用上游原名，按逻辑名跨 Provider 合并去重。服务实现 `listOptions(): Array<{ value, label? }>` |
 
 `ai.image.generate`、`ai.audio.speech.generate`、`ai.audio.transcribe`、`ai.embeddings.create` 是预留 ID，不代表已有实现。
 
@@ -16,7 +16,7 @@ Typecho-CF 的 AI 能力插件：把多个 OpenAI 兼容 Provider/模型收敛�
 ## 配置
 
 - `providers[].baseUrl` 必须是公网 HTTPS（拒绝 IP 字面量、私网域名，以及带凭据、查询串或片段的 URL）
-- `providers[].models[].alias` 决定公开名：设置别名后**上游模型名不再被接受**；未设置别名的模型不会出现在 `ai.models.list`，也不会出现在 `GET {basePath}/v1/models`
+- `providers[].models[].alias` 决定公开名：设置别名后发布并仅接受该别名（**上游模型名不再被接受**）；未设置别名时直接发布并接受上游原名
 - `providers[].models[].contextWindow` / `maxOutputTokens` 是可选的正整数 Token 上限。留空时，保存配置会尝试从 `/models` 的非标准字段（`context_length`、`context_window`、`max_completion_tokens`、`max_output_tokens`、`top_provider.max_completion_tokens` 等）自动填充；官方 OpenAI 不提供这些字段。已保存的值（包括上次自动填充的值）不会被覆盖，清空字段后再次保存可重新发现
 - 生成时按 `maxOutputTokens` 与 `contextWindow - 估算 prompt tokens` 向下收敛请求中的 `max_tokens` / `max_completion_tokens`（仅当调用方提供该字段时），不会向上提高；上下文估算使用保守的 UTF-8 bytes/3、10% 比例余量与固定图片/音频估值，属于安全余量而非精确 token 计数。留空且 Provider 未提供元数据时不做收敛
 - 保存配置时会对启用模型做 `/models` 校验（并行、有超时与总预算上限，失败会阻止保存）
@@ -28,7 +28,7 @@ Typecho-CF 的 AI 能力插件：把多个 OpenAI 兼容 Provider/模型收敛�
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `{basePath}/v1/models` | 列出已发布的模型别名 |
+| GET | `{basePath}/v1/models` | 列出已发布的模型逻辑名（有别名用别名，无别名用上游原名） |
 | POST | `{basePath}/v1/chat/completions` | OpenAI 兼容对话，支持 `stream: true`（SSE） |
 
 - 鉴权：`Authorization: Bearer <token>`，token 在插件配置页生成（16–128 位 `A-Za-z0-9_-`，最多 20 个）

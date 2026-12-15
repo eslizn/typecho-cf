@@ -54,13 +54,15 @@ if (cidNum > 0) {
   }
   if (page) {
     isEdit = true;
-    customFields = fieldRows.map(f => ({
-      name: f.name,
-      type: f.type || 'str',
-      value: f.type === 'int' ? String(f.int_value || 0)
-           : f.type === 'float' ? String(f.float_value || 0)
-           : (f.str_value || ''),
-    }));
+    customFields = fieldRows
+      .filter(f => !f.name.startsWith('_plugin:'))
+      .map(f => ({
+        name: f.name,
+        type: f.type || 'str',
+        value: f.type === 'int' ? String(f.int_value || 0)
+             : f.type === 'float' ? String(f.float_value || 0)
+             : (f.str_value || ''),
+      }));
     attachments = attachmentRows.map(row => {
       let meta: Record<string, unknown> = {};
       try { meta = JSON.parse(row.text || '{}'); } catch {}
@@ -77,8 +79,10 @@ if (cidNum > 0) {
 
 const isMarkdown = !page || (page.text && page.text.indexOf('<!--markdown-->') >= 0);
 
-// Build preview URL
-const previewUrl = isEdit && page ? buildPermalink(page, urls.siteUrl, options.permalinkPattern, options.pagePattern, options.timezone) : '';
+// Build preview URL (preserve base type 'page' even when editing a revision)
+const previewUrl = isEdit && page
+  ? buildPermalink({ ...page, type: 'page' }, urls.siteUrl, options.permalinkPattern, options.pagePattern, options.timezone)
+  : '';
 const writePageHookExtra = { options, page, user, isEdit, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime };
 const writePageOptionHtml = await applyFilterSafely(ctx, 'admin:writePage:option', '', writePageHookExtra);
 const writePageAdvanceOptionHtml = await applyFilterSafely(ctx, 'admin:writePage:advanceOption', '', writePageHookExtra);
@@ -148,7 +152,7 @@ const editorMessagesJson = safeJsonForScript({
   <form action="/api/admin/content" method="post" name="write_page">
     <input type="hidden" name="_" value={csrfToken} />
     <div class="col-mb-12 col-tb-9" role="main">
-      {isEdit && page.type === 'page_draft' && (
+      {isEdit && (page.type === 'page_draft' || page.type === 'revision') && (
         <cite class="edit-draft-notice">{t('admin.notice.editingDraft', {}, 'You are editing an unpublished draft.')}</cite>
       )}
 
@@ -162,7 +166,7 @@ const editorMessagesJson = safeJsonForScript({
         <label for="slug" class="sr-only">{t('admin.field.slug', {}, 'Slug')}</label>
         <span id="preview-url">{isEdit ? previewUrl : ''}</span>
         <input type="text" id="slug" name="slug" autocomplete="off"
-          value={page?.slug || ''} class="mono hidden" placeholder={isEdit ? String(page?.cid) : t('admin.description.autoGenerateSlug', {}, 'Leave blank to generate automatically')} />
+          value={page?.slug || ''} class="mono hidden" placeholder={isEdit ? `page-${page?.cid}` : t('admin.description.autoGenerateSlug', {}, 'Leave blank to generate automatically')} />
         <a href="#" id="edit-slug-btn" class="i-edit" title={t('admin.action.editSlug', {}, 'Edit slug')}></a>
       </p>
 

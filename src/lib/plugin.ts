@@ -45,10 +45,10 @@ import type {
   ScheduledTaskDefinition,
 } from '@/lib/tasks/types';
 import {
-  clearPluginRouteClaims,
   markPluginRouteResolverReady,
   registerPluginRouteResolver,
   resetPluginRouteRegistry,
+  unregisterPluginRouteOwner,
 } from '@/lib/plugin-routes';
 import type { PluginRouteClaim, PluginRouteResolver } from '@/lib/plugin-routes';
 import {
@@ -309,7 +309,7 @@ export function isReservedPluginAdminPath(path: string): boolean {
 
 function normalizePluginAdminPath(path: string): string | null {
   const trimmed = path.trim();
-  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return null;
+  if (!trimmed.startsWith('/') || trimmed.includes('//')) return null;
   if (/[?#\\]/.test(trimmed)) return null;
   if (trimmed.split('/').some(segment => segment === '..' || segment === '.')) return null;
   const normalized = trimmed.replace(/\/+$/, '');
@@ -336,9 +336,13 @@ export function clearPluginAdminPaths(ownerPluginId: string): void {
   pluginAdminPaths.delete(ownerPluginId);
 }
 
-export function isPluginAdminPath(path: string): boolean {
+export function isPluginAdminPath(
+  path: string,
+  activePlugins?: ReadonlySet<string>,
+): boolean {
   const normalized = normalizePluginAdminPath(path) ?? path;
-  for (const paths of pluginAdminPaths.values()) {
+  for (const [ownerPluginId, paths] of pluginAdminPaths.entries()) {
+    if (activePlugins && !activePlugins.has(ownerPluginId)) continue;
     if (paths.has(normalized)) return true;
   }
   return false;
@@ -455,8 +459,9 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
   const activationPlan = getPluginActivationPlan(requestedIds);
   const orderedIds = activationPlan.effective;
   const nextActivePluginIds = new Set(orderedIds);
+  const diagnostics = [...activationPlan.diagnostics];
   ctx.requestedPlugins = activationPlan.requested;
-  ctx.activationDiagnostics = activationPlan.diagnostics;
+  ctx.activationDiagnostics = diagnostics;
   ctx.activatedPlugins = new Set(orderedIds);
   const nextActivationSetKey = [...orderedIds].sort().join('\u0000');
   if (activationSetKey !== nextActivationSetKey) {
@@ -468,7 +473,7 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
     activationGeneration += 1;
     activePluginIds = nextActivePluginIds;
   }
-  setCapabilityActivation(ctx.activatedPlugins, activationGeneration);
+  setCapabilityActivation(activePluginIds, activationGeneration);
   ctx.activationGeneration = activationGeneration;
   if (!pluginInitContext) return;
   const dependencyNodes = pluginDependencyNodes();
@@ -478,12 +483,22 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
       continue;
     }
     const dependencyNode = dependencyNodes.get(id);
-    if (dependencyNode?.dependencies?.some(dependency => (
+    const failedRequiredDeps = (dependencyNode?.dependencies ?? []).filter(dependency => (
       dependency.kind === 'required' && !ctx.activatedPlugins.has(dependency.pluginId)
-    ))) {
+    ));
+    if (failedRequiredDeps.length > 0) {
       // A required provider that failed earlier in this same plan makes its
-      // consumer unavailable for this request. The persisted admin intent is
-      // left untouched; the next request can retry after the provider recovers.
+      // consumer unavailable for this request. Record diagnostics so queue
+      // consumers can distinguish transient dependency init failures from
+      // genuinely disabled plugins and retry instead of dropping tasks.
+      for (const dependency of failedRequiredDeps) {
+        diagnostics.push({
+          pluginId: id,
+          dependencyId: dependency.pluginId,
+          code: 'unsatisfied-required-dependency',
+          message: `Plugin ${id} cannot start because required dependency ${dependency.pluginId} failed to initialize.`,
+        });
+      }
       ctx.activatedPlugins.delete(id);
       continue;
     }
@@ -521,7 +536,10 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
         return loader();
       })
       .then(init => {
-        if (!init || !isCurrentInitialisation()) return;
+        if (!isCurrentInitialisation()) return;
+        if (typeof init !== 'function') {
+          throw new TypeError(`Plugin ${id} must export a default init function`);
+        }
         return init({
           addHook: (...args: Parameters<typeof addHook>) => {
             if (isCurrentInitialisation()) pluginInitContext!.addHook(...args);
@@ -552,7 +570,7 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
             payload: TPayload,
             options: EnqueueAsyncTaskOptions,
           ) => {
-            if (!isCurrentInitialisation()) throw new Error(`Plugin ${id} is no longer active`);
+            if (!isCurrentInitialisation()) throw new TaskQueueUnavailableError('activation-unavailable');
             if (!initialisedPlugins.has(id)) {
               throw new Error(`Plugin ${id} cannot enqueue tasks during initialization`);
             }
@@ -579,7 +597,7 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
         unregisterCapabilityOwner(id);
         ctx.activatedPlugins.delete(id);
         discardPluginTranslationStage(id);
-        clearPluginRouteClaims(id);
+        unregisterPluginRouteOwner(id);
         clearPluginAdminPaths(id);
         resetTaskRegistrations(id);
         const message = err instanceof Error ? err.message : String(err);
@@ -598,6 +616,12 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
     await pending;
     if (!isCurrentInitialisation()) ctx.activatedPlugins.delete(id);
   }
+  // If another concurrent request bumped activationGeneration while this
+  // request awaited async init(), re-bind ctx.activationGeneration as long as
+  // every remaining plugin in this request is still active.
+  if ([...ctx.activatedPlugins].every(id => activePluginIds.has(id))) {
+    ctx.activationGeneration = activationGeneration;
+  }
 }
 
 /**
@@ -613,7 +637,7 @@ function deactivatePluginRuntime(pluginId: string): void {
   discardPluginTranslationStage(pluginId);
   removePluginHooks(pluginId);
   unregisterCapabilityOwner(pluginId);
-  clearPluginRouteClaims(pluginId);
+  unregisterPluginRouteOwner(pluginId);
   clearPluginAdminPaths(pluginId);
   resetTaskRegistrations(pluginId);
   initialisedPlugins.delete(pluginId);

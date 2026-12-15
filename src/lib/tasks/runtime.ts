@@ -10,6 +10,7 @@ import { loadOptions, type SiteOptions } from '@/lib/options';
 import type { PluginDependencyIssue } from '@/lib/plugin-dependencies';
 import { loadPluginSecurityOptions } from '@/lib/security-options';
 import {
+  getPluginActivationPlan,
   getPluginInitFailures,
   loadPluginConfig,
   parseActivatedPlugins,
@@ -63,6 +64,7 @@ export async function createTaskRuntime(input: TaskRuntimeInput): Promise<TaskRu
     env: input.env,
     activatedPlugins: pluginContext.activatedPlugins,
     activationGeneration: pluginContext.activationGeneration,
+    getPrimaryDb: () => primaryDb,
     getPluginConfig: (pluginId: string) => loadPluginConfig(options, pluginId),
   };
   const capabilityRuntime = input.request
@@ -93,7 +95,8 @@ export async function refreshTaskRuntime(context: CapabilityRuntimeContext): Pro
     if (!primaryDb) throw new TypeError('Authoritative activation is unavailable');
     const cachedOptions = await loadOptions(context.db);
     const options = await loadPluginSecurityOptions(primaryDb, cachedOptions);
-    const activatedPlugins = new Set(parseActivatedPlugins(options.activatedPlugins));
+    const plan = getPluginActivationPlan(parseActivatedPlugins(options.activatedPlugins));
+    const activatedPlugins = new Set(plan.effective);
     const capabilityRuntime = createCapabilityRuntimeContext({
       db: context.db,
       options,
@@ -109,7 +112,7 @@ export async function refreshTaskRuntime(context: CapabilityRuntimeContext): Pro
       activatedPlugins: capabilityRuntime.activatedPlugins,
       capabilityRuntime,
       initFailures: getPluginInitFailures(),
-      activationDiagnostics: [],
+      activationDiagnostics: plan.diagnostics,
     };
   } catch (error) {
     console.error({

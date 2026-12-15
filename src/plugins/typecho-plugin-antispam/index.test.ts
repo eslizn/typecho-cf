@@ -1,19 +1,23 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import init from './index';
+import init, { ANTISPAM_TOKEN_PATH } from './index';
 import { normalizeHookPoint } from '@/lib/plugin';
+import type { PluginRouteResolver } from 'typecho/plugin-sdk';
 
 const HONEYPOT_FIELD = 'address_confirm';
 const TOKEN_FIELD = 'antispam_token';
 
 function collectHooks() {
   const hooks = new Map<string, Function>();
+  let routeResolver: PluginRouteResolver | null = null;
   init({
     pluginId: 'typecho-plugin-antispam',
     HookPoints: {} as any,
     addHook: (point: string, _pluginId: string, handler: Function) => {
       hooks.set(point, handler);
     },
-    registerRouteResolver: () => {},
+    registerRouteResolver: (resolver: PluginRouteResolver) => {
+      routeResolver = resolver;
+    },
     registerAdminPath: () => {},
     registerTranslations: () => {},
     registerScheduledTask: () => {},
@@ -26,7 +30,7 @@ function collectHooks() {
   });
   const get = hooks.get.bind(hooks);
   hooks.get = ((point: string) => get(normalizeHookPoint(point))) as typeof hooks.get;
-  return hooks;
+  return Object.assign(hooks, { getRouteResolver: () => routeResolver });
 }
 
 function options(settings: Record<string, unknown>) {
@@ -54,13 +58,18 @@ describe('typecho-plugin-antispam', () => {
     vi.unstubAllGlobals();
   });
 
-  it('registers comment check and archive footer hooks', () => {
+  it('registers comment check, token route, and archive footer hooks', () => {
     const hooks = collectHooks();
 
     expect([...hooks.keys()].sort()).toEqual([
       'comment:beforeSave',
       'frontend:footer',
+      'request:route',
     ]);
+    const resolver = hooks.getRouteResolver();
+    expect(resolver).toBeTypeOf('function');
+    expect(resolver!({ config: { timeCheck: '1' } })).toEqual([{ path: ANTISPAM_TOKEN_PATH, match: 'exact' }]);
+    expect(resolver!({ config: { timeCheck: '0' } })).toEqual([]);
   });
 
   // ── Honeypot ──
@@ -271,24 +280,73 @@ describe('typecho-plugin-antispam', () => {
 
   // ── archive:footer pageContext guard ──
 
-  it('injects antispam fields when page has comments', async () => {
+  it('injects antispam fields and client token loader without baking an SSR timestamp', () => {
     const hooks = collectHooks();
     const handler = hooks.get('archive:footer')!;
 
-    const result = await handler('', {
+    const result = handler('', {
       options: { ...options({ honeypot: true, timeCheck: true }), secret: 'test-secret' },
       pageContext: { hasComments: true },
     });
 
     expect(result).toContain(HONEYPOT_FIELD);
     expect(result).toContain(TOKEN_FIELD);
+    expect(result).toMatch(new RegExp(`name="${HONEYPOT_FIELD}"[^>]*form="comment-form"`));
+    expect(result).toMatch(new RegExp(`name="${TOKEN_FIELD}"[^>]*value=""[^>]*form="comment-form"`));
+    expect(result).toContain(ANTISPAM_TOKEN_PATH);
   });
 
-  it('skips injection when page lacks comment form', async () => {
+  it('mints an uncached valid token via /_antispam/token and rejects non-GET methods', async () => {
+    const hooks = collectHooks();
+    const routeHandler = hooks.get('request:route')!;
+    const commentHandler = hooks.get('comment:beforeSave')!;
+    const opts = options({ honeypot: false, timeCheck: true, linkCheck: false, minTime: 0, mode: 'discard' });
+
+    const methodNotAllowed = await routeHandler({ handled: false }, {
+      request: new Request(`https://blog.example.com${ANTISPAM_TOKEN_PATH}`, { method: 'POST' }),
+      path: ANTISPAM_TOKEN_PATH,
+      options: opts,
+    });
+    expect(methodNotAllowed.handled).toBe(true);
+    expect(methodNotAllowed.response.status).toBe(405);
+    expect(methodNotAllowed.response.headers.get('Cache-Control')).toBe('private, no-store');
+
+    const minted = await routeHandler({ handled: false }, {
+      request: new Request(`https://blog.example.com${ANTISPAM_TOKEN_PATH}`, { method: 'GET' }),
+      path: ANTISPAM_TOKEN_PATH,
+      options: opts,
+    });
+    expect(minted.handled).toBe(true);
+    expect(minted.response.status).toBe(200);
+    expect(minted.response.headers.get('Cache-Control')).toBe('private, no-store');
+    const body = await minted.response.json() as { token: string };
+    expect(body.token).toMatch(/^[0-9a-f]+:[0-9a-f]{64}$/);
+
+    // Token returned by /_antispam/token passes comment:beforeSave validation
+    const formData = new FormData();
+    formData.set(TOKEN_FIELD, body.token);
+    const verified = await commentHandler({}, {
+      options: opts,
+      formData,
+      request: new Request('https://blog.example.com/post'),
+    });
+    expect(verified).not.toHaveProperty('_rejected');
+    expect(verified).not.toHaveProperty('status');
+
+    // Disabled timeCheck leaves the route unhandled
+    const disabled = await routeHandler({ handled: false }, {
+      request: new Request(`https://blog.example.com${ANTISPAM_TOKEN_PATH}`, { method: 'GET' }),
+      path: ANTISPAM_TOKEN_PATH,
+      options: options({ timeCheck: false }),
+    });
+    expect(disabled).toEqual({ handled: false });
+  });
+
+  it('skips injection when page lacks comment form', () => {
     const hooks = collectHooks();
     const handler = hooks.get('archive:footer')!;
 
-    const result = await handler('', {
+    const result = handler('', {
       options: options({}),
       pageContext: { hasComments: false },
     });

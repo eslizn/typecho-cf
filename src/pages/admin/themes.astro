@@ -2,6 +2,8 @@
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission, requireAdminCSRF } from '@/lib/auth';
+import { isSameOriginRequest } from '@/lib/admin-auth';
+import { readAdminFormOrError } from '@/lib/input';
 import { getAvailableThemes, themeHasConfig } from '@/lib/theme';
 
 const ctx = await createContext(Astro.locals, Astro.request);
@@ -19,10 +21,14 @@ let message = '';
 let messageType = '';
 
 if (Astro.request.method === 'POST') {
+  if (!isSameOriginRequest(Astro.request, options.siteUrl || '')) {
+    return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
+  }
   const csrfError = await requireAdminCSRF(Astro.request, options.secret as string, user!.authCode!, user!.uid, ctx.i18n);
   if (csrfError) return csrfError;
+  const formData = await readAdminFormOrError(Astro.request, undefined, ctx.i18n);
+  if (formData instanceof Response) return formData;
   try {
-    const formData = await Astro.request.formData();
     const action = formData.get('action') as string;
     const themeId = formData.get('theme') as string;
 

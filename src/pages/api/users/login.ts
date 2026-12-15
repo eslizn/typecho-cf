@@ -73,6 +73,7 @@ async function notifyLoginFailure(
 export const POST: APIRoute = async ({ request, locals }) => {
   const core = getRequestCoreContextFromLocals(locals);
   const db = core?.db ?? getDb(env.DB);
+  const primaryDb = getDb(env.DB, 'first-primary');
   const options = core?.options ?? await loadOptions(db);
   let i18n = core?.i18n ?? getRequestI18n(request, options);
   const pluginCtx: HookContext = core?.pluginCtx ?? { activatedPlugins: new Set<string>() };
@@ -127,11 +128,12 @@ export const POST: APIRoute = async ({ request, locals }) => {
   // ── Brute-force throttle ────────────────────────────────────────────────
   const rateConfig = readLoginRateLimitConfig(options as unknown as Record<string, unknown>);
   const ip = getClientIp(request);
-  // The lock row and user row are independent. Fetch both in parallel so a
-  // normal login pays one D1 latency wave before PBKDF2 verification.
+  // The lock row and user row are independent and security-critical: read
+  // both from primary in parallel so rapid retries and post-reset logins do
+  // not observe a lagging read replica.
   const [lockedUntil, user] = await Promise.all([
-    loginLockedUntil(db, ip, rateConfig),
-    db.query.users.findFirst({ where: eq(schema.users.name, name) }),
+    loginLockedUntil(primaryDb, ip, rateConfig),
+    primaryDb.query.users.findFirst({ where: eq(schema.users.name, name) }),
   ]);
   if (lockedUntil > 0) {
     const remaining = Math.max(1, Math.ceil((lockedUntil - Date.now()) / 1000));

@@ -3,6 +3,7 @@ import { themeTemplates } from 'virtual:theme-templates';
 import { createContext } from '@/lib/context';
 import { prepareIndexData } from '@/lib/page-data';
 import { buildPermalink, getRedirectPathIfDifferent } from '@/lib/content';
+import { nowSeconds } from '@/lib/content-visibility';
 import { schema } from '@/db';
 import { and, eq } from 'drizzle-orm';
 import { THEME_PREVIEW_QUERY_PARAM, THEME_PREVIEW_OPTION } from '@/lib/theme-preview';
@@ -38,7 +39,11 @@ if (options.frontPage && options.frontPage !== 'recent') {
         ),
       });
 
-      if (frontPage && (frontPage.status === 'publish' || frontPage.status === 'hidden')) {
+      if (
+        frontPage
+        && (frontPage.status === 'publish' || frontPage.status === 'hidden')
+        && (frontPage.created ?? 0) <= nowSeconds()
+      ) {
         const targetUrl = buildPermalink(
           { cid: frontPage.cid, slug: frontPage.slug, type: frontPage.type, created: frontPage.created },
           urls.siteUrl,

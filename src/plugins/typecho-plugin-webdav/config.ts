@@ -2,6 +2,12 @@ import { getClientIp, hasPermission, verifyPassword } from 'typecho/plugin-sdk';
 import type { Database } from 'typecho/db';
 import { schema } from 'typecho/db';
 import { eq } from 'drizzle-orm';
+import {
+  clearLoginFailures,
+  loginLockedUntil,
+  recordLoginFailure,
+  type LoginRateLimitConfig,
+} from '@/lib/login-rate-limit';
 import { PLUGIN_ID } from './types';
 import type { StorageMount, WebDavConfig, S3Object, S3ListResult } from './types';
 
@@ -145,6 +151,7 @@ export function parseMounts(value: unknown): StorageMount[] {
     const secretAccessKey = String(record.secretAccessKey || '');
     const prefix = normalizePrefix(record.prefix);
     const pathStyle = parseBoolean(record.pathStyle, provider === 'r2');
+    const allowInsecureEndpoint = parseBoolean(record.allowInsecureEndpoint, false);
 
     if (mount === '' && parsed.length > 1) {
       throw new Error('根目录挂载不能与其他挂载共存');
@@ -175,14 +182,7 @@ export function parseMounts(value: unknown): StorageMount[] {
         throw new Error(`挂载 ${mount} 的天翼云盘需要填写用户名和密码，或填写已登录的 Cookie`);
       }
     } else {
-      try {
-        const url = new URL(endpoint);
-        if (!['https:', 'http:'].includes(url.protocol)) {
-          throw new Error('invalid protocol');
-        }
-      } catch {
-        throw new Error(`挂载 ${mount} 的 endpoint 格式不正确`);
-      }
+      validateS3Endpoint(mount, endpoint, allowInsecureEndpoint);
       if (!bucket || !region || !accessKeyId || !secretAccessKey) {
         throw new Error(`挂载 ${mount} 需要填写 bucket、region、accessKeyId 和 secretAccessKey`);
       }
@@ -199,6 +199,7 @@ export function parseMounts(value: unknown): StorageMount[] {
       secretAccessKey,
       prefix,
       pathStyle,
+      allowInsecureEndpoint,
       username,
       password,
       rootDir,
@@ -207,6 +208,62 @@ export function parseMounts(value: unknown): StorageMount[] {
     if (sessionCookie) explicitCookieMounts.add(mountConfig);
     return mountConfig;
   });
+}
+
+function isIpLiteralHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (!host) return true;
+  if (host.includes(':')) return true;
+  if (/^\d+(?:\.\d+){0,3}$/.test(host)) return true;
+  if (/^0x[0-9a-f]+$/i.test(host)) return true;
+  if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){1,3}$/i.test(host)) return true;
+  return false;
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (!host) return true;
+  if (
+    host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || host.endsWith('.home.arpa')
+  ) return true;
+  if (!host.includes('.')) return true;
+  return false;
+}
+
+function validateS3Endpoint(mount: string, endpoint: string, allowInsecureEndpoint: boolean): void {
+  let url: URL;
+  try {
+    url = new URL(endpoint);
+  } catch {
+    throw new Error(`挂载 ${mount} 的 endpoint 格式不正确`);
+  }
+  if (!['https:', 'http:'].includes(url.protocol)) {
+    throw new Error(`挂载 ${mount} 的 endpoint 格式不正确`);
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new Error(`挂载 ${mount} 的 endpoint 不能包含凭据、查询参数或片段`);
+  }
+  try {
+    const decodedPath = decodeURIComponent(url.pathname);
+    if (decodedPath.split('/').some(segment => segment === '..')) {
+      throw new Error(`挂载 ${mount} 的 endpoint 路径不能包含上级目录引用`);
+    }
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('上级目录')) throw error;
+    throw new Error(`挂载 ${mount} 的 endpoint 格式不正确`);
+  }
+  if (!allowInsecureEndpoint) {
+    if (url.protocol !== 'https:') {
+      throw new Error(`挂载 ${mount} 的 endpoint 必须使用 HTTPS（如需使用 HTTP 或本地/内网地址，请开启「允许不安全/本地端点」）`);
+    }
+    if (isIpLiteralHostname(url.hostname) || isPrivateOrLocalHostname(url.hostname)) {
+      throw new Error(`挂载 ${mount} 的 endpoint 必须使用公网域名（如需使用 IP 或本地/内网地址，请开启「允许不安全/本地端点」）`);
+    }
+  }
 }
 
 // --- Path utilities ---
@@ -225,7 +282,7 @@ export function splitPath(path: string): string[] {
 }
 
 export function hasPathTraversal(segments: string[]): boolean {
-  return segments.some(s => s === '..' || s === '.' || s.includes('\0'));
+  return segments.some(s => s === '..' || s === '.' || s.includes('\0') || s.includes('/') || s.includes('\\'));
 }
 
 export function withMountPrefix(mount: StorageMount, key: string): string {
@@ -352,6 +409,81 @@ export function clearWebDavAuthFailures(ip: string): void {
   authFailureStates.delete(ip);
 }
 
+export const WEBDAV_FAIL_BAN_KEY_PREFIX = 'webdav:';
+
+export function webDavRateLimitKey(ip: string): string {
+  return `${WEBDAV_FAIL_BAN_KEY_PREFIX}${ip}`;
+}
+
+function toLoginRateLimitConfig(config: WebDavConfig): LoginRateLimitConfig {
+  return {
+    enabled: config.failBanEnabled,
+    windowSeconds: config.failBanWindowSeconds,
+    maxFailures: config.failBanMaxFailures,
+    banSeconds: config.failBanSeconds,
+  };
+}
+
+function canUsePersistentFailBan(db: unknown): db is Database {
+  if (!db || typeof db !== 'object') return false;
+  const candidate = db as { query?: { loginFailures?: { findFirst?: unknown } }; insert?: unknown; delete?: unknown };
+  return (
+    typeof candidate.query?.loginFailures?.findFirst === 'function'
+    && typeof candidate.insert === 'function'
+    && typeof candidate.delete === 'function'
+  );
+}
+
+export async function isWebDavClientBannedPersistent(
+  db: unknown,
+  config: WebDavConfig,
+  ip: string,
+  now = Date.now(),
+): Promise<boolean> {
+  if (!config.failBanEnabled) return false;
+  if (canUsePersistentFailBan(db)) {
+    try {
+      const lockedUntil = await loginLockedUntil(db, webDavRateLimitKey(ip), toLoginRateLimitConfig(config), now);
+      return lockedUntil > now;
+    } catch {
+      // Fall back to isolate-local tracking if D1 rate-limit table is unavailable.
+    }
+  }
+  return isWebDavClientBanned(config, ip, now);
+}
+
+export async function recordWebDavAuthFailurePersistent(
+  db: unknown,
+  config: WebDavConfig,
+  ip: string,
+  now = Date.now(),
+): Promise<void> {
+  if (!config.failBanEnabled) return;
+  if (canUsePersistentFailBan(db)) {
+    try {
+      await recordLoginFailure(db, webDavRateLimitKey(ip), toLoginRateLimitConfig(config), now);
+      return;
+    } catch {
+      // Fall back to isolate-local tracking if D1 write fails.
+    }
+  }
+  recordWebDavAuthFailure(config, ip, now);
+}
+
+export async function clearWebDavAuthFailuresPersistent(
+  db: unknown,
+  ip: string,
+): Promise<void> {
+  clearWebDavAuthFailures(ip);
+  if (canUsePersistentFailBan(db)) {
+    try {
+      await clearLoginFailures(db, webDavRateLimitKey(ip));
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
+}
+
 export function matchWebDavRoute(routePath: string, pathname: string): string | null {
   const normalized = normalizeRoutePath(routePath);
   if (pathname === normalized) return '';
@@ -410,6 +542,8 @@ export function unauthorized(message = 'Unauthorized'): Response {
   });
 }
 
+const DUMMY_PASSWORD_HASH = '$PBKDF2$100000$000102030405060708090a0b0c0d0e0f$0000000000000000000000000000000000000000000000000000000000000000';
+
 export async function authenticate(
   request: Request,
   db: Database,
@@ -423,18 +557,17 @@ export async function authenticate(
     where: eq(schema.users.name, credentials.username),
   });
   if (!user || !user.password) {
+    // Burn comparable PBKDF2 work so invalid usernames do not short-circuit.
+    await verifyPassword(credentials.password, DUMMY_PASSWORD_HASH).catch(() => false);
     return unauthorized();
   }
 
   const passwordResult = await verifyPassword(credentials.password, user.password);
-  if (passwordResult === 'needs_reset') {
-    return unauthorized('Password reset required');
-  }
   if (passwordResult !== true) {
     return unauthorized();
   }
   if (!hasPermission(user.group || 'visitor', 'administrator')) {
-    return unauthorized('Administrator account required');
+    return unauthorized();
   }
 
   return true;

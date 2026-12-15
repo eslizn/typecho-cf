@@ -142,17 +142,22 @@ export async function purgeExpiredLoginFailures(
     ));
     return;
   }
-  await db.delete(schema.loginFailures).where(lt(schema.loginFailures.bannedUntil, now));
+  await db.delete(schema.loginFailures).where(and(
+    sql`${schema.loginFailures.bannedUntil} > 0`,
+    lt(schema.loginFailures.bannedUntil, now),
+  ));
 }
 
 // ─── Per-actor sliding-window rate limiter ─────────────────────────────────
-// Reused by the upload endpoint (G5-4) to cap per-user request rate.
+// Reused by the upload endpoint (G5-4) and public feedback endpoints.
 
 interface SlidingWindowState {
   count: number;
   windowStartedAt: number;
+  expiresAt: number;
 }
 
+const SLIDING_WINDOW_MAX_KEYS = 2048;
 const slidingWindows = new Map<string, SlidingWindowState>();
 
 export interface SlidingWindowConfig {
@@ -174,7 +179,21 @@ export function trackSlidingWindow(
   const windowMs = config.windowSeconds * 1000;
   const state = slidingWindows.get(key);
   if (!state || now - state.windowStartedAt > windowMs) {
-    slidingWindows.set(key, { count: 1, windowStartedAt: now });
+    // Refresh insertion order so eviction drops oldest entries first.
+    slidingWindows.delete(key);
+    slidingWindows.set(key, { count: 1, windowStartedAt: now, expiresAt: now + windowMs });
+    if (slidingWindows.size > SLIDING_WINDOW_MAX_KEYS) {
+      for (const [entryKey, entry] of slidingWindows) {
+        if (entry.expiresAt <= now) {
+          slidingWindows.delete(entryKey);
+        }
+      }
+      while (slidingWindows.size > SLIDING_WINDOW_MAX_KEYS) {
+        const oldestKey = slidingWindows.keys().next().value;
+        if (oldestKey === undefined) break;
+        slidingWindows.delete(oldestKey);
+      }
+    }
     return true;
   }
   if (state.count >= config.maxRequests) return false;

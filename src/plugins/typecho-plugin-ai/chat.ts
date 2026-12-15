@@ -252,54 +252,97 @@ function createRetryingChatStream(
   onFinalError: () => void,
 ): ReadableStream<AiChatStreamChunk> {
   let cancelled = false;
+  let settled = false;
   let activeReader: ReadableStreamDefaultReader<AiChatStreamChunk> | undefined;
 
   return new ReadableStream<AiChatStreamChunk>({
     async start(controller) {
-      let deliveredChunk = false;
-      for (let retryCount = 0; ; retryCount += 1) {
-        if (cancelled || signal.aborted) return;
-        let reader: ReadableStreamDefaultReader<AiChatStreamChunk> | undefined;
+      const abortController = (): void => {
+        if (cancelled || settled) return;
+        settled = true;
+        onFinalError();
+        void activeReader?.cancel().catch(() => {});
         try {
-          const stream = await open(retryCount);
-          if (cancelled || signal.aborted) {
-            await stream.cancel();
+          controller.error(
+            signal.reason instanceof Error
+              ? signal.reason
+              : new AiCapabilityError(AI_ERROR_CODES.upstreamTimeout, 'The upstream request was aborted.'),
+          );
+        } catch { /* the consumer may have cancelled */ }
+      };
+      signal.addEventListener('abort', abortController, { once: true });
+      let deliveredChunk = false;
+      try {
+        for (let retryCount = 0; ; retryCount += 1) {
+          if (cancelled) return;
+          if (signal.aborted) {
+            abortController();
             return;
           }
-          reader = stream.getReader();
-          activeReader = reader;
-          let firstRead = true;
-          while (true) {
-            const next = firstRead
-              ? await readWithDeadline(reader, Date.now() + firstChunkTimeoutMs, signal, aiTimeoutError())
-              : await reader.read();
-            firstRead = false;
-            if (next.done) {
-              if (cancelled || signal.aborted) return;
-              controller.close();
+          let reader: ReadableStreamDefaultReader<AiChatStreamChunk> | undefined;
+          try {
+            const stream = await open(retryCount);
+            if (cancelled || signal.aborted) {
+              await stream.cancel().catch(() => {});
+              if (signal.aborted) abortController();
               return;
             }
-            deliveredChunk = true;
-            controller.enqueue(next.value);
+            reader = stream.getReader();
+            activeReader = reader;
+            let firstRead = true;
+            while (true) {
+              const next = firstRead
+                ? await readWithDeadline(reader, Date.now() + firstChunkTimeoutMs, signal, aiTimeoutError())
+                : await reader.read();
+              firstRead = false;
+              if (next.done) {
+                if (cancelled) return;
+                if (signal.aborted) {
+                  abortController();
+                  return;
+                }
+                if (!settled) {
+                  settled = true;
+                  controller.close();
+                }
+                return;
+              }
+              deliveredChunk = true;
+              if (!settled && !cancelled) controller.enqueue(next.value);
+            }
+          } catch (error) {
+            if (cancelled) return;
+            if (signal.aborted) {
+              abortController();
+              return;
+            }
+            if (!deliveredChunk && canRetry(error, signal, retryCount)) {
+              await waitBeforeRetry(retryDelayMs(retryBackoffMs, retryCount), signal);
+              if (cancelled) return;
+              if (signal.aborted) {
+                abortController();
+                return;
+              }
+              continue;
+            }
+            if (!settled) {
+              settled = true;
+              onFinalError();
+              try { controller.error(error); } catch { /* the consumer may have cancelled */ }
+            }
+            return;
+          } finally {
+            if (activeReader === reader) activeReader = undefined;
+            try { reader?.releaseLock(); } catch { /* already released */ }
           }
-        } catch (error) {
-          if (cancelled || signal.aborted) return;
-          if (!deliveredChunk && canRetry(error, signal, retryCount)) {
-            await waitBeforeRetry(retryDelayMs(retryBackoffMs, retryCount), signal);
-            if (cancelled || signal.aborted) return;
-            continue;
-          }
-          onFinalError();
-          try { controller.error(error); } catch { /* the consumer may have cancelled */ }
-          return;
-        } finally {
-          if (activeReader === reader) activeReader = undefined;
-          try { reader?.releaseLock(); } catch { /* already released */ }
         }
+      } finally {
+        signal.removeEventListener('abort', abortController);
       }
     },
     cancel() {
       cancelled = true;
+      settled = true;
       void activeReader?.cancel().catch(() => {});
     },
   });
@@ -459,7 +502,8 @@ export function validateChatRequest(request: AiChatRequest, limits: AiRequestLim
     throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, 'n must be an integer between 1 and 16.');
   }
   for (const key of ['presence_penalty', 'frequency_penalty'] as const) {
-    if (request[key] !== undefined && !isFiniteNumber(request[key])) {
+    const val = request[key];
+    if (val !== undefined && (!isFiniteNumber(val) || val < -2 || val > 2)) {
       throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, `${key} must be between -2 and 2.`);
     }
   }
@@ -696,6 +740,7 @@ async function fetchUpstream(
 
 async function upstreamError(response: Response): Promise<AiCapabilityError> {
   const status = response.status;
+  await response.body?.cancel().catch(() => {});
   const code = status >= 500 || status === 429
     ? AI_ERROR_CODES.upstreamServerError
     : AI_ERROR_CODES.upstreamClientError;

@@ -127,6 +127,9 @@ async function handler({ request, url }: { request: Request; url: URL }) {
     const deleteStmts: any[] = [];
     for (const chunk of chunkArray(deleteCids, D1_SAFE_IN_LIST_SIZE)) {
       deleteStmts.push(
+        auth.db.update(schema.contents)
+          .set({ parent: 0 })
+          .where(and(eq(schema.contents.type, 'attachment'), inArray(schema.contents.parent, chunk))),
         auth.db.delete(schema.relationships).where(inArray(schema.relationships.cid, chunk)),
         auth.db.delete(schema.comments).where(inArray(schema.comments.cid, chunk)),
         auth.db.delete(schema.fields).where(inArray(schema.fields.cid, chunk)),
@@ -164,18 +167,41 @@ async function handler({ request, url }: { request: Request; url: URL }) {
       && canManageResource(auth.user, content));
     const allowedCids = allowedContents.map(content => content.cid);
     if (allowedCids.length > 0) {
+      // Clean up child draft revisions when batch-publishing or reverting to draft
+      // so stale revisions cannot linger on drafts or out-of-sync published rows.
+      const orphanRevisions: Array<{ cid: number }> = [];
+      if (markStatus === 'publish' || markStatus === 'draft') {
+        for (const chunk of chunkArray(allowedCids, D1_SAFE_IN_LIST_SIZE)) {
+          orphanRevisions.push(...await auth.db.select({ cid: schema.contents.cid }).from(schema.contents)
+            .where(and(eq(schema.contents.type, 'revision'), inArray(schema.contents.parent, chunk))));
+        }
+      }
+      const orphanRevisionCids = orphanRevisions.map(row => row.cid);
+
       // Chunked for D1's parameter cap, but committed as one atomic batch so
       // a large selection cannot be partially marked when a later chunk fails.
-      const markStatements = chunkArray(allowedCids, D1_SAFE_IN_LIST_SIZE).map(chunk =>
+      const markStatements: any[] = chunkArray(allowedCids, D1_SAFE_IN_LIST_SIZE).map(chunk =>
         auth.db.update(schema.contents)
           .set({
             status: markStatus,
-            type: markStatus === 'draft' ? sql`${schema.contents.type}` : sql`CASE ${schema.contents.type}
-              WHEN 'post_draft' THEN 'post'
-              WHEN 'page_draft' THEN 'page'
-              ELSE ${schema.contents.type} END`,
+            type: markStatus === 'draft'
+              ? sql`CASE ${schema.contents.type}
+                WHEN 'post' THEN 'post_draft'
+                WHEN 'page' THEN 'page_draft'
+                ELSE ${schema.contents.type} END`
+              : sql`CASE ${schema.contents.type}
+                WHEN 'post_draft' THEN 'post'
+                WHEN 'page_draft' THEN 'page'
+                ELSE ${schema.contents.type} END`,
           })
           .where(inArray(schema.contents.cid, chunk)));
+      for (const chunk of chunkArray(orphanRevisionCids, D1_SAFE_IN_LIST_SIZE)) {
+        markStatements.push(
+          auth.db.delete(schema.relationships).where(inArray(schema.relationships.cid, chunk)),
+          auth.db.delete(schema.fields).where(inArray(schema.fields.cid, chunk)),
+          auth.db.delete(schema.contents).where(inArray(schema.contents.cid, chunk)),
+        );
+      }
       const batchFn = (auth.db as any).batch;
       if (typeof batchFn === 'function') {
         await batchFn.call(auth.db, markStatements as any);
@@ -184,10 +210,11 @@ async function handler({ request, url }: { request: Request; url: URL }) {
       }
       for (const content of allowedContents) {
         const baseType = isPageContentType(content.type) ? 'page' : 'post';
+        const nextType = markStatus === 'draft' ? `${baseType}_draft` : baseType;
         const finishData = {
           ...content,
           status: markStatus,
-          type: markStatus === 'draft' ? content.type : baseType,
+          type: nextType,
         };
         if (markStatus === 'publish') {
           await doHook(pluginCtx, baseType === 'page' ? 'page:afterPublish' : 'post:afterPublish', finishData, {

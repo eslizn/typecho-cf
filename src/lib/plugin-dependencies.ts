@@ -173,19 +173,59 @@ export function planPluginActivation(
 
   for (const pluginId of requested) canActivate(pluginId);
 
-  const active = new Set(requested.filter(pluginId => !blocked.has(pluginId)));
-  const effective: string[] = [];
-  const visited = new Set<string>();
-  const visit = (pluginId: string): void => {
-    if (!active.has(pluginId) || visited.has(pluginId)) return;
-    visited.add(pluginId);
+  const activeList = requested.filter(pluginId => !blocked.has(pluginId));
+  const active = new Set(activeList);
+  const requiredInDegree = new Map<string, number>();
+  const requiredDependents = new Map<string, string[]>();
+  const optionalDeps = new Map<string, string[]>();
+
+  for (const pluginId of activeList) {
+    requiredInDegree.set(pluginId, 0);
+    requiredDependents.set(pluginId, []);
+    optionalDeps.set(pluginId, []);
+  }
+  for (const pluginId of activeList) {
     const node = nodes.get(pluginId);
+    const seenReq = new Set<string>();
+    const seenOpt = new Set<string>();
     for (const dependency of node?.dependencies ?? []) {
-      if (active.has(dependency.pluginId)) visit(dependency.pluginId);
+      if (!active.has(dependency.pluginId) || dependency.pluginId === pluginId) continue;
+      if (dependency.kind === 'required') {
+        if (seenReq.has(dependency.pluginId)) continue;
+        seenReq.add(dependency.pluginId);
+        requiredInDegree.set(pluginId, (requiredInDegree.get(pluginId) ?? 0) + 1);
+        requiredDependents.get(dependency.pluginId)!.push(pluginId);
+      } else if (!seenOpt.has(dependency.pluginId)) {
+        seenOpt.add(dependency.pluginId);
+        optionalDeps.get(pluginId)!.push(dependency.pluginId);
+      }
     }
-    effective.push(pluginId);
-  };
-  for (const pluginId of requested) visit(pluginId);
+  }
+
+  // Required edges form a DAG (cycles were blocked above). Emit only nodes
+  // whose required dependencies have all been emitted, preferring ready nodes
+  // whose active optional dependencies are already emitted.
+  const effective: string[] = [];
+  const emitted = new Set<string>();
+  const remaining = new Set(activeList);
+  while (remaining.size > 0) {
+    const ready: string[] = [];
+    for (const pluginId of activeList) {
+      if (remaining.has(pluginId) && (requiredInDegree.get(pluginId) ?? 0) === 0) {
+        ready.push(pluginId);
+      }
+    }
+    if (ready.length === 0) break;
+    const next = ready.find(pluginId =>
+      (optionalDeps.get(pluginId) ?? []).every(depId => emitted.has(depId)),
+    ) ?? ready[0];
+    remaining.delete(next);
+    emitted.add(next);
+    effective.push(next);
+    for (const dependentId of requiredDependents.get(next) ?? []) {
+      requiredInDegree.set(dependentId, (requiredInDegree.get(dependentId) ?? 1) - 1);
+    }
+  }
 
   return {
     requested,

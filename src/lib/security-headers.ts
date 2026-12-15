@@ -51,8 +51,9 @@ export function addCspSource(directives: CspDirectives, key: string, sources: st
 
 export function serializeCsp(directives: CspDirectives): string {
   return Object.entries(directives)
-    .filter(([, srcs]) => srcs && srcs.length > 0)
-    .map(([key, srcs]) => `${key} ${srcs.join(' ')}`)
+    .filter(([, srcs]) => Array.isArray(srcs) && srcs.length > 0)
+    .map(([key, srcs]) => `${key} ${srcs.filter((s): s is string => typeof s === 'string' && s.length > 0).join(' ')}`)
+    .filter((entry) => entry.includes(' '))
     .join('; ');
 }
 
@@ -80,31 +81,6 @@ export async function applySecurityHeaders(
   pluginCtx?: HookContext,
 ): Promise<Response> {
   const isHttps = isRequestHttps(secCtx.request);
-
-  // Build CSP — for upload responses use a locked-down policy; otherwise
-  // start from defaults and let plugins extend via filter hook.
-  let cspString: string;
-  if (secCtx.upload) {
-    cspString = "default-src 'none'; sandbox; style-src 'unsafe-inline'";
-  } else if (pluginCtx) {
-    let directives = defaultCspDirectives();
-    try {
-      const filtered = await applyFilterSafely(pluginCtx, 'csp:directives', directives, {
-        request: secCtx.request,
-        i18n: secCtx.i18n,
-        capabilityRuntime: pluginCtx.capabilityRuntime,
-      });
-      if (filtered && typeof filtered === 'object') {
-        directives = filtered as CspDirectives;
-      }
-    } catch {
-      // Plugin failures already logged by applyFilterSafely.
-    }
-    cspString = serializeCsp(directives);
-  } else {
-    cspString = serializeCsp(defaultCspDirectives());
-  }
-
   const additions: Array<[string, string]> = [
     ['X-Content-Type-Options', 'nosniff'],
     ['X-Frame-Options', 'DENY'],
@@ -112,9 +88,35 @@ export async function applySecurityHeaders(
     ['Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=()'],
     ['Cross-Origin-Opener-Policy', 'same-origin'],
     ['Cross-Origin-Resource-Policy', 'same-origin'],
-    ['Content-Security-Policy', cspString],
   ];
   if (isHttps) additions.push(['Strict-Transport-Security', 'max-age=31536000; includeSubDomains']);
+
+  // Only build/filter CSP when the response does not already carry one —
+  // avoids invoking csp:directives on cache hits and upload responses.
+  if (!response.headers.has('Content-Security-Policy')) {
+    let cspString: string;
+    if (secCtx.upload) {
+      cspString = "default-src 'none'; sandbox; style-src 'unsafe-inline'";
+    } else if (pluginCtx) {
+      let directives = defaultCspDirectives();
+      try {
+        const filtered = await applyFilterSafely(pluginCtx, 'csp:directives', directives, {
+          request: secCtx.request,
+          i18n: secCtx.i18n,
+          capabilityRuntime: pluginCtx.capabilityRuntime,
+        });
+        if (filtered && typeof filtered === 'object') {
+          directives = filtered as CspDirectives;
+        }
+      } catch {
+        // Plugin failures already logged by applyFilterSafely.
+      }
+      cspString = serializeCsp(directives) || serializeCsp(defaultCspDirectives());
+    } else {
+      cspString = serializeCsp(defaultCspDirectives());
+    }
+    additions.push(['Content-Security-Policy', cspString]);
+  }
 
   // Skip if all are already present — avoids cloning the response when
   // a previous middleware has already done the work.

@@ -14,7 +14,8 @@
  */
 import type { AstroIntegration } from 'astro';
 import { existsSync, readdirSync, mkdirSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { basename, join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { discoverPlugins, type DiscoveredPlugin } from './plugin-loader';
 
 interface ClientSource {
@@ -73,30 +74,30 @@ export function discoverPluginClients(rootDir: string): ClientSource[] {
   return sources;
 }
 
-async function compileAll(sources: ClientSource[], silent = false): Promise<void> {
-  try {
-    const esbuild = await import('esbuild');
-    for (const src of sources) {
-      mkdirSync(src.outDir, { recursive: true });
-      const outfile = join(src.outDir, src.sourcePath.split('/').pop()!.replace(/\.ts$/, '.js'));
-      await esbuild.build({
-        entryPoints: [src.sourcePath],
-        outfile,
-        bundle: true,
-        format: 'iife',
-        target: 'es2020',
-        minify: process.env.NODE_ENV === 'production',
-        sourcemap: process.env.NODE_ENV !== 'production' ? 'inline' : false,
-        logLevel: 'warning',
-        // External: browser scripts must not bundle server-side modules
-        external: ['cloudflare:*', 'typecho/*', '@/*', 'astro:*', 'node:*'],
-      });
-      if (!silent) {
-        console.log(`[client-loader] ${src.sourcePath} → ${relative(process.cwd(), outfile)}`);
-      }
+async function compileAll(
+  sources: ClientSource[],
+  options: { silent?: boolean; minify?: boolean } = {},
+): Promise<void> {
+  const { silent = false, minify = false } = options;
+  const esbuild = await import('esbuild');
+  for (const src of sources) {
+    mkdirSync(src.outDir, { recursive: true });
+    const outfile = join(src.outDir, basename(src.sourcePath).replace(/\.ts$/, '.js'));
+    await esbuild.build({
+      entryPoints: [src.sourcePath],
+      outfile,
+      bundle: true,
+      format: 'iife',
+      target: 'es2020',
+      minify,
+      sourcemap: minify ? false : 'inline',
+      logLevel: 'warning',
+      // External: browser scripts must not bundle server-side modules
+      external: ['cloudflare:*', 'typecho/*', '@/*', 'astro:*', 'node:*'],
+    });
+    if (!silent) {
+      console.log(`[client-loader] ${src.sourcePath} → ${relative(process.cwd(), outfile)}`);
     }
-  } catch (err) {
-    console.error('[client-loader] esbuild not available, skipping client compilation:', err);
   }
 }
 
@@ -106,10 +107,8 @@ export default function clientLoaderIntegration(): AstroIntegration {
   return {
     name: 'typecho-client-loader',
     hooks: {
-      'astro:config:setup': async ({ config }) => {
-        const rootDir = config.root
-          ? config.root.pathname.replace(/^\/([A-Z]:)/, '$1')
-          : process.cwd();
+      'astro:config:setup': async ({ command, config }) => {
+        const rootDir = config.root ? fileURLToPath(config.root) : process.cwd();
 
         allSources = [
           ...discoverCoreClients(rootDir),
@@ -121,7 +120,10 @@ export default function clientLoaderIntegration(): AstroIntegration {
           for (const src of allSources) {
             console.log(`  - ${relative(rootDir, src.sourcePath)} → ${src.publicUrl}`);
           }
-          await compileAll(allSources);
+          // Type generation does not serve public/ assets; avoid racing with concurrent builds.
+          if (command !== 'sync') {
+            await compileAll(allSources, { minify: command === 'build' });
+          }
         } else {
           console.log('[client-loader] No client sources found (src/client/ + declared plugin packages)');
         }
@@ -141,8 +143,12 @@ export default function clientLoaderIntegration(): AstroIntegration {
               const affected = allSources.filter(s => paths.some(p => s.sourcePath === p));
               if (affected.length > 0) {
                 console.log('[client-loader] Recompiling due to changes...');
-                await compileAll(affected, true);
-                console.log('[client-loader] Done. Refresh your browser.');
+                try {
+                  await compileAll(affected, { silent: true, minify: false });
+                  console.log('[client-loader] Done. Refresh your browser.');
+                } catch (err) {
+                  console.error('[client-loader] Recompilation failed:', err);
+                }
               }
             })();
           }, 300);

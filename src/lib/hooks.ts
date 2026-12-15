@@ -215,16 +215,15 @@ export function addHook(
   priority = 10,
 ): void {
   const normalizedPoint = normalizeHookPoint(hookPoint);
-  if (!hookRegistry.has(normalizedPoint)) {
-    hookRegistry.set(normalizedPoint, []);
-  }
-  const handlers = hookRegistry.get(normalizedPoint)!;
-  if (handlers.some(h => h.pluginId === pluginId && h.handler === handler)) {
+  const existing = hookRegistry.get(normalizedPoint) ?? [];
+  if (existing.some(h => h.pluginId === pluginId && h.handler === handler)) {
     return;
   }
-  handlers.push({ pluginId, handler, priority });
-  // Keep sorted by priority
-  handlers.sort((a, b) => a.priority - b.priority);
+  // Copy-on-write so any in-flight async doHook/applyFilter iterating the
+  // previous array never sees shifted indices when a plugin lazily registers.
+  const next = [...existing, { pluginId, handler, priority }];
+  next.sort((a, b) => a.priority - b.priority);
+  hookRegistry.set(normalizedPoint, next);
 }
 
 /**

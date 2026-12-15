@@ -9,6 +9,7 @@ import { purgeCommentModerationCache } from '@/lib/comment-moderation';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
 import { i18nMessage, type I18n } from '@/lib/i18n';
 import { textError } from '@/lib/http';
+import { normalizeHttpUrl } from '@/lib/url';
 
 function methodNotAllowed(request: Request): Response {
   const i18n: I18n = createCoreRequestI18n(request).i18n;
@@ -35,12 +36,17 @@ export const POST: APIRoute = async ({ request, url }) => {
   const isAdmin = auth.user.group === 'administrator';
   if (!isAdmin && content.authorId !== auth.uid) return error(403, 'core.error.forbidden', {}, 'Forbidden');
 
+  const rawUrl = form.get('url')?.toString()?.trim() || '';
+  if (rawUrl && !normalizeHttpUrl(rawUrl)) {
+    return error(400, 'comment.invalidUrl', {}, 'Please enter a valid http:// or https:// website URL.');
+  }
+
   const baseline = { ...existing } as Record<string, unknown>;
   const candidate = {
     ...baseline,
     author: form.get('author')?.toString()?.trim() || '',
     mail: form.get('mail')?.toString()?.trim() || '',
-    url: form.get('url')?.toString()?.trim() || '',
+    url: rawUrl,
     text: form.get('text')?.toString() || '',
   };
   if (!candidate.author || !candidate.text) {
@@ -56,11 +62,16 @@ export const POST: APIRoute = async ({ request, url }) => {
     if (error instanceof WriteFilterError) return new Response(error.message, { status: 400 });
     throw error;
   }
+  if (filtered._rejected) {
+    return new Response(String(filtered._rejected), { status: 403 });
+  }
+  const rawFilteredUrl = typeof filtered.url === 'string' ? filtered.url.trim() : '';
+  const filteredUrl = rawFilteredUrl && normalizeHttpUrl(rawFilteredUrl) ? rawFilteredUrl : '';
   const oldStatus = existing.status;
   await auth.db.update(schema.comments).set({
     author: filtered.author as string,
     mail: filtered.mail as string,
-    url: filtered.url as string,
+    url: filteredUrl,
     text: filtered.text as string,
   }).where(eq(schema.comments.coid, coid));
   await doHook(auth.pluginCtx, 'comment:action', existing, {

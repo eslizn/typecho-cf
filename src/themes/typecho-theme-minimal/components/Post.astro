@@ -81,7 +81,7 @@ const totalComments = commentPagination.totalComments;
               </li>
               <li>
                 {t('theme.meta.time', {}, 'Date:')} <time datetime={new Date(post.created * 1000).toISOString()} itemprop="datePublished">
-                  {formatDate(post.created, 'Y-m-d', options.timezone, i18n.locale)}
+                  {formatDate(post.created, options.postDateFormat || 'Y-m-d', options.timezone, i18n.locale)}
                 </time>
               </li>
               {categories.length > 0 && (
@@ -142,6 +142,12 @@ const totalComments = commentPagination.totalComments;
                       onclick="return TypechoComment.cancelReply()">{t('theme.comments.cancelReply', {}, 'Cancel reply')}</a>
                   </div>
                   <h3 id="response">{t('theme.comments.add', {}, 'Add a new comment')}</h3>
+                  {isLoggedIn && (
+                    <div class="comment-login-status">
+                      <p>{t('theme.comments.loginAs', {}, 'Logged in as:')} <a href={urls.profileUrl}>{user?.screenName || user?.name}</a>.</p>
+                      <form method="post" action={urls.logoutUrl} class="logout-form"><button type="submit">{t('theme.sidebar.logout', {}, 'Log out')} &raquo;</button></form>
+                    </div>
+                  )}
                   <form method="post" action="/api/comment" id="comment-form" role="form">
                     <input type="hidden" name="cid" value={String(post.cid)} />
                     <input type="hidden" name="parent" id="comment-parent" value="0" />
@@ -151,12 +157,7 @@ const totalComments = commentPagination.totalComments;
                     {commentOptions.securityToken && (
                       <input type="hidden" name="_" value={commentOptions.securityToken} />
                     )}
-                    {isLoggedIn ? (
-                      <>
-                        <p>{t('theme.comments.loginAs', {}, 'Logged in as:')} <a href={urls.profileUrl}>{user?.screenName || user?.name}</a>.</p>
-                        <form method="post" action={urls.logoutUrl} class="logout-form"><button type="submit">{t('theme.sidebar.logout', {}, 'Log out')} &raquo;</button></form>
-                      </>
-                    ) : (
+                    {!isLoggedIn && (
                       <>
                         <p>
                           <label for="author" class="required">{t('theme.comments.author', {}, 'Name')}</label>
@@ -167,8 +168,8 @@ const totalComments = commentPagination.totalComments;
                           <input type="email" name="mail" id="mail" class="text" required={commentOptions.requireMail} />
                         </p>
                         <p>
-                          <label for="url">{t('theme.comments.website', {}, 'Website')}</label>
-                          <input type="url" name="url" id="url" class="text" placeholder="http://" />
+                          <label for="url" class:list={[{ required: commentOptions.requireUrl }]}>{t('theme.comments.website', {}, 'Website')}</label>
+                          <input type="url" name="url" id="url" class="text" placeholder="http://" required={commentOptions.requireUrl} />
                         </p>
                       </>
                     )}

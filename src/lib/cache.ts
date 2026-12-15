@@ -55,6 +55,7 @@ const CACHE_VERSION_MEMO_TTL_MS = 60_000;
 let cachedVersion: string | null = null;
 let cachedVersionAt = 0;
 let versionMemoGeneration = 0;
+let pendingVersionRead: { generation: number; promise: Promise<string> } | null = null;
 const cacheWarningsLogged = new Set<'match' | 'put'>();
 
 function warnCacheFailure(operation: 'match' | 'put', error: unknown): void {
@@ -91,15 +92,27 @@ async function readCacheVersion(db: Database, now = Date.now()): Promise<string>
     return cachedVersion;
   }
   const generation = versionMemoGeneration;
-  const row = await db.query.options.findFirst({
-    where: and(eq(schema.options.name, 'cacheVersion'), eq(schema.options.user, 0)),
-  });
-  // A slow pre-write read must not overwrite the writer's fresh memo (or
-  // refill a memo that a completed options batch has just invalidated).
-  if (generation !== versionMemoGeneration) return readCacheVersion(db);
-  cachedVersion = row?.value ?? '0';
-  cachedVersionAt = now;
-  return cachedVersion;
+  if (pendingVersionRead && pendingVersionRead.generation === generation) {
+    return pendingVersionRead.promise;
+  }
+  const load = (async () => {
+    const row = await db.query.options.findFirst({
+      where: and(eq(schema.options.name, 'cacheVersion'), eq(schema.options.user, 0)),
+    });
+    // A slow pre-write read must not overwrite the writer's fresh memo (or
+    // refill a memo that a completed options batch has just invalidated).
+    if (generation !== versionMemoGeneration) return readCacheVersion(db);
+    cachedVersion = row?.value ?? '0';
+    cachedVersionAt = Date.now();
+    return cachedVersion;
+  })();
+  const record = { generation, promise: load };
+  pendingVersionRead = record;
+  try {
+    return await load;
+  } finally {
+    if (pendingVersionRead === record) pendingVersionRead = null;
+  }
 }
 
 /**
@@ -110,9 +123,27 @@ export async function peekCacheVersion(db: Database): Promise<string> {
   return readCacheVersion(db);
 }
 
+/** Update the local version memo directly after a committed option write. */
+export function recordCacheVersion(version: string | number): void {
+  const stamp = String(version);
+  versionMemoGeneration += 1;
+  pendingVersionRead = null;
+  if (cachedVersion !== null) {
+    const prevNum = Number(cachedVersion);
+    const nextNum = Number(stamp);
+    if (Number.isFinite(prevNum) && Number.isFinite(nextNum) && nextNum < prevNum) {
+      cachedVersionAt = Date.now();
+      return;
+    }
+  }
+  cachedVersion = stamp;
+  cachedVersionAt = Date.now();
+}
+
 /** Test-only: reset the in-memory version memo so unit tests start fresh. */
 export function resetCacheVersionMemo(): void {
   versionMemoGeneration += 1;
+  pendingVersionRead = null;
   cachedVersion = null;
   cachedVersionAt = 0;
 }

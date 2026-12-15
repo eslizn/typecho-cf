@@ -23,6 +23,7 @@ const page = parsePageNumber(Astro.url.searchParams.get('page'));
 const status = Astro.url.searchParams.get('status') || '';
 const keywords = (Astro.url.searchParams.get('keywords') || '').trim().slice(0, 50);
 const category = Astro.url.searchParams.get('category') || '';
+const tag = (Astro.url.searchParams.get('tag') || '').trim().slice(0, 200);
 const requestedUid = parsePositiveInteger(Astro.url.searchParams.get('uid'));
 const pageSize = 20;
 
@@ -57,18 +58,25 @@ if (category) {
   categoryFilter = parseInt(category, 10) || null;
 }
 
-const where = and(...conditions);
+if (categoryFilter) {
+  conditions.push(sql`EXISTS (
+    SELECT 1 FROM ${schema.relationships}
+    WHERE ${schema.relationships.cid} = ${schema.contents.cid}
+      AND ${schema.relationships.mid} = ${categoryFilter}
+  )`);
+}
 
-// A correlated EXISTS keeps category filtering in SQL and avoids first loading
-// every related cid. Independent list metadata shares the same D1 batch.
-const categoryCondition = categoryFilter
-  ? sql`EXISTS (
-      SELECT 1 FROM ${schema.relationships}
-      WHERE ${schema.relationships.cid} = ${schema.contents.cid}
-        AND ${schema.relationships.mid} = ${categoryFilter}
-    )`
-  : undefined;
-const listWhere = categoryCondition ? and(where, categoryCondition) : where;
+if (tag) {
+  conditions.push(sql`EXISTS (
+    SELECT 1 FROM ${schema.relationships}
+    INNER JOIN ${schema.metas} ON ${schema.metas.mid} = ${schema.relationships.mid}
+    WHERE ${schema.relationships.cid} = ${schema.contents.cid}
+      AND ${schema.metas.type} = 'tag'
+      AND ${schema.metas.slug} = ${tag}
+  )`);
+}
+
+const listWhere = and(...conditions);
 const [countResult, posts, allCategories, draftCount, waitingCount] = await db.batch([
   db.select({ count: sql<number>`count(*)` }).from(schema.contents).where(listWhere),
   db.select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
@@ -90,19 +98,22 @@ const totalPages = Math.max(1, Math.ceil(totalPosts / pageSize));
 
 const authorIds = [...new Set(posts.map(p => p.authorId).filter(Boolean))];
 const postIds = posts.map(p => p.cid);
-const safeAuthorIds = authorIds.length > 0 ? authorIds : [-1];
-const safePostIds = postIds.length > 0 ? postIds : [-1];
-const [authors, catData] = await db.batch([
-  db.select().from(schema.users)
-    .where(sql`${schema.users.uid} IN (${sql.join(safeAuthorIds.map(id => sql`${id}`), sql`, `)})`),
-  db.select({ cid: schema.relationships.cid, name: schema.metas.name, mid: schema.metas.mid })
-    .from(schema.relationships)
-    .innerJoin(schema.metas, eq(schema.relationships.mid, schema.metas.mid))
-    .where(and(
-      sql`${schema.relationships.cid} IN (${sql.join(safePostIds.map(id => sql`${id}`), sql`, `)})`,
-      eq(schema.metas.type, 'category')
-    )),
-]);
+let authors: Array<typeof schema.users.$inferSelect> = [];
+let catData: Array<{ cid: number; name: string | null; mid: number }> = [];
+if (postIds.length > 0) {
+  const safeAuthorIds = authorIds.length > 0 ? authorIds : [-1];
+  [authors, catData] = await db.batch([
+    db.select().from(schema.users)
+      .where(sql`${schema.users.uid} IN (${sql.join(safeAuthorIds.map(id => sql`${id}`), sql`, `)})`),
+    db.select({ cid: schema.relationships.cid, name: schema.metas.name, mid: schema.metas.mid })
+      .from(schema.relationships)
+      .innerJoin(schema.metas, eq(schema.relationships.mid, schema.metas.mid))
+      .where(and(
+        sql`${schema.relationships.cid} IN (${sql.join(postIds.map(id => sql`${id}`), sql`, `)})`,
+        eq(schema.metas.type, 'category')
+      )),
+  ]);
+}
 const authorMap = new Map(authors.map(a => [a.uid, a]));
 
 // Categories for posts
@@ -159,7 +170,7 @@ const titleActionHtml = new Map<number, string>(
           </div>
         </div>
         <div class="search" role="search">
-          {(keywords || category) && <a href={`/admin/manage-posts${status ? '?status=' + status : ''}`}>&laquo; {ctx.i18n.t('admin.action.clearFilter', {}, 'Clear filter')}</a>}
+          {(keywords || category || tag) && <a href={withQueryParams('/admin/manage-posts', { status, uid: requestedUid })}>&laquo; {ctx.i18n.t('admin.action.clearFilter', {}, 'Clear filter')}</a>}
           <input type="text" class="text-s" placeholder={ctx.i18n.t('admin.search.placeholder', {}, 'Enter keywords')} value={keywords} name="keywords" />
           <select name="category">
             <option value="">{ctx.i18n.t('admin.option.allCategories', {}, 'All categories')}</option>
@@ -169,6 +180,7 @@ const titleActionHtml = new Map<number, string>(
           </select>
           <button type="submit" class="btn btn-s">{ctx.i18n.t('admin.action.filter', {}, 'Filter')}</button>
           {status && <input type="hidden" value={status} name="status" />}
+          {tag && <input type="hidden" value={tag} name="tag" />}
           {requestedUid && <input type="hidden" value={String(requestedUid)} name="uid" />}
         </div>
       </form>
@@ -267,9 +279,9 @@ const titleActionHtml = new Map<number, string>(
 
         {totalPages > 1 && (
           <ul class="typecho-pager">
-            {page > 1 && <li><a href={withQueryParams('/admin/manage-posts', { page: page - 1, status, keywords, category, uid: requestedUid })}>&laquo;</a></li>}
+            {page > 1 && <li><a href={withQueryParams('/admin/manage-posts', { page: page - 1, status, keywords, category, tag, uid: requestedUid })}>&laquo;</a></li>}
             <li class="current"><a href="#">{page} / {totalPages}</a></li>
-            {page < totalPages && <li><a href={withQueryParams('/admin/manage-posts', { page: page + 1, status, keywords, category, uid: requestedUid })}>&raquo;</a></li>}
+            {page < totalPages && <li><a href={withQueryParams('/admin/manage-posts', { page: page + 1, status, keywords, category, tag, uid: requestedUid })}>&raquo;</a></li>}
           </ul>
         )}
       </div>

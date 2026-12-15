@@ -22,14 +22,17 @@
  *   pnpm run ops user reset-password --user admin --target local
  */
 
-import { execSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { randomBytes, pbkdf2Sync } from 'node:crypto';
+import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
+const require = createRequire(import.meta.url);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const projectRoot = path.resolve(__dirname, '..');
+const WRANGLER_CLI = require.resolve('wrangler');
 
 // ─── CLI Arguments ───────────────────────────────────────────────────────────
 
@@ -62,9 +65,15 @@ function parseArgs(): ResetOptions {
         opts.password = args[++i] || '';
         break;
       case '--target':
-      case '-t':
-        opts.target = (args[++i] || 'local') as 'local' | 'cloudflare';
+      case '-t': {
+        const value = args[++i] || 'local';
+        if (value !== 'local' && value !== 'cloudflare') {
+          console.error(`❌ 无效的 --target 值: "${value}"（仅支持 local 或 cloudflare）`);
+          process.exit(1);
+        }
+        opts.target = value;
         break;
+      }
       case '--d1-name':
         opts.d1Name = args[++i] || 'typecho-cf-db';
         break;
@@ -125,7 +134,7 @@ function generateSalt(length: number): string {
     .join('');
 }
 
-function hashPassword(password: string): string {
+export function hashPassword(password: string): string {
   const iterations = 100000;
   const salt = generateSalt(16);
   const hash = pbkdf2Hash(password, salt, iterations);
@@ -147,31 +156,52 @@ function generateRandomPassword(length = 16): string {
 
 // ─── D1 Execution ────────────────────────────────────────────────────────────
 
-function d1Execute(sql: string, d1Name: string, remote: boolean): string {
-  const remoteFlag = remote ? '--remote' : '--local';
-  // Escape single quotes in SQL for shell, then wrap in double quotes
-  const escapedSql = sql.replace(/"/g, '\\"');
-  const cmd = `npx wrangler d1 execute ${d1Name} ${remoteFlag} --command "${escapedSql}"`;
+export function buildD1ExecuteArgs(sql: string, d1Name: string, remote: boolean): string[] {
+  return [
+    WRANGLER_CLI,
+    'd1',
+    'execute',
+    d1Name,
+    remote ? '--remote' : '--local',
+    '--json',
+    '--command',
+    sql,
+  ];
+}
 
-  try {
-    const output = execSync(cmd, {
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      cwd: projectRoot,
-    });
-    return output;
-  } catch (err: any) {
-    const stderr = err.stderr || err.message || '';
-    const stdout = err.stdout || '';
+export function buildResetPasswordUpdateSql(
+  user: string,
+  hashedPassword: string,
+  authCode: string,
+): string {
+  const escapedUser = user.replace(/'/g, "''");
+  const escapedHash = hashedPassword.replace(/'/g, "''");
+  const escapedAuthCode = authCode.replace(/'/g, "''");
+  return `UPDATE typecho_users SET password = '${escapedHash}', authCode = '${escapedAuthCode}' WHERE name = '${escapedUser}'`;
+}
+
+function d1Execute(sql: string, d1Name: string, remote: boolean): string {
+  const result = spawnSync(process.execPath, buildD1ExecuteArgs(sql, d1Name, remote), {
+    encoding: 'utf-8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+    cwd: projectRoot,
+    windowsHide: true,
+  });
+
+  if (result.error || result.status !== 0) {
+    const stderr = result.stderr || result.error?.message || '';
+    const stdout = result.stdout || '';
     if (stderr.includes('no such table') || stdout.includes('no such table')) {
       console.error('❌ 数据库表不存在，请先运行安装向导或数据库迁移');
       process.exit(1);
     }
     console.error('❌ wrangler 执行失败:');
-    if (err.stderr) console.error(err.stderr);
-    if (err.stdout) console.error(err.stdout);
+    if (stderr) console.error(stderr);
+    if (stdout) console.error(stdout);
     process.exit(1);
   }
+
+  return result.stdout || '';
 }
 
 // ─── List Users ──────────────────────────────────────────────────────────────
@@ -245,12 +275,13 @@ function resetPassword(user: string, password: string, d1Name: string, remote: b
   const userInfo = rows[0];
   console.log(`  ✅ 找到用户: uid=${userInfo.uid}, 昵称="${userInfo.screenName || userInfo.name}", 角色=${userInfo.group}`);
 
-  // 2. Hash new password
+  // 2. Hash new password and rotate authCode to invalidate existing sessions
   const hashedPassword = hashPassword(password);
+  const newAuthCode = generateSalt(16);
 
-  // 3. Update password
-  console.log(`🔐 重置密码...`);
-  const updateSql = `UPDATE typecho_users SET password = '${hashedPassword}' WHERE name = '${escapedUser}'`;
+  // 3. Update password and authCode
+  console.log(`🔐 重置密码并撤销旧会话...`);
+  const updateSql = buildResetPasswordUpdateSql(user, hashedPassword, newAuthCode);
   d1Execute(updateSql, d1Name, remote);
 
   console.log(`\n✅ 密码重置成功！`);
@@ -286,4 +317,9 @@ function main(): void {
   resetPassword(opts.user, opts.password, opts.d1Name, remote);
 }
 
-main();
+const isMainModule = Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainModule) {
+  main();
+}

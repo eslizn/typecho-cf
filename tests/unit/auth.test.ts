@@ -67,6 +67,12 @@ describe('hasPermission()', () => {
     expect(hasPermission('unknown', 'visitor')).toBe(true);
     expect(hasPermission('unknown', 'administrator')).toBe(false);
   });
+
+  it('fails closed when requiredGroup is unknown', () => {
+    expect(hasPermission('administrator', 'superadmin')).toBe(false);
+    expect(hasPermission('visitor', 'nonexistent')).toBe(false);
+    expect(hasPermission('unknown', 'unknown')).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -174,10 +180,13 @@ describe('generateAuthToken() / validateAuthToken()', () => {
     expect(result).toBeNull();
   });
 
-  it('returns null for token with invalid format', async () => {
+  it('returns null for token with invalid format or trailing uid garbage', async () => {
     const mockDb = { query: { users: { findFirst: vi.fn() } } } as any;
     expect(await validateAuthToken('invalid', secret, mockDb)).toBeNull();
     expect(await validateAuthToken('abc:hash', secret, mockDb)).toBeNull();
+    expect(await validateAuthToken('42x:hash', secret, mockDb)).toBeNull();
+    expect(await validateAuthToken('0:hash', secret, mockDb)).toBeNull();
+    expect(mockDb.query.users.findFirst).not.toHaveBeenCalled();
   });
 
   it('returns null when user is not found in DB', async () => {
@@ -405,6 +414,22 @@ describe('requireAdminCSRF()', () => {
 
     expect(response?.status).toBe(403);
     expect(response?.headers.get('X-Typecho-I18n-Code')).toBe('core.error.csrf');
+  });
+
+  it('rejects oversized POST JSON bodies with 413 before full parsing', async () => {
+    const oversized = JSON.stringify({ _: 'tok', pad: 'x'.repeat(300 * 1024) });
+    const response = await requireAdminCSRF(
+      new Request('https://example.com/api/admin/action', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: oversized,
+      }),
+      'secret',
+      'authcode',
+      1,
+    );
+
+    expect(response?.status).toBe(413);
   });
 });
 

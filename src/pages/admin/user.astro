@@ -46,7 +46,7 @@ const groups = [
         <li>
           <label for="name" class="typecho-label">{t('admin.field.username', {}, 'Username')} *</label>
           <p><input type="text" id="name" name="name" class="text w-100" value={editUser?.name || ''}
-            {isEdit ? 'readonly' : ''} required /></p>
+            readonly={isEdit} required /></p>
           <p class="description">{isEdit ? t('admin.description.usernameImmutable', {}, 'The username cannot be changed after creation.') : t('admin.description.loginUsername', {}, 'The name used to sign in.')}</p>
         </li>
         <li>

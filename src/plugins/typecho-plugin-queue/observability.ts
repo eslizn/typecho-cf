@@ -22,6 +22,7 @@ const MAX_RESOURCE_ID_LENGTH = 64;
 const MAX_API_RESPONSE_BYTES = 1_000_000;
 const MAX_API_LIST_PAGES = 10;
 const API_TIMEOUT_MS = 4_000;
+const API_TOTAL_BUDGET_MS = 8_000;
 
 export interface QueueMetricsBinding {
   metrics(): Promise<unknown>;
@@ -78,9 +79,11 @@ function boundedString(value: unknown, maxLength: number): string | null {
   return normalized;
 }
 
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
 function resourceId(value: unknown): string | null {
   const normalized = boundedString(value, MAX_RESOURCE_ID_LENGTH);
-  return normalized && !/\s/.test(normalized) ? normalized : null;
+  return normalized && /^[A-Za-z0-9_-]{1,64}$/.test(normalized) ? normalized : null;
 }
 
 function nonNegativeNumber(value: unknown): number | null {
@@ -100,10 +103,10 @@ function nonNegativeInteger(value: unknown): number | null {
 function readMetricTimestamp(value: unknown): number | null {
   if (value instanceof Date) {
     const timestamp = value.getTime();
-    return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : null;
+    return Number.isFinite(timestamp) && timestamp > 0 && timestamp <= MAX_VALID_DATE_MS ? timestamp : null;
   }
   const timestamp = nonNegativeNumber(value);
-  return timestamp !== null && timestamp > 0 ? timestamp : null;
+  return timestamp !== null && timestamp > 0 && timestamp <= MAX_VALID_DATE_MS ? timestamp : null;
 }
 
 /** Parse both the Workers binding camelCase shape and REST snake_case shape. */
@@ -217,11 +220,18 @@ function createApiClient(
   if (typeof fetchImpl !== 'function') {
     throw new Error('Fetch is not available');
   }
+  const nowFn = dependencies.now ?? Date.now;
+  const deadline = nowFn() + API_TOTAL_BUDGET_MS;
 
   return {
     async request(path, init = {}) {
+      const remainingMs = deadline - nowFn();
+      if (remainingMs <= 0) {
+        throw new Error('Cloudflare Queue API request budget exceeded');
+      }
+      const timeoutMs = Math.min(API_TIMEOUT_MS, remainingMs);
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const headers = new Headers(init.headers);
         headers.set('Accept', 'application/json');

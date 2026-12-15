@@ -124,7 +124,9 @@ export async function readBoundedBody(request: Request, maxBytes: number): Promi
       if (done) break;
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
-        try { await reader.cancel(); } catch { /* preserve the 413 response */ }
+        // Do not await cancel(): when reading a request.clone(), Web Streams tee()
+        // holds branch1.cancel() unresolved until the sibling branch is also closed.
+        void reader.cancel().catch(() => { /* preserve the 413 response */ });
         throw createInputError(413, 'core.error.requestBodyTooLarge', 'Request body too large');
       }
       chunks.push(value);
@@ -133,7 +135,7 @@ export async function readBoundedBody(request: Request, maxBytes: number): Promi
     if (error instanceof InputError) throw error;
     throw createInputError(400, 'core.error.malformedRequestBody', 'Malformed request body');
   } finally {
-    reader.releaseLock();
+    try { reader.releaseLock(); } catch { /* ignore if already detached */ }
   }
 
   const body = new ArrayBuffer(totalBytes);

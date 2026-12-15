@@ -2,9 +2,10 @@
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
-import { eq, and, sql, desc, getTableColumns } from 'drizzle-orm';
+import { eq, and, lte, sql, desc } from 'drizzle-orm';
 import { schema } from '@/db';
 import { buildPermalink, formatDate } from '@/lib/content';
+import { nowSeconds } from '@/lib/content-visibility';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 
 const ctx = await createContext(Astro.locals, Astro.request);
@@ -13,6 +14,7 @@ if (authCheck) return authCheck;
 
 const { db, options, urls, user } = ctx;
 const uid = user!.uid;
+const now = nowSeconds();
 const isAdmin = hasPermission(user!.group || 'visitor', 'administrator');
 const ownedCommentCondition = eq(schema.contents.authorId, uid);
 const visibleCommentCondition = (status: string) => and(
@@ -44,16 +46,27 @@ const [
   db.select({ count: sql<number>`count(*)` }).from(schema.comments)
     .leftJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
     .where(visibleCommentCondition('spam')),
-  db.select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
+  db.select({
+    cid: schema.contents.cid,
+    title: schema.contents.title,
+    slug: schema.contents.slug,
+    type: schema.contents.type,
+    created: schema.contents.created,
+    category: permalinkCategorySql(options.permalinkPattern),
+  })
     .from(schema.contents)
-    .where(and(eq(schema.contents.type, 'post'), eq(schema.contents.status, 'publish')))
+    .where(and(
+      eq(schema.contents.type, 'post'),
+      eq(schema.contents.status, 'publish'),
+      lte(schema.contents.created, now),
+    ))
     .orderBy(desc(schema.contents.created))
     .limit(10),
   db.select({
     coid: schema.comments.coid,
     cid: schema.comments.cid,
     author: schema.comments.author,
-    text: schema.comments.text,
+    text: sql<string>`substr(${schema.comments.text}, 1, 200)`,
     created: schema.comments.created,
     contentSlug: schema.contents.slug,
     contentType: sql<string | null>`${schema.contents.type}`.as('content_type'),

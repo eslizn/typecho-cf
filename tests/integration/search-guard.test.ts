@@ -200,6 +200,66 @@ describe('search keyword guard (G4-5)', () => {
     // Title rendering uses the trimmed value.
     expect(props.archiveTitle.length).toBeLessThan(80);
   });
+
+  it('does not leak password-protected post bodies through FTS5 or LIKE search', async () => {
+    testDb = await createTestDb();
+    await testDb.insert(schema.contents).values({
+      title: 'Protected Post Title',
+      slug: 'secret-post',
+      type: 'post',
+      status: 'publish',
+      password: 'top-secret-password',
+      created: 100,
+      modified: 100,
+      text: 'Confidential xy body secretpayload',
+    });
+
+    const ctx = await buildCtx();
+    // FTS5 branch (3+ chars) must not match protected body text
+    const ftsBodySearch = await prepareSearchData(ctx, 'secretpayload', 'https://example.com/search/secretpayload/', {}, new URL('https://example.com/search/secretpayload/'));
+    expect(ftsBodySearch.posts).toHaveLength(0);
+
+    // LIKE branch (2 chars) must not match protected body text
+    const likeBodySearch = await prepareSearchData(ctx, 'xy', 'https://example.com/search/xy/', {}, new URL('https://example.com/search/xy/'));
+    expect(likeBodySearch.posts).toHaveLength(0);
+
+    // Title remains searchable
+    const titleSearch = await prepareSearchData(ctx, 'Protected', 'https://example.com/search/Protected/', {}, new URL('https://example.com/search/Protected/'));
+    expect(titleSearch.posts).toHaveLength(1);
+  });
+
+  it('escapes % and _ wildcards in LIKE fallback searches', async () => {
+    testDb = await createTestDb();
+    await testDb.insert(schema.contents).values([
+      {
+        title: 'Normal post',
+        slug: 'normal',
+        type: 'post',
+        status: 'publish',
+        created: 100,
+        modified: 100,
+        text: 'plain text',
+      },
+      {
+        title: '100% ready',
+        slug: 'percent',
+        type: 'post',
+        status: 'publish',
+        created: 101,
+        modified: 101,
+        text: 'literal percent',
+      },
+    ]);
+
+    setFtsAvailable(false);
+    try {
+      const ctx = await buildCtx();
+      const props = await prepareSearchData(ctx, '%%', 'https://example.com/search/%25%25/', {}, new URL('https://example.com/search/%25%25/'));
+      expect(props.posts).toHaveLength(0);
+    } finally {
+      resetFtsAvailability();
+    }
+  });
 });
 
 async function buildCtx() {

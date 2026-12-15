@@ -1,11 +1,12 @@
 import type { APIRoute } from 'astro';
 import { getDb, schema } from '@/db';
-import { getOption } from '@/lib/options';
+import { getOption, invalidateOptionsSnapshot } from '@/lib/options';
 import { resetCacheVersionMemo } from '@/lib/cache';
 import { DEFAULT_QUEUE_PROVIDER_ID } from '@/lib/default-queue-provider';
 import { hashPassword, generateRandomString, timeSafeEqual } from '@/lib/auth';
 import { env } from 'cloudflare:workers';
 import { generateCreateSQL } from '@/lib/schema-sql';
+import { RUNTIME_SCHEMA_VERSION } from '@/lib/isolate-boot';
 import { PASSWORD_MIN_LENGTH, REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { InputError, inputErrorMessage, readBoundedFormData } from '@/lib/input';
 import { resolveUniqueContentSlug } from '@/lib/slug';
@@ -83,10 +84,22 @@ function expectedInstallToken(): string {
 
 export const POST: APIRoute = async ({ request }) => {
   const d1 = env.DB;
-  const db = getDb(d1);
+  const db = getDb(d1, 'first-primary');
   const i18n = createCoreRequestI18n(request).i18n;
   const error = (status: number, key: string, variables: Record<string, string | number> = {}, fallback = key, headers?: HeadersInit) =>
     textError(status, i18nMessage(key, fallback, variables), headers, i18n);
+
+  // Reject cross-origin browser form submissions (CSRF against an open install window).
+  const sourceOrigin = request.headers.get('origin') || request.headers.get('referer');
+  if (sourceOrigin) {
+    try {
+      if (new URL(sourceOrigin).origin !== new URL(request.url).origin) {
+        return error(403, 'core.error.forbidden', {}, 'Forbidden');
+      }
+    } catch {
+      return error(403, 'core.error.forbidden', {}, 'Forbidden');
+    }
+  }
 
   // Refuse the install endpoint outright once installed=1. The 302 to /admin/
   // that used to sit further down would let an attacker at least confirm the
@@ -157,6 +170,14 @@ export const POST: APIRoute = async ({ request }) => {
     }
 
     try {
+      // Another installer could have committed and released the lease while
+      // hashPassword() was running. Re-check under the lock before mutating.
+      const installedUnderLock = await getOption(db, 'installed');
+      if (installedUnderLock === '1') {
+        await releaseInstallLock(d1, lockValue);
+        return error(403, 'install.alreadyInstalled', {}, 'Site is already installed.');
+      }
+
       // Slug lookup remains a preflight read; the unique index is the final
       // arbiter if another writer claims a slug before this batch commits.
       const helloSlug = await resolveUniqueContentSlug(db, 'hello-world', 0, 'hello-world');
@@ -279,6 +300,7 @@ export const POST: APIRoute = async ({ request }) => {
         secret,
         editorSize: '350',
         autoSave: '0',
+        runtimeSchemaVersion: RUNTIME_SCHEMA_VERSION,
       };
 
       const optionRows = Object.entries(defaultOptions).map(([name, value]) => ({
@@ -319,8 +341,9 @@ export const POST: APIRoute = async ({ request }) => {
       requiredReturnedId(results[2], 'cid', 'welcome-post');
       requiredReturnedId(results[4], 'cid', 'about-page');
       // The cacheVersion update is already committed; clear the isolate's
-      // memo so the next options read observes it immediately.
+      // memo and snapshot so the next options read observes installed=1 immediately.
       resetCacheVersionMemo();
+      invalidateOptionsSnapshot();
     } catch (caught) {
       // D1 batch is atomic, so the only committed row from this attempt is
       // its lease. Release it best-effort; if D1 is unavailable, the lease

@@ -2,16 +2,12 @@ import type { APIRoute } from 'astro';
 import { schema, type Database } from '@/db';
 import { buildPermalink } from '@/lib/content';
 import { permalinkCategorySql } from '@/lib/permalink-category';
-import { renderContent } from '@/lib/markdown';
+import { renderCommentText, renderContent } from '@/lib/markdown';
 import { generateRss2, generateAtom, generateRss1, type FeedItem } from '@/lib/feed';
 import { applyFilterSafely } from '@/lib/plugin';
-import { getFeedRuntime, renderFeedResponse } from '@/lib/feed-helpers';
+import { clampFeedItems, getFeedRuntime, renderFeedResponse } from '@/lib/feed-helpers';
 import { eq, and, desc, getTableColumns, lte, sql, or } from 'drizzle-orm';
 import { publicFeedCondition, publishedPostCondition } from '@/lib/content-visibility';
-
-const FEED_ITEMS_DEFAULT = 10;
-const FEED_ITEMS_MIN = 5;
-const FEED_ITEMS_MAX = 50;
 
 export const GET: APIRoute = async ({ request, locals, params }) => {
   const { db, options, urls, pluginCtx, i18n, autoLocale } = await getFeedRuntime(locals, request);
@@ -22,20 +18,14 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
   const isRss1 = type.startsWith('rss');
 
   if (isComments) {
-    return generateCommentsFeed(db, options, urls, pluginCtx, i18n, autoLocale, isAtom, isRss1);
+    return generateCommentsFeed(request, db, options, urls, pluginCtx, i18n, autoLocale, isAtom, isRss1);
   }
 
   // Posts feed
   // G7-7: feed limit is configurable via options.feedItems with
   // sensible bounds so admins can tune for slow clients without
   // letting a typo blow the response into the megabytes.
-  const feedLimit = Math.min(
-    FEED_ITEMS_MAX,
-    Math.max(
-      FEED_ITEMS_MIN,
-      parseInt(String(options.feedItems ?? FEED_ITEMS_DEFAULT), 10) || FEED_ITEMS_DEFAULT,
-    ),
-  );
+  const feedLimit = clampFeedItems(options.feedItems);
   const posts = await db
     .select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
     .from(schema.contents)
@@ -48,11 +38,25 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
     .orderBy(desc(schema.contents.created))
     .limit(feedLimit);
 
-  // Fetch authors and categories in one D1 round trip.
-  const authorIds = [...new Set(posts.map((p) => p.authorId).filter(Boolean))];
+  // Fetch authors and categories in one D1 round trip (guarding empty authorIds
+  // so posts with authorId=0/null never generate invalid `IN ()` SQL).
+  const authorIds = [...new Set(posts.map((p) => p.authorId).filter((id): id is number => typeof id === 'number' && id > 0))];
   const postIds = posts.map((p) => p.cid);
-  const [authors, catData] = postIds.length > 0
-    ? await db.batch([
+  let authors: Array<{ uid: number; name: string | null; screenName: string | null }> = [];
+  let catData: Array<{ cid: number; name: string | null }> = [];
+  if (postIds.length > 0) {
+    const catQuery = db
+      .select({ cid: schema.relationships.cid, name: schema.metas.name })
+      .from(schema.relationships)
+      .innerJoin(schema.metas, eq(schema.relationships.mid, schema.metas.mid))
+      .where(
+        and(
+          sql`${schema.relationships.cid} IN (${sql.join(postIds.map(id => sql`${id}`), sql`, `)})`,
+          eq(schema.metas.type, 'category')
+        )
+      );
+    if (authorIds.length > 0) {
+      [authors, catData] = await db.batch([
         db
           .select({
             uid: schema.users.uid,
@@ -61,18 +65,12 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
           })
           .from(schema.users)
           .where(sql`${schema.users.uid} IN (${sql.join(authorIds.map(id => sql`${id}`), sql`, `)})`),
-        db
-        .select({ cid: schema.relationships.cid, name: schema.metas.name })
-        .from(schema.relationships)
-        .innerJoin(schema.metas, eq(schema.relationships.mid, schema.metas.mid))
-        .where(
-          and(
-            sql`${schema.relationships.cid} IN (${sql.join(postIds.map(id => sql`${id}`), sql`, `)})`,
-            eq(schema.metas.type, 'category')
-          )
-        ),
-      ])
-    : [[], []];
+        catQuery,
+      ]);
+    } else {
+      catData = await catQuery;
+    }
+  }
   const authorMap = new Map(authors.map((a) => [a.uid, a]));
   const postCats = new Map<number, string[]>();
   for (const row of catData) {
@@ -144,6 +142,7 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
 };
 
 async function generateCommentsFeed(
+  request: Request,
   db: Database,
   options: import('@/lib/options').SiteOptions,
   urls: any,
@@ -153,19 +152,24 @@ async function generateCommentsFeed(
   isAtom: boolean,
   isRss1: boolean
 ) {
+  const feedLimit = clampFeedItems(options.feedItems);
+  const whereConditions = [
+    eq(schema.comments.status, 'approved'),
+    eq(schema.contents.status, 'publish'),
+    publicFeedCondition(),
+    or(eq(schema.contents.type, 'post'), eq(schema.contents.type, 'page')),
+    lte(schema.contents.created, Math.floor(Date.now() / 1000)),
+  ];
+  if (options.commentsShowCommentOnly) {
+    whereConditions.push(eq(schema.comments.type, 'comment'));
+  }
   const recentRows = await db
     .select({ comment: schema.comments, content: schema.contents, category: permalinkCategorySql(options.permalinkPattern) })
     .from(schema.comments)
     .innerJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
-    .where(and(
-      eq(schema.comments.status, 'approved'),
-      eq(schema.contents.status, 'publish'),
-      publicFeedCondition(),
-      or(eq(schema.contents.type, 'post'), eq(schema.contents.type, 'page')),
-      lte(schema.contents.created, Math.floor(Date.now() / 1000)),
-    ))
+    .where(and(...whereConditions))
     .orderBy(desc(schema.comments.created))
-    .limit(10);
+    .limit(feedLimit);
 
   const config = {
     title: i18n.t('feed.comments.title', { siteTitle: options.title }, `${options.title} - Recent comments`),
@@ -176,20 +180,24 @@ async function generateCommentsFeed(
     lastBuildDate: recentRows[0] ? new Date((recentRows[0].comment.created || 0) * 1000) : new Date(),
   };
 
+  const commentRenderOptions = {
+    markdown: !!options.commentsMarkdown,
+    htmlTagAllowed: options.commentsHTMLTagAllowed,
+  };
   const items: FeedItem[] = [];
   for (const { comment, content, category } of recentRows) {
     let item: FeedItem = {
-    title: i18n.t('feed.comment.title', { author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous') }, `${comment.author || 'Anonymous'}'s comment`),
-    link: `${buildPermalink(
-      { ...content, category },
-      urls.siteUrl,
-      options.permalinkPattern as string | undefined,
-      options.pagePattern as string | undefined,
-      options.timezone,
-    )}#comment-${comment.coid}`,
-    content: renderContent(comment.text || '').html,
-    date: new Date((comment.created || 0) * 1000),
-    author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous'),
+      title: i18n.t('feed.comment.title', { author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous') }, `${comment.author || 'Anonymous'}'s comment`),
+      link: `${buildPermalink(
+        { ...content, category },
+        urls.siteUrl,
+        options.permalinkPattern as string | undefined,
+        options.pagePattern as string | undefined,
+        options.timezone,
+      )}#comment-${comment.coid}`,
+      content: renderCommentText(comment.text || '', commentRenderOptions),
+      date: new Date((comment.created || 0) * 1000),
+      author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous'),
     };
     item = await applyFilterSafely(pluginCtx, 'feed:item', item, { i18n, capabilityRuntime: pluginCtx.capabilityRuntime });
     items.push(item);
@@ -210,7 +218,7 @@ async function generateCommentsFeed(
   }
 
   return renderFeedResponse(pluginCtx, xml, contentType, {
-    requestUrl: urls.commentsFeedUrl,
+    requestUrl: new URL(request?.url || urls.commentsFeedUrl || urls.siteUrl || 'http://localhost/'),
     type: 'comments',
     options,
     urls,

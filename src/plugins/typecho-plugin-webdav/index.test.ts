@@ -19,9 +19,16 @@ import init, {
   tianyiEnsureSession,
   tianyiListFiles,
 } from './index';
-import { MAX_AUTH_FAILURE_STATES } from './config';
+import {
+  MAX_AUTH_FAILURE_STATES,
+  clearWebDavAuthFailuresPersistent,
+  isWebDavClientBannedPersistent,
+  recordWebDavAuthFailurePersistent,
+  webDavRateLimitKey,
+} from './config';
 import { getStorageOps } from './adapters';
 import type { StorageMount } from './types';
+import { createTestDb, disposeTestDb } from '../../../tests/helpers';
 
 const { lookupPrimaryUser, mockGetDb } = vi.hoisted(() => ({
   lookupPrimaryUser: vi.fn(),
@@ -1112,6 +1119,55 @@ describe('typecho-plugin-webdav hooks', () => {
     expect(xml).toContain('<d:href>/dav/photos/nested/</d:href>');
     expect(xml.match(/<d:resourcetype><d:collection \/><\/d:resourcetype>/g)?.length).toBeGreaterThanOrEqual(2);
   });
+
+  it('hardens SVG and HTML file downloads with attachment disposition and sandbox CSP', async () => {
+    const bucket = new MemoryR2Bucket();
+    await bucket.put('evil.svg', '<svg onload="alert(1)"></svg>', {
+      httpMetadata: { contentType: 'image/svg+xml' },
+    });
+    const settings = {
+      routePath: '/webdav',
+      mounts: [{ mount: '', provider: 'r2', bindingName: 'BUCKET', prefix: '' }],
+    };
+
+    const res = await routeWithAuth(new Request('https://example.com/webdav/evil.svg', {
+      method: 'GET',
+      headers: { authorization: basicAuth() },
+    }), settings, { BUCKET: bucket }, 'administrator', 'admin');
+
+    expect(res.response.status).toBe(200);
+    expect(res.response.headers.get('Content-Disposition')).toContain('attachment');
+    expect(res.response.headers.get('Content-Security-Policy')).toContain('sandbox');
+    expect(res.response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.response.headers.get('Cache-Control')).toContain('no-store');
+  });
+
+  it('rejects encoded slash path traversal and self-MOVE without deleting the source', async () => {
+    const bucket = new MemoryR2Bucket();
+    await bucket.put('docs/note.txt', 'hello', {
+      httpMetadata: { contentType: 'text/plain' },
+    });
+    const settings = {
+      routePath: '/webdav',
+      mounts: [{ mount: '', provider: 'r2', bindingName: 'BUCKET', prefix: '' }],
+    };
+
+    const traversal = await routeWithAuth(new Request('https://example.com/webdav/docs/..%2Fsecret.txt', {
+      method: 'GET',
+      headers: { authorization: basicAuth() },
+    }), settings, { BUCKET: bucket }, 'administrator', 'admin');
+    expect(traversal.response.status).toBe(400);
+
+    const selfMove = await routeWithAuth(new Request('https://example.com/webdav/docs/note.txt', {
+      method: 'MOVE',
+      headers: {
+        authorization: basicAuth(),
+        destination: 'https://example.com/webdav/docs/note.txt',
+      },
+    }), settings, { BUCKET: bucket }, 'administrator', 'admin');
+    expect(selfMove.response.status).toBe(403);
+    expect(bucket.objects.has('docs/note.txt')).toBe(true);
+  });
 });
 
 describe('typecho-plugin-webdav S3 storage', () => {
@@ -1431,5 +1487,59 @@ describe('typecho-plugin-webdav admin panel', () => {
     // Plugin does not intercept /admin/webdav (admin:page framework handles it).
     // Also must NOT be caught by WebDAV protocol (routePath is /webdav, not /admin/webdav)
     expect(result.handled).toBe(false);
+  });
+
+  it('persists Basic Auth fail-ban counters in D1 under webdav:<ip> across isolates', async () => {
+    const db = await createTestDb();
+    try {
+      const config = normalizeConfig({
+        mounts: VALID_MOUNTS,
+        failBanEnabled: true,
+        failBanMaxFailures: 2,
+        failBanWindowSeconds: 60,
+        failBanSeconds: 300,
+      });
+      const ip = '198.51.100.77';
+      expect(webDavRateLimitKey(ip)).toBe('webdav:198.51.100.77');
+
+      await recordWebDavAuthFailurePersistent(db, config, ip, 10_000);
+      expect(await isWebDavClientBannedPersistent(db, config, ip, 10_000)).toBe(false);
+
+      await recordWebDavAuthFailurePersistent(db, config, ip, 11_000);
+      // Clear local isolate memory to prove the ban comes from D1.
+      clearWebDavAuthFailures(ip);
+      expect(await isWebDavClientBannedPersistent(db, config, ip, 12_000)).toBe(true);
+
+      await clearWebDavAuthFailuresPersistent(db, ip);
+      expect(await isWebDavClientBannedPersistent(db, config, ip, 12_000)).toBe(false);
+    } finally {
+      db.$client.close();
+      await disposeTestDb(db);
+    }
+  });
+
+  it('requires public HTTPS S3 endpoints by default and permits HTTP/local endpoints only when allowInsecureEndpoint is enabled', () => {
+    const baseMount = {
+      mount: 's3',
+      provider: 's3',
+      bucket: 'bucket',
+      region: 'us-east-1',
+      accessKeyId: 'ak',
+      secretAccessKey: 'sk',
+    };
+
+    expect(() => parseMounts([{ ...baseMount, endpoint: 'http://s3.example.com' }])).toThrow(/HTTPS/);
+    expect(() => parseMounts([{ ...baseMount, endpoint: 'https://127.0.0.1:9000' }])).toThrow(/公网域名/);
+    expect(() => parseMounts([{ ...baseMount, endpoint: 'https://localhost:9000' }])).toThrow(/公网域名/);
+    expect(() => parseMounts([{ ...baseMount, endpoint: 'https://minio.local:9000' }])).toThrow(/公网域名/);
+    expect(() => parseMounts([{ ...baseMount, endpoint: 'https://user:pass@s3.example.com' }])).toThrow(/凭据/);
+
+    const allowed = parseMounts([{
+      ...baseMount,
+      endpoint: 'http://127.0.0.1:9000',
+      allowInsecureEndpoint: 'true',
+    }]);
+    expect(allowed[0].endpoint).toBe('http://127.0.0.1:9000');
+    expect(allowed[0].allowInsecureEndpoint).toBe(true);
   });
 });

@@ -85,4 +85,43 @@ describe('theme comment list', () => {
     expect(html).not.toContain('comment-reply-link');
     expect(html).not.toContain('comment-children');
   });
+
+  it('refuses javascript: comment author URLs and honors urlNofollow', async () => {
+    const htmlUnsafe = await renderComponent(CommentList, {
+      props: {
+        comments: [{ ...comment, url: 'javascript:alert(1)', children: [] }],
+        commentOptions: commentOptions({ urlNofollow: true }),
+        gravatarMap: {},
+        permalink: 'https://example.com/post/',
+        i18n: testI18n('en'),
+        depth: 0,
+      },
+    });
+    expect(htmlUnsafe).not.toContain('javascript:');
+    expect(htmlUnsafe).toContain('Alice');
+
+    const htmlNoNofollow = await renderComponent(CommentList, {
+      props: {
+        comments: [{ ...comment, url: 'https://alice.example/', children: [] }],
+        commentOptions: commentOptions({ urlNofollow: false }),
+        gravatarMap: {},
+        permalink: 'https://example.com/post/',
+        i18n: testI18n('en'),
+        depth: 0,
+      },
+    });
+    expect(htmlNoNofollow).toContain('<a href="https://alice.example/" rel="external">Alice</a>');
+
+    const htmlNofollow = await renderComponent(CommentList, {
+      props: {
+        comments: [{ ...comment, url: 'https://alice.example/', children: [] }],
+        commentOptions: commentOptions({ urlNofollow: true }),
+        gravatarMap: {},
+        permalink: 'https://example.com/post/',
+        i18n: testI18n('en'),
+        depth: 0,
+      },
+    });
+    expect(htmlNofollow).toContain('<a href="https://alice.example/" rel="external nofollow">Alice</a>');
+  });
 });

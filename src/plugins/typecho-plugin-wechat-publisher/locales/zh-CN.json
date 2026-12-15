@@ -47,5 +47,9 @@
   "plugin.typecho-plugin-wechat-publisher.message.operation.uploadArticle": "上传正文图片",
   "plugin.typecho-plugin-wechat-publisher.message.operation.createDraft": "创建公众号草稿",
   "plugin.typecho-plugin-wechat-publisher.message.operation.updateDraft": "更新公众号草稿",
-  "plugin.typecho-plugin-wechat-publisher.message.draftMediaMissing": "微信公众号未返回草稿 media_id。"
+  "plugin.typecho-plugin-wechat-publisher.message.draftMediaMissing": "微信公众号未返回草稿 media_id。",
+  "plugin.typecho-plugin-wechat-publisher.message.imageBodyMissing": "图片响应没有内容。",
+  "plugin.typecho-plugin-wechat-publisher.message.imageTooLarge": "单张图片超过 10 MiB 限制，请压缩图片后重试。",
+  "plugin.typecho-plugin-wechat-publisher.message.syncImagesTooLarge": "本次同步图片总量超过 30 MiB 限制，请减少或压缩图片后重试。",
+  "plugin.typecho-plugin-wechat-publisher.message.tooManyImages": "正文图片超过 {limit} 张限制，请减少图片后重试。"
 }

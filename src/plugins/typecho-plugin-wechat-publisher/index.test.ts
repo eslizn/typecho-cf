@@ -7,6 +7,7 @@ import init, {
   MAX_WECHAT_SYNC_IMAGE_BYTES,
   normalizeConfig,
   renderWeChatHtml,
+  WECHAT_SYNC_STATE_FIELD_NAME,
 } from './index';
 import { env } from 'cloudflare:workers';
 
@@ -34,7 +35,12 @@ function collectHooks() {
   return hooks;
 }
 
-function mockDb(syncState?: Record<string, unknown> | null, attachments: any[] = [], postText?: string) {
+function mockDb(
+  syncState?: Record<string, unknown> | null,
+  attachments: any[] = [],
+  postText?: string,
+  legacyOptionState?: Record<string, unknown> | null,
+) {
   const inserted: any[] = [];
   const chain = {
     values(value: any) {
@@ -67,12 +73,14 @@ function mockDb(syncState?: Record<string, unknown> | null, attachments: any[] =
           findFirst: vi.fn(async () => ({ screenName: '作者名', name: 'author' })),
         },
         options: {
-          findFirst: vi.fn(async () => syncState
-            ? { name: 'plugin:typecho-plugin-wechat-publisher:post:7', value: JSON.stringify(syncState) }
+          findFirst: vi.fn(async () => legacyOptionState
+            ? { name: 'plugin:typecho-plugin-wechat-publisher:post:7', value: JSON.stringify(legacyOptionState) }
             : null),
         },
         fields: {
-          findFirst: vi.fn(async () => null),
+          findFirst: vi.fn(async () => syncState
+            ? { cid: 7, name: WECHAT_SYNC_STATE_FIELD_NAME, type: 'str', str_value: JSON.stringify(syncState) }
+            : null),
         },
       },
       insert: vi.fn(() => chain),
@@ -230,8 +238,8 @@ describe('typecho-plugin-wechat-publisher', () => {
       mode: 'created',
       uploadedImages: 1,
     });
-    expect(inserted.filter(row => row.name !== 'cacheVersion').map(row => row.name)).toEqual([
-      'plugin:typecho-plugin-wechat-publisher:post:7',
+    expect(inserted.map(row => row.name)).toEqual([
+      WECHAT_SYNC_STATE_FIELD_NAME,
     ]);
   });
 
@@ -477,8 +485,8 @@ describe('typecho-plugin-wechat-publisher', () => {
     });
     expect(bucketGet).toHaveBeenCalledWith('usr/uploads/a.jpg');
     expect(fetchMock).not.toHaveBeenCalledWith('https://blog.example/usr/uploads/a.jpg', expect.anything());
-    expect(inserted.filter(row => row.name !== 'cacheVersion').map(row => row.name)).toEqual([
-      'plugin:typecho-plugin-wechat-publisher:post:7',
+    expect(inserted.map(row => row.name)).toEqual([
+      WECHAT_SYNC_STATE_FIELD_NAME,
     ]);
   });
 
@@ -612,8 +620,8 @@ describe('typecho-plugin-wechat-publisher', () => {
       mediaId: 'existing-draft-media-id',
       mode: 'updated',
     });
-    expect(inserted.filter(row => row.name !== 'cacheVersion').map(row => row.name)).toEqual([
-      'plugin:typecho-plugin-wechat-publisher:post:7',
+    expect(inserted.map(row => row.name)).toEqual([
+      WECHAT_SYNC_STATE_FIELD_NAME,
     ]);
   });
 
@@ -677,8 +685,40 @@ describe('typecho-plugin-wechat-publisher', () => {
       mediaId: 'new-draft-media-id',
       mode: 'created',
     });
-    const saved = JSON.parse(inserted[0].value);
+    const saved = JSON.parse(inserted[0].str_value);
     expect(saved.mediaId).toBe('new-draft-media-id');
+  });
+
+  it('migrates legacy typecho_options sync state into internal typecho_fields on read', async () => {
+    const hooks = collectHooks();
+    const action = hooks.get('plugin:typecho-plugin-wechat-publisher:action')![0];
+    const { db, inserted } = mockDb(null, [], undefined, { mediaId: 'legacy-opt-media-id', updatedAt: 1_699_000_000 });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      const target = String(url);
+      if (target.includes('/cgi-bin/token')) return Response.json({ access_token: 'token-migrate' });
+      if (target.includes('/usr/uploads/a.jpg')) return new Response('img', { headers: { 'Content-Type': 'image/jpeg' } });
+      if (target.includes('/cgi-bin/media/uploadimg')) return Response.json({ url: 'https://mmbiz.qpic.cn/m.jpg' });
+      if (target.includes('/cgi-bin/material/add_material')) return Response.json({ media_id: 'cover-m' });
+      if (target.includes('/cgi-bin/draft/update')) return Response.json({ errcode: 0, errmsg: 'ok' });
+      throw new Error(`unexpected fetch: ${target}`);
+    }));
+
+    const result = await action({ handled: false }, {
+      action: 'sync',
+      payload: { cid: 7 },
+      db,
+      user: { uid: 3, group: 'editor', screenName: '当前用户' },
+      options: {
+        siteUrl: 'https://blog.example',
+        'plugin:typecho-plugin-wechat-publisher': JSON.stringify({
+          appId: 'appid-migrate',
+          appSecret: 'secret',
+        }),
+      },
+    });
+    expect(result).toMatchObject({ handled: true, success: true, mode: 'updated', mediaId: 'legacy-opt-media-id' });
+    expect(inserted.every(row => row.name === WECHAT_SYNC_STATE_FIELD_NAME && row.cid === 7)).toBe(true);
+    expect(inserted.length).toBeGreaterThanOrEqual(1);
   });
 
   it('uses attachment cover image when post body has no images', async () => {
@@ -744,5 +784,105 @@ describe('typecho-plugin-wechat-publisher', () => {
       mode: 'created',
       uploadedImages: 0,
     });
+  });
+
+  it('blocks private IP and private-redirect image URLs (SSRF guard)', async () => {
+    const hooks = collectHooks();
+    const action = hooks.get('plugin:typecho-plugin-wechat-publisher:action')![0];
+    const { db } = mockDb(null, [], '<!--markdown-->![x](http://127.0.0.1/secret.jpg)');
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('/cgi-bin/token')) {
+        return Response.json({ access_token: 'tok-ssrf' });
+      }
+      throw new Error(`should not fetch private url: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await action({ handled: false }, {
+      action: 'sync',
+      payload: { cid: 7 },
+      db,
+      user: { uid: 3, group: 'contributor' },
+      options: {
+        siteUrl: 'https://blog.example',
+        'plugin:typecho-plugin-wechat-publisher': JSON.stringify({ appId: 'appid-ssrf', appSecret: 'secret' }),
+      },
+    });
+    expect(result).toMatchObject({ handled: true, success: false });
+    expect(fetchMock).not.toHaveBeenCalledWith('http://127.0.0.1/secret.jpg', expect.anything());
+  });
+
+  it('decodes &amp; in image URLs and retries once on WeChat 40001 invalid access_token', async () => {
+    const hooks = collectHooks();
+    const action = hooks.get('plugin:typecho-plugin-wechat-publisher:action')![0];
+    const { db } = mockDb(null, [], '<!--markdown-->![signed](https://img.example/pic.jpg?a=1&b=2)');
+    let tokenCalls = 0;
+    let draftCalls = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url);
+      if (target.includes('/cgi-bin/token')) {
+        tokenCalls += 1;
+        return Response.json({ access_token: `tok-${tokenCalls}`, expires_in: 7200 });
+      }
+      if (target === 'https://img.example/pic.jpg?a=1&b=2') {
+        return new Response('img', { headers: { 'Content-Type': 'image/jpeg' } });
+      }
+      if (target.includes('/cgi-bin/media/uploadimg')) {
+        return Response.json({ url: 'https://mmbiz.qpic.cn/signed.jpg' });
+      }
+      if (target.includes('/cgi-bin/material/add_material')) {
+        return Response.json({ media_id: 'cover-signed' });
+      }
+      if (target.includes('/cgi-bin/draft/add')) {
+        draftCalls += 1;
+        if (draftCalls === 1) {
+          return Response.json({ errcode: 40001, errmsg: 'invalid credential' });
+        }
+        return Response.json({ media_id: 'draft-retried' });
+      }
+      throw new Error(`unexpected fetch: ${target}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await action({ handled: false }, {
+      action: 'sync',
+      payload: { cid: 7 },
+      db,
+      user: { uid: 3, group: 'contributor' },
+      options: {
+        siteUrl: 'https://blog.example',
+        'plugin:typecho-plugin-wechat-publisher': JSON.stringify({ appId: 'appid-retry-40001', appSecret: 'secret' }),
+      },
+    });
+    expect(result).toMatchObject({ handled: true, success: true, mediaId: 'draft-retried' });
+    expect(tokenCalls).toBe(2);
+    expect(draftCalls).toBe(2);
+  });
+
+  it('hides the sync button for contributors and shows it for editors', () => {
+    const hooks = collectHooks();
+    const titleActions = hooks.get('admin:managePosts:titleActions')![0];
+    const post = {
+      cid: 7,
+      type: 'post',
+      status: 'publish',
+      authorId: 3,
+      text: '<!--markdown-->![cover](https://img.example/cover.jpg)',
+    };
+    const options = { 'plugin:typecho-plugin-wechat-publisher': JSON.stringify({ appId: 'a', appSecret: 'b' }) };
+
+    const hidden = titleActions('', {
+      post,
+      user: { uid: 3, group: 'contributor' },
+      options,
+    });
+    expect(hidden).toBe('');
+
+    const visibleForEditor = titleActions('', {
+      post,
+      user: { uid: 2, group: 'editor' },
+      options,
+    });
+    expect(visibleForEditor).toContain('data-cid="7"');
   });
 });

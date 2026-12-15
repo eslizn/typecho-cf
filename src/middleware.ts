@@ -1,6 +1,6 @@
 import { defineMiddleware } from 'astro:middleware';
 import { schema } from '@/db';
-import { applyFilter, doHook, hasHook, isPluginAdminPath, isPluginRoute, isReservedPluginAdminPath } from '@/lib/plugin';
+import { applyFilter, doHook, isPluginAdminPath, isPluginRoute, isReservedPluginAdminPath } from '@/lib/plugin';
 import { hasAuthCookies } from '@/lib/auth';
 import { createAdminErrorRedirect, getAdminUserForFlash, isAdminHtmlFormRequest, adminFallbackForApiPath } from '@/lib/admin-flash';
 import { compilePermalinkPattern, decodePathnameForMatching, DEFAULT_PERMALINK_PATTERNS } from '@/lib/permalink-pattern';
@@ -9,6 +9,7 @@ import {
   finalizeRequestResponse,
   resolveRequestTarget,
 } from '@/lib/request-bootstrap';
+import { parsePositiveInteger } from '@/lib/input';
 import { eq, and, inArray } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
 import { isCacheablePublicPath, matchCacheSafely, normalizeCacheKeyUrl } from '@/lib/cache';
@@ -32,12 +33,14 @@ import 'virtual:typecho-plugin-registry';
 const BUILT_IN_ROUTES = [
   /^\/contents\/\d+\/?$/,       // unified content entry (post/page rewrite target)
   /^\/category\/[^/]+\/?$/,     // category default form + rewrite target
+  /^\/category\/[^/]+\/feed\.xml$/, // category feed
   MONTH_ARCHIVE_PATH,
   /^\/tag\//,
   /^\/author\//,
   /^\/search\//,
   /^\/$/,
   /^\/sitemap\.xml$/,           // SEO
+  /^\/sitemap\/[1-9]\d*\.xml$/, // SEO sitemap shards
   /^\/robots\.txt$/,            // SEO
   /^\/feed\/?$/,                // main feed
   /^\/feed\//,                  // sub feeds (atom, rss, comments)
@@ -68,7 +71,8 @@ export const onRequest = defineMiddleware(async (context, next) => {
     refreshPluginSecurity:
       context.request.headers.has('authorization')
       || hasAuthCookies(context.request.headers.get('cookie'))
-      || isPluginRoute(path),
+      || isPluginRoute(path)
+      || isPluginRoute(originalPath),
   });
   if (!bootstrap.ok) {
     return finalizeRequestResponse(bootstrap.response, { request: context.request });
@@ -78,6 +82,8 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // Fixed system surfaces claim their paths before cache lookup and plugin
   // dispatch. This keeps route-priority decisions consistent across layers.
   const isBuiltInRoute = BUILT_IN_ROUTES.some((re) => re.test(path));
+  const isPluginMatchedRoute = isPluginRoute(originalPath, pluginCtx.routeClaims)
+    || isPluginRoute(path, pluginCtx.routeClaims);
 
   // ── Edge Cache Layer ──────────────────────────────────────────────────────
   const isGetRequest = context.request.method === 'GET';
@@ -102,7 +108,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
     // routes are never cached either — they carry their own auth and the
     // cache layer must not bypass it.
     !context.locals._permalinkRewrite &&
-    !isPluginRoute(path, pluginCtx.routeClaims) &&
+    !isPluginMatchedRoute &&
     isCacheablePublicPath(path, options);
 
   // Reuse a single Request for both cache.match and cache.put
@@ -117,10 +123,9 @@ export const onRequest = defineMiddleware(async (context, next) => {
     })
     : null;
 
-  // Legacy request:route hooks can answer paths that core fails to resolve.
-  // For such requests preserve routing before cache lookup.
-  const canReadCacheBeforeRouting = isBuiltInRoute || !hasHook(pluginCtx, 'request:route');
-  if (cacheKey && canReadCacheBeforeRouting) {
+  // Declared plugin routes already force isCacheable = false (cacheKey = null).
+  // Serve public edge cache hits before permalink SQL lookups and plugin hooks.
+  if (cacheKey) {
     const cached = await matchCacheSafely(cacheKey);
     if (cached) {
       return await finalizeRequestResponse(cached, {
@@ -168,7 +173,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
         let cid: number | null = null;
 
         if (match.groups.cid) {
-          cid = parseInt(match.groups.cid, 10);
+          cid = parsePositiveInteger(match.groups.cid);
         } else if (match.groups.slug) {
           // Drafts keep the same custom URL as published posts; visibility
           // (author-only for drafts) is enforced by the route layer.
@@ -204,7 +209,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
           let cid: number | null = null;
 
           if (match.groups.cid) {
-            cid = parseInt(match.groups.cid, 10);
+            cid = parsePositiveInteger(match.groups.cid);
           } else if (match.groups.slug) {
             const row = await db.query.contents.findFirst({
               columns: { cid: true },
@@ -239,15 +244,18 @@ export const onRequest = defineMiddleware(async (context, next) => {
           if (match.groups.slug) {
             slug = match.groups.slug;
           } else if (match.groups.mid) {
-            const row = await db.query.metas.findFirst({
-              columns: { slug: true },
-              where: and(
-                eq(schema.metas.mid, parseInt(match.groups.mid, 10)),
-                eq(schema.metas.type, 'category'),
-              ),
-            });
-            if (row?.slug) {
-              slug = row.slug;
+            const midNum = parsePositiveInteger(match.groups.mid);
+            if (midNum) {
+              const row = await db.query.metas.findFirst({
+                columns: { slug: true },
+                where: and(
+                  eq(schema.metas.mid, midNum),
+                  eq(schema.metas.type, 'category'),
+                ),
+              });
+              if (row?.slug) {
+                slug = row.slug;
+              }
             }
           }
 
@@ -269,16 +277,18 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // next(internalTarget) renders it), so plugins cannot hijack core routes.
   // Registered plugin admin paths remain eligible because
   // isReservedCorePath() explicitly allows them through.
+  const pluginDispatchPath = isPluginRoute(originalPath, pluginCtx.routeClaims) ? originalPath : path;
+  const pluginDispatchUrl = pluginDispatchPath === originalPath ? target.originalUrl : url;
   if (
     !permalinkTarget &&
     !context.locals._permalinkRewrite &&
     !isBuiltInRoute &&
-    !isReservedCorePath(path)
+    !isReservedCorePath(pluginDispatchPath, pluginCtx)
   ) {
     const pluginRoute = await applyFilter(pluginCtx, 'request:route', { handled: false }, {
       request: context.request,
-      url,
-      path,
+      url: pluginDispatchUrl,
+      path: pluginDispatchPath,
       originalPath,
       effectivePath: path,
       db,
@@ -311,7 +321,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // the rewrite target itself is not rejected here.
   if (
     !context.locals._permalinkRewrite &&
-    !isPluginRoute(path, pluginCtx.routeClaims) &&
+    !isPluginMatchedRoute &&
     !isContentPathAllowed(path, { permalinkPattern: postPattern, pagePattern, categoryPattern })
   ) {
     return finalizeRequestResponse(new Response(i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 }), {
@@ -323,21 +333,8 @@ export const onRequest = defineMiddleware(async (context, next) => {
     });
   }
 
-  if (cacheKey && !canReadCacheBeforeRouting) {
-    const cached = await matchCacheSafely(cacheKey);
-    if (cached) {
-      return await finalizeRequestResponse(cached, {
-        request: context.request,
-        pluginCtx,
-        i18n,
-        resolvedLocale,
-        autoLocale,
-      });
-    }
-  }
-
   const shouldRunArchiveRenderHooks = isFrontendDocumentRequest(context.request, path)
-    && !isPluginRoute(path, pluginCtx.routeClaims);
+    && !isPluginMatchedRoute;
   const archiveRenderContext = {
     request: context.request,
     requestUrl: context.request.url,
@@ -452,16 +449,24 @@ export const onRequest = defineMiddleware(async (context, next) => {
  * Hard-coded so a misbehaving plugin can never shadow the install
  * flow, login, or admin endpoints.
  */
-function isReservedCorePath(path: string): boolean {
+function isReservedCorePath(path: string, pluginCtx?: { activatedPlugins?: Set<string> }): boolean {
+  // Collapse leading/interior duplicate slashes when checking reserved prefixes
+  // so spellings like `//admin/login` cannot sneak past into `request:route`.
+  const collapsed = path.replace(/\/+/g, '/');
   // Install, the admin shells, and the authentication endpoints stay reserved
   // even when a plugin registers an exact admin path with the same spelling.
-  if (isReservedPluginAdminPath(path)) return true;
+  if (isReservedPluginAdminPath(path) || isReservedPluginAdminPath(collapsed)) return true;
   // Allow plugins to claim specific admin paths (registered via registerAdminPath)
-  if (isPluginAdminPath(path)) return false;
-  if (path === '/install' || path === '/api/install') return true;
-  if (path === '/admin' || path.startsWith('/admin/')) return true;
-  if (path === '/api/admin' || path.startsWith('/api/admin/')) return true;
-  if (path === '/api/users/login' || path === '/api/users/logout' || path === '/api/users/register') return true;
+  if (isPluginAdminPath(path, pluginCtx?.activatedPlugins)) return false;
+  if (collapsed === '/install' || collapsed === '/api/install') return true;
+  if (collapsed === '/admin' || collapsed.startsWith('/admin/')) return true;
+  if (collapsed === '/api/admin' || collapsed.startsWith('/api/admin/')) return true;
+  if (
+    collapsed === '/api/users/login'
+    || collapsed === '/api/users/logout'
+    || collapsed === '/api/users/register'
+    || collapsed === '/api/users/reset-password'
+  ) return true;
   return false;
 }
 
@@ -481,7 +486,9 @@ function isFrontendDocumentRequest(request: Request, path: string): boolean {
   if (
     path === '/install' ||
     path === '/sitemap.xml' ||
+    /^\/sitemap\/[1-9]\d*\.xml$/.test(path) ||
     path === '/robots.txt' ||
+    path.endsWith('/feed.xml') ||
     path.startsWith('/admin') ||
     path.startsWith('/api/') ||
     path.startsWith('/feed') ||

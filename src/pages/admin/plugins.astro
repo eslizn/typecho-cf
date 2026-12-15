@@ -1,12 +1,22 @@
 ---
 import Admin from '@/layouts/Admin.astro';
-import { createContext, requireAuth } from '@/lib/context';
+import { createContext, getRequestCoreContextFromLocals, requireAuth } from '@/lib/context';
 import { hasPermission, requireAdminCSRF } from '@/lib/auth';
-import { getAvailablePlugins, getPluginCount, getPluginInitFailures, pluginHasConfig, parseActivatedPlugins } from '@/lib/plugin';
+import { isSameOriginRequest } from '@/lib/admin-auth';
+import { readAdminFormOrError } from '@/lib/input';
+import {
+  getAvailablePlugins,
+  getPluginCount,
+  getPluginInitFailures,
+  getPluginRouteClaimsSnapshot,
+  loadPluginConfig,
+  pluginHasConfig,
+  parseActivatedPlugins,
+  refreshPluginRoutes,
+} from '@/lib/plugin';
 import { createRequestI18n } from '@/lib/i18n-runtime';
 import { createI18n } from '@/lib/i18n';
 import { createRequestCapabilityRuntime } from '@/lib/request-capability';
-import { DEFAULT_QUEUE_PROVIDER_ID } from '@/lib/default-queue-provider';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -23,10 +33,14 @@ let message = '';
 let messageType = '';
 
 if (Astro.request.method === 'POST') {
+  if (!isSameOriginRequest(Astro.request, options.siteUrl || '')) {
+    return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
+  }
   const csrfError = await requireAdminCSRF(Astro.request, options.secret as string, user!.authCode!, user!.uid, ctx.i18n);
   if (csrfError) return csrfError;
+  const formData = await readAdminFormOrError(Astro.request, undefined, ctx.i18n);
+  if (formData instanceof Response) return formData;
   try {
-    const formData = await Astro.request.formData();
     const action = formData.get('action') as string;
     const pluginId = formData.get('plugin') as string;
 
@@ -79,6 +93,11 @@ if (Astro.request.method === 'POST') {
           const serialized = JSON.stringify(newIds);
           await setOption(db, 'activatedPlugins', serialized);
           await setActivatedPlugins(ctx, newIds);
+          ctx.routeResolverFailures = refreshPluginRoutes(
+            ctx.activatedPlugins,
+            id => loadPluginConfig(options, id),
+          );
+          ctx.routeClaims = getPluginRouteClaimsSnapshot();
           (options as any).activatedPlugins = serialized;
           // The current response must observe the new active catalog set too;
           // otherwise a just-deactivated plugin could still translate this
@@ -99,6 +118,21 @@ if (Astro.request.method === 'POST') {
             activatedPlugins: ctx.activatedPlugins,
             activationGeneration: ctx.activationGeneration,
           });
+          // Keep the middleware's core pluginCtx in sync so request:end / csp:directives
+          // hooks during finalization observe the updated activation state.
+          const core = getRequestCoreContextFromLocals(Astro.locals);
+          if (core) {
+            core.pluginCtx.activatedPlugins = ctx.activatedPlugins;
+            core.pluginCtx.requestedPlugins = ctx.requestedPlugins;
+            core.pluginCtx.activationDiagnostics = ctx.activationDiagnostics;
+            core.pluginCtx.activationGeneration = ctx.activationGeneration;
+            core.pluginCtx.routeClaims = ctx.routeClaims;
+            core.pluginCtx.routeResolverFailures = ctx.routeResolverFailures;
+            core.pluginCtx.capabilityRuntime = ctx.capabilityRuntime;
+            core.i18n = ctx.i18n;
+            core.resolvedLocale = ctx.resolvedLocale;
+            core.autoLocale = ctx.autoLocale;
+          }
         }
       }
     }
@@ -111,7 +145,7 @@ if (Astro.request.method === 'POST') {
 const plugins = getAvailablePlugins(ctx);
 const pluginCount = getPluginCount();
 const initFailures = getPluginInitFailures();
-const queueProviderRequested = parseActivatedPlugins(options.activatedPlugins).includes(DEFAULT_QUEUE_PROVIDER_ID);
+const requestedPluginIds = new Set(parseActivatedPlugins(options.activatedPlugins));
 // Name/description catalogs are derived at build time from each plugin's
 // locales, so the list renders in the current language even for plugins that
 // are not active (their runtime translations are not registered).
@@ -258,7 +292,7 @@ const pluginDescription = (plugin: typeof plugins[number]): string => ctx.i18n.t
                     <form method="post" action="/admin/plugins" class="admin-actions">
                       <input type="hidden" name="_" value={csrfToken} />
                       <input type="hidden" name="plugin" value={plugin.id} />
-                      {(plugin.isActive || (queueProviderRequested && plugin.id === DEFAULT_QUEUE_PROVIDER_ID)) ? (
+                      {(plugin.isActive || plugin.status === 'blocked' || plugin.status === 'initialization-failed' || requestedPluginIds.has(plugin.id)) ? (
                         <>
                           {pluginHasConfig(plugin.id) && (
                             <a href={`/admin/plugin-config?id=${plugin.id}`} class="btn btn-s">{ctx.i18n.t('admin.action.settings', {}, 'Settings')}</a>

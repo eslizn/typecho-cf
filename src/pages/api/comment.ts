@@ -49,8 +49,16 @@ export const POST: APIRoute = async ({ request, locals }) => {
     if (error instanceof InputError) return textError(error.status, inputErrorMessage(error), undefined, i18n);
     throw error;
   }
-  const cid = parseInt(formData.get('cid')?.toString() || '0', 10);
-  const parent = parseInt(formData.get('parent')?.toString() || '0', 10);
+  const rawCid = formData.get('cid')?.toString()?.trim() || '';
+  const rawParent = formData.get('parent')?.toString()?.trim() || '';
+  const cid = /^\d+$/.test(rawCid) ? Number.parseInt(rawCid, 10) : 0;
+  let parent = 0;
+  if (rawParent && rawParent !== '0') {
+    if (!/^\d+$/.test(rawParent)) {
+      return error(400, 'comment.parentNotFound', {}, 'The parent comment does not exist.');
+    }
+    parent = Number.parseInt(rawParent, 10);
+  }
   const text = formData.get('text')?.toString()?.trim() || '';
   let author = formData.get('author')?.toString()?.trim() || '';
   let mail = formData.get('mail')?.toString()?.trim() || '';
@@ -176,7 +184,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
       .orderBy(sql`${schema.comments.created} DESC`)
       .limit(1)
       : Promise.resolve([]),
-    options.commentsWhitelist && !userId
+    options.commentsWhitelist && !userId && mail.length > 0
       ? db.query.comments.findFirst({
           where: and(
             eq(schema.comments.mail, mail),
@@ -313,7 +321,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
     options.pagePattern as string | undefined,
     options.timezone,
   );
-  await invalidateSiteCache(db);
+  if (finalStatus === 'approved') {
+    await invalidateSiteCache(db);
+  }
 
   // Redirect back to the post. Fall back to the configured permalink (not the
   // hard-coded default path, which may be deprecated); the referer is only

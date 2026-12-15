@@ -31,7 +31,7 @@
     "deploy:dry-run": "pnpm run build && pnpm exec wrangler deploy --dry-run",
     "deploy:ci": "pnpm exec wrangler deploy",
     "ops": "node scripts/ops.mjs",
-    "lint": "eslint \"src/**/*.ts\" \"src/**/*.astro\" \"tests/**/*.ts\" \"scripts/**/*.ts\"",
+    "lint": "eslint \"src/**/*.ts\" \"src/**/*.astro\" \"tests/**/*.ts\" \"scripts/**/*.ts\" \"scripts/**/*.mjs\"",
     "typecheck": "wrangler types worker-configuration.d.ts && astro sync && tsc --noEmit",
     "test": "vitest run",
     "test:astro": "vitest run --config vitest.astro.config.ts",

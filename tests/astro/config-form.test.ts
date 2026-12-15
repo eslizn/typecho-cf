@@ -475,7 +475,7 @@ describe('ConfigForm rendering', () => {
     });
 
     expect(html).toContain('value="chat" checked');
-    expect(html).toMatch(/value="image" checked disabled/);
+    expect(html).toMatch(/value="image" checked disabled data-option-disabled="true"/);
     expect(html).toMatch(/<option value="safe"[^>]*disabled/);
     expect(html).not.toMatch(/<option value="fast"[^>]*disabled/);
   });

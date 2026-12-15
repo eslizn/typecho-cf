@@ -13,6 +13,7 @@
 import type { AstroIntegration } from 'astro';
 import { readFileSync, existsSync, mkdirSync, cpSync, statSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { discoverDeclaredPackages } from './declared-packages';
 import {
   MAX_TRANSLATION_ENTRIES,
@@ -25,6 +26,7 @@ interface DiscoveredTheme {
   id: string;
   packageName: string;
   packageDir: string;
+  importBase?: string;
   manifest: Record<string, any>;
   cssFile: string;
   screenshotFile?: string;
@@ -61,7 +63,7 @@ export function discoverThemes(rootDir: string): DiscoveredTheme[] {
   };
 
   for (const dependency of discoverDeclaredPackages(rootDir)) {
-    addTheme(tryLoadTheme(dependency.packageName, dependency.packageDir));
+    addTheme(tryLoadTheme(dependency.packageName, dependency.packageDir, dependency.importBase));
   }
 
   return [...themes.values()];
@@ -72,7 +74,7 @@ export function discoverThemes(rootDir: string): DiscoveredTheme[] {
  * First checks package.json keywords for ["typecho", "theme"],
  * then looks for theme.json or package.json.typecho.theme for manifest.
  */
-function tryLoadTheme(packageName: string, packageDir: string): DiscoveredTheme | null {
+function tryLoadTheme(packageName: string, packageDir: string, importBase?: string): DiscoveredTheme | null {
   const pkgJsonPath = join(packageDir, 'package.json');
   if (!existsSync(pkgJsonPath)) return null;
 
@@ -91,7 +93,7 @@ function tryLoadTheme(packageName: string, packageDir: string): DiscoveredTheme 
   if (existsSync(manifestPath)) {
     try {
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf-8'));
-      return buildTheme(packageName, packageDir, manifest);
+      return buildTheme(packageName, packageDir, manifest, importBase);
     } catch (err) {
       console.warn(`[theme-loader] Failed to parse theme.json from ${packageName}:`, err);
       return null;
@@ -101,7 +103,7 @@ function tryLoadTheme(packageName: string, packageDir: string): DiscoveredTheme 
   // Fallback: package.json with typecho.theme field
   if (pkgJson.typecho?.theme) {
     const manifest = pkgJson.typecho.theme;
-    return buildTheme(packageName, packageDir, manifest);
+    return buildTheme(packageName, packageDir, manifest, importBase);
   }
 
   // Fallback: construct manifest from package.json fields
@@ -111,10 +113,15 @@ function tryLoadTheme(packageName: string, packageDir: string): DiscoveredTheme 
     author: typeof pkgJson.author === 'string' ? pkgJson.author : pkgJson.author?.name || '',
     version: pkgJson.version || '0.0.0',
   };
-  return buildTheme(packageName, packageDir, manifest);
+  return buildTheme(packageName, packageDir, manifest, importBase);
 }
 
-function buildTheme(packageName: string, packageDir: string, manifest: Record<string, any>): DiscoveredTheme | null {
+function buildTheme(
+  packageName: string,
+  packageDir: string,
+  manifest: Record<string, any>,
+  importBase?: string,
+): DiscoveredTheme | null {
   const id = deriveThemeId(packageName, manifest);
   const cssFile = manifest.stylesheet || 'style.css';
   const cssPath = join(packageDir, cssFile);
@@ -127,14 +134,22 @@ function buildTheme(packageName: string, packageDir: string, manifest: Record<st
   // Scan for Astro template components
   const components = scanThemeComponents(packageDir);
   const locales = scanThemeLocales(packageDir);
+  const screenshotFile = findScreenshot(packageDir, manifest.screenshot);
+  const nextManifest: Record<string, any> = { ...manifest, id };
+  if (screenshotFile) {
+    nextManifest.screenshot = screenshotFile;
+  } else {
+    delete nextManifest.screenshot;
+  }
 
   return {
     id,
     packageName,
     packageDir,
-    manifest: { ...manifest, id },
+    importBase,
+    manifest: nextManifest,
     cssFile,
-    screenshotFile: findScreenshot(packageDir, manifest.screenshot),
+    screenshotFile,
     components,
     locales,
   };
@@ -207,15 +222,6 @@ function copyThemeAssets(theme: DiscoveredTheme, publicDir: string): void {
 }
 
 /**
- * Capitalize first letter of a string for use as a JS variable name.
- */
-function capitalize(s: string): string {
-  // Replace non-alphanumeric chars with underscores, then capitalize
-  const safe = s.replace(/[^a-zA-Z0-9]/g, '_');
-  return safe.charAt(0).toUpperCase() + safe.slice(1);
-}
-
-/**
  * Generate the virtual module source code for `virtual:theme-templates`.
  * This is a build-time generated module that maps theme IDs to their Astro components.
  */
@@ -224,20 +230,22 @@ function generateVirtualModule(discoveredThemes: DiscoveredTheme[]): string {
   const entries: string[] = [];
 
   // All themes (including default) are discovered via npm packages
-  for (const theme of discoveredThemes) {
+  discoveredThemes.forEach((theme, index) => {
     const compEntries: string[] = [];
+    const importRoot = theme.importBase ?? theme.packageName;
+    const safeId = theme.id.replace(/[^a-zA-Z0-9_$]/g, '_');
     for (const type of TEMPLATE_TYPES) {
       if (theme.components[type]) {
-        const varName = `${capitalize(theme.id)}${type}`;
-        // Use the npm package path so Vite can resolve it properly
-        imports.push(`import ${varName} from '${theme.packageName}/components/${type}.astro';`);
+        const varName = `Theme_${index}_${safeId}_${type}`;
+        const specifier = `${importRoot}/components/${type}.astro`;
+        imports.push(`import ${varName} from ${JSON.stringify(specifier)};`);
         compEntries.push(`${type}: ${varName}`);
       }
     }
     if (compEntries.length > 0) {
-      entries.push(`  '${theme.id}': { ${compEntries.join(', ')} }`);
+      entries.push(`  ${JSON.stringify(theme.id)}: { ${compEntries.join(', ')} }`);
     }
-  }
+  });
 
   return `${imports.join('\n')}
 
@@ -298,7 +306,7 @@ export default function themeLoaderIntegration(): AstroIntegration {
     name: 'typecho-theme-loader',
     hooks: {
       'astro:config:setup': ({ command, config, updateConfig }) => {
-        const rootDir = config.root ? config.root.pathname.replace(/^\/([A-Z]:)/, '$1') : process.cwd();
+        const rootDir = config.root ? fileURLToPath(config.root) : process.cwd();
         const publicDir = join(rootDir, 'public');
 
         // Discover themes

@@ -8,6 +8,7 @@ import { loadOptions, type SiteOptions, computeUrls } from '@/lib/options';
 import { getAuthCookies, validateAuthToken, hasPermission, generateSecurityToken } from '@/lib/auth';
 import { setActivatedPlugins, parseActivatedPlugins, doHook, type HookContext } from '@/lib/plugin';
 import { getThemePreviewId, THEME_PREVIEW_OPTION } from '@/lib/theme-preview';
+import { markRequestAuthenticated } from '@/lib/request-bootstrap';
 import type { schema } from '@/db';
 import { env } from 'cloudflare:workers';
 import { createRequestI18n, type RequestI18nRuntime } from '@/lib/i18n-runtime';
@@ -146,6 +147,11 @@ async function buildContext(locals: InternalLocals, request: Request): Promise<R
     isLoggedIn: false,
     csrfToken: null,
     activatedPlugins,
+    requestedPlugins: core?.pluginCtx.requestedPlugins,
+    activationDiagnostics: core?.pluginCtx.activationDiagnostics,
+    activationGeneration: core?.pluginCtx.activationGeneration,
+    routeClaims: core?.pluginCtx.routeClaims,
+    routeResolverFailures: core?.pluginCtx.routeResolverFailures,
     i18n: runtime.i18n,
     resolvedLocale: runtime.resolvedLocale,
     autoLocale: runtime.autoLocale,
@@ -176,6 +182,7 @@ async function buildContext(locals: InternalLocals, request: Request): Promise<R
     if (result) {
       ctx.user = result.user;
       ctx.isLoggedIn = true;
+      markRequestAuthenticated(request);
     }
   }
 

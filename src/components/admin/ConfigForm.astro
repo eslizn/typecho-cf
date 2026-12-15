@@ -97,15 +97,25 @@ const configScope = `${entityName}.${entityId}.config`;
         var controllerName = field.getAttribute('data-show-when-field');
         var expected = String(field.getAttribute('data-show-when-value') || '').split(',');
         var controllers = controllerName ? ownControls(item, controllerName) : [];
-        var values = controllers.length > 0 && controllers[0] instanceof HTMLInputElement && controllers[0].type === 'checkbox'
-          ? controllers.filter(function (input) { return input.checked; }).map(function (input) { return input.value; })
-          : [controllers.length > 0 ? controllers[0].value : ''];
+        var first = controllers[0];
+        var values;
+        if (first instanceof HTMLInputElement && first.type === 'checkbox') {
+          values = controllers.filter(function (input) { return input.checked; }).map(function (input) { return input.value; });
+          if (controllers.length === 1 && values.length === 0) values = ['0'];
+        } else if (first instanceof HTMLInputElement && first.type === 'radio') {
+          values = controllers.filter(function (input) { return input.checked; }).map(function (input) { return input.value; });
+          if (values.length === 0) values = [''];
+        } else {
+          values = [first ? first.value : ''];
+        }
         var visible = controllers.length === 0 || values.some(function (current) {
           return expected.indexOf(String(current || '')) >= 0;
         });
         field.classList.toggle('hidden', !visible);
         Array.from(field.querySelectorAll('input, textarea, select')).forEach(function (input) {
-          if (input.closest('[data-show-when-field]') === field) input.disabled = !visible;
+          if (input.closest('[data-show-when-field]') === field) {
+            input.disabled = !visible || input.getAttribute('data-option-disabled') === 'true';
+          }
         });
       });
     }
@@ -174,21 +184,61 @@ const configScope = `${entityName}.${entityId}.config`;
       });
     }
 
+    var INDEX_ATTRS = ['name', 'id', 'for', 'data-repeatable', 'data-token-list'];
+
+    function replaceTemplatePlaceholders(node, indexStr, numberStr, tokenId, insideNestedTemplate) {
+      if (node.nodeType === 3) {
+        if (!insideNestedTemplate && numberStr !== null && node.nodeValue && node.nodeValue.indexOf('__NUMBER__') >= 0) {
+          node.nodeValue = node.nodeValue.replace(/__NUMBER__/g, numberStr);
+        }
+        return;
+      }
+      if (node.nodeType === 1) {
+        var el = node;
+        for (var i = 0; i < INDEX_ATTRS.length; i += 1) {
+          var attr = INDEX_ATTRS[i];
+          var raw = el.getAttribute(attr);
+          if (!raw || raw.indexOf('__INDEX__') < 0) continue;
+          // Inside a nested <template>, only the first __INDEX__ belongs to the
+          // outer template being instantiated; inner __INDEX__ tokens must survive.
+          el.setAttribute(attr, insideNestedTemplate ? raw.replace('__INDEX__', indexStr) : raw.replace(/__INDEX__/g, indexStr));
+        }
+        if (!insideNestedTemplate && tokenId !== null && el.getAttribute('value') === '__TOKEN_ID__') {
+          el.setAttribute('value', tokenId);
+        }
+        if (el instanceof HTMLTemplateElement) {
+          replaceTemplatePlaceholders(el.content, indexStr, numberStr, tokenId, true);
+          return;
+        }
+      }
+      for (var child = node.firstChild; child; child = child.nextSibling) {
+        replaceTemplatePlaceholders(child, indexStr, numberStr, tokenId, insideNestedTemplate);
+      }
+    }
+
+    function restoreSelectValues(scope) {
+      scope.querySelectorAll('select[data-current-value]').forEach(function (select) {
+        if (!(select instanceof HTMLSelectElement)) return;
+        var current = select.getAttribute('data-current-value') || '';
+        if (Array.from(select.options).some(function (opt) { return opt.value === current; })) {
+          select.value = current;
+        }
+      });
+    }
+
     function addRepeatableRow(root) {
       var items = root.querySelector(':scope > .typecho-repeatable-items');
       var template = root.querySelector(':scope > .typecho-repeatable-template');
       if (!items || !(template instanceof HTMLTemplateElement)) return;
       var index = Number(root.getAttribute('data-next-index') || items.querySelectorAll(':scope > .typecho-repeatable-item').length);
       root.setAttribute('data-next-index', String(index + 1));
-      var wrapper = document.createElement('div');
-      wrapper.appendChild(template.content.cloneNode(true));
-      wrapper.innerHTML = wrapper.innerHTML
-        .replace(/__INDEX__/g, String(index))
-        .replace(/__NUMBER__/g, String(index + 1));
-      while (wrapper.firstElementChild) {
-        var element = wrapper.firstElementChild;
+      var fragment = template.content.cloneNode(true);
+      replaceTemplatePlaceholders(fragment, String(index), String(index + 1), null, false);
+      while (fragment.firstElementChild) {
+        var element = fragment.firstElementChild;
         items.appendChild(element);
         if (element instanceof HTMLElement) {
+          restoreSelectValues(element);
           element.querySelectorAll('.typecho-repeatable-item').forEach(refreshItem);
           refreshItem(element);
         }
@@ -238,13 +288,10 @@ const configScope = `${entityName}.${entityId}.config`;
       list.setAttribute('data-next-index', String(index + 1));
       var tokenId = 't' + Date.now().toString(16) + Math.random().toString(16).slice(2, 10);
       var token = randomToken(64);
-      var wrapper = document.createElement('div');
-      wrapper.appendChild(template.content.cloneNode(true));
-      wrapper.innerHTML = wrapper.innerHTML
-        .replace(/__INDEX__/g, String(index))
-        .replace(/__TOKEN_ID__/g, tokenId);
-      while (wrapper.firstElementChild) {
-        var row = wrapper.firstElementChild;
+      var fragment = template.content.cloneNode(true);
+      replaceTemplatePlaceholders(fragment, String(index), null, tokenId, false);
+      while (fragment.firstElementChild) {
+        var row = fragment.firstElementChild;
         items.appendChild(row);
         if (row instanceof HTMLElement) {
           var valueInput = row.querySelector('[data-token-value]');
@@ -359,9 +406,7 @@ const configScope = `${entityName}.${entityId}.config`;
       form.addEventListener('change', onFieldChange);
       form.querySelectorAll('.typecho-repeatable-item').forEach(refreshItem);
       form.querySelectorAll('[data-token-list]').forEach(refreshTokenLimit);
-      form.querySelectorAll('select[data-current-value]').forEach(function (select) {
-        if (select instanceof HTMLSelectElement) select.value = select.getAttribute('data-current-value') || '';
-      });
+      restoreSelectValues(form);
     });
   })();
 </script>

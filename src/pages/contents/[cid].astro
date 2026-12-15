@@ -3,20 +3,21 @@ import { themeTemplates } from 'virtual:theme-templates';
 import { createContextAlongside } from '@/lib/context';
 import { prepareNotFoundData, preparePageData, preparePostData } from '@/lib/page-data';
 import { buildPermalink, getRedirectPathIfDifferent } from '@/lib/content';
+import { canViewContent } from '@/lib/content-visibility';
+import { parsePositiveInteger } from '@/lib/input';
 import { compilePermalinkPattern, decodePathnameForMatching, DEFAULT_PERMALINK_PATTERNS } from '@/lib/permalink-pattern';
 import { eq } from 'drizzle-orm';
 import { schema } from '@/db';
 
 const { cid } = Astro.params;
-const cidNum = parseInt(cid || '0', 10);
-if (!cidNum) return Astro.redirect('/');
+const cidNum = parsePositiveInteger(cid);
 
 // Authentication and the content lookup are independent D1 reads. Start both
 // immediately so logged-in page views do not pay two inter-region round trips.
 const [ctx, contentRow] = await createContextAlongside(
   Astro.locals,
   Astro.request,
-  db => db.query.contents.findFirst({ where: eq(schema.contents.cid, cidNum) }),
+  db => (cidNum ? db.query.contents.findFirst({ where: eq(schema.contents.cid, cidNum) }) : Promise.resolve(undefined)),
 );
 
 // If it's a page, the data layer will handle the redirect via contentRow.type check
@@ -42,15 +43,16 @@ if (!contentRow) {
 } else if (contentRow.type === 'page' || contentRow.type === 'page_draft') {
   // Published pages canonicalize to their configured page route unless the
   // rewrite source URL already is that canonical form (which would loop).
-  // Draft pages render in place: their canonical URL is not publicly
-  // reachable while unlisted, so redirecting would end in a 404.
+  // Enforce visibility BEFORE redirecting so unauthenticated callers cannot
+  // enumerate private, waiting, draft, or scheduled page slugs via cid.
+  const canViewPage = canViewContent(contentRow, { isLoggedIn: ctx.isLoggedIn, uid: ctx.user?.uid });
   const pagePattern = options.pagePattern as string | undefined;
   const sourcePath = decodePathnameForMatching(Astro.locals._permalinkSourcePath ?? Astro.url.pathname);
   const sourceIsCanonical = !!compilePermalinkPattern(
     pagePattern ?? DEFAULT_PERMALINK_PATTERNS.page,
     'page',
   )?.test(sourcePath);
-  if (contentRow.type === 'page' && !sourceIsCanonical) {
+  if (contentRow.type === 'page' && canViewPage && !sourceIsCanonical) {
     const pageUrl = buildPermalink(
       { cid: contentRow.cid, slug: contentRow.slug, type: contentRow.type, created: contentRow.created },
       ctx.urls.siteUrl,

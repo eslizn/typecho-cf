@@ -159,8 +159,8 @@ pnpm run ops db migrate --target local --dry-run \
 Password hashing is incompatible (PHP phpass → PBKDF2-SHA256), so reset passwords after migration:
 
 ```bash
-pnpm run ops user reset-password                     # local
-pnpm run ops user reset-password --target cloudflare # Cloudflare
+pnpm run ops user reset-password --user <username>                     # local
+pnpm run ops user reset-password --user <username> --target cloudflare # Cloudflare
 ```
 
 ---

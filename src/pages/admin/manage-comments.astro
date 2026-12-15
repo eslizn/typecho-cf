@@ -8,6 +8,7 @@ import { buildPermalink, formatDate } from '@/lib/content';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 import { parsePageNumber, parsePositiveInteger, withQueryParams } from '@/lib/input';
 import { commentModerationScope } from '@/lib/comment-moderation';
+import { normalizeHttpUrl } from '@/lib/url';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 // Comment moderation page exposes commenter mail + IP — gate behind
@@ -103,15 +104,15 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
     <div class="clearfix">
       <ul class="typecho-option-tabs">
         <li class:list={[{ current: status === 'approved' }]}>
-          <a href={`/admin/manage-comments${cid ? '?cid=' + cid : ''}`}>{ctx.i18n.t('admin.comment.approved', {}, 'Approved')}</a>
+          <a href={withQueryParams('/admin/manage-comments', { cid: cidFilter })}>{ctx.i18n.t('admin.comment.approved', {}, 'Approved')}</a>
         </li>
         <li class:list={[{ current: status === 'waiting' }]}>
-          <a href={`/admin/manage-comments?status=waiting${cid ? '&cid=' + cid : ''}`}>{ctx.i18n.t('admin.comment.waiting', {}, 'Pending')}
+          <a href={withQueryParams('/admin/manage-comments', { status: 'waiting', cid: cidFilter })}>{ctx.i18n.t('admin.comment.waiting', {}, 'Pending')}
             {(waitingCount[0]?.count || 0) > 0 && <span class="balloon">{waitingCount[0]?.count}</span>}
           </a>
         </li>
         <li class:list={[{ current: status === 'spam' }]}>
-          <a href={`/admin/manage-comments?status=spam${cid ? '&cid=' + cid : ''}`}>{ctx.i18n.t('admin.comment.spam', {}, 'Spam')}
+          <a href={withQueryParams('/admin/manage-comments', { status: 'spam', cid: cidFilter })}>{ctx.i18n.t('admin.comment.spam', {}, 'Spam')}
             {(spamCount[0]?.count || 0) > 0 && <span class="balloon">{spamCount[0]?.count}</span>}
           </a>
         </li>
@@ -140,11 +141,11 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
         </div>
         <div class="search" role="search">
           {keywords && (
-            <a href={`/admin/manage-comments${status !== 'approved' ? '?status=' + status : ''}${cid ? (status !== 'approved' ? '&' : '?') + 'cid=' + cid : ''}`}>&laquo; {ctx.i18n.t('admin.action.clearFilter', {}, 'Clear filter')}</a>
+            <a href={withQueryParams('/admin/manage-comments', { status: status !== 'approved' ? status : undefined, cid: cidFilter })}>&laquo; {ctx.i18n.t('admin.action.clearFilter', {}, 'Clear filter')}</a>
           )}
           <input type="text" class="text-s" placeholder={ctx.i18n.t('admin.search.placeholder', {}, 'Enter keywords')} value={keywords} name="keywords" />
           {status !== 'approved' && <input type="hidden" value={status} name="status" />}
-          {cid && <input type="hidden" value={cid} name="cid" />}
+          {cidFilter && <input type="hidden" value={String(cidFilter)} name="cid" />}
           <button type="submit" class="btn btn-s">{ctx.i18n.t('admin.action.filter', {}, 'Filter')}</button>
         </div>
       </form>
@@ -174,7 +175,9 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
                 <td colspan="4"><h6 class="typecho-list-table-title">{ctx.i18n.t('admin.notice.noComments', {}, 'No comments')}</h6></td>
               </tr>
             ) : (
-              commentsList.map((comment) => (
+              commentsList.map((comment) => {
+                const safeCommentUrl = comment.url ? normalizeHttpUrl(comment.url) : null;
+                return (
                 <tr id={`comment-${comment.coid}`}>
                   <td valign="top" class="typecho-select-cell">
                     <input type="checkbox" value={String(comment.coid)} name="coid[]" />
@@ -187,8 +190,8 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
                   <td valign="top" class="comment-head">
                     <div class="comment-meta">
                       <strong class="comment-author">
-                        {comment.url
-                          ? <a href={comment.url} target="_blank" rel="noopener noreferrer">{comment.author || ctx.i18n.t('core.comment.anonymous', {}, 'Anonymous')}</a>
+                        {safeCommentUrl
+                          ? <a href={safeCommentUrl} target="_blank" rel="noopener noreferrer">{comment.author || ctx.i18n.t('core.comment.anonymous', {}, 'Anonymous')}</a>
                           : (comment.author || ctx.i18n.t('core.comment.anonymous', {}, 'Anonymous'))
                         }
                       </strong>
@@ -233,7 +236,8 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
                     </div>
                   </td>
                 </tr>
-              ))
+                );
+              })
             )}
           </tbody>
         </table>

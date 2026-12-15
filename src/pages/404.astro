@@ -5,11 +5,11 @@ import { prepareNotFoundData } from '@/lib/page-data';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
 
 let data;
-let activeTheme = 'minimal';
+let activeTheme = 'typecho-theme-minimal';
 
 try {
   const ctx = await createContext(Astro.locals, Astro.request);
-  activeTheme = ctx.options.theme || 'minimal';
+  activeTheme = ctx.options.theme || 'typecho-theme-minimal';
   data = await prepareNotFoundData(ctx, Astro.request.url);
 } catch {
   // If DB not initialized, provide minimal fallback data

@@ -1,6 +1,7 @@
 import {
   TASK_QUEUE_CAPABILITY,
   TASK_QUEUE_CAPABILITY_VERSION,
+  type I18n,
   type PluginInitContext,
   type TaskEnvelope,
   type TaskQueueProvider,
@@ -11,7 +12,7 @@ import {
   MAX_QUEUE_DELAY_SECONDS,
   readCloudflareTaskQueueBinding,
 } from './binding';
-import { readQueueProviderConfig } from './config';
+import { QueueConfigValidationError, readQueueProviderConfig, validateQueueProviderConfig } from './config';
 import en from './locales/en.json';
 import zhCN from './locales/zh-CN.json';
 import { getQueueDashboardSnapshot } from './observability';
@@ -72,7 +73,24 @@ export function createCloudflareTaskQueue(
   };
 }
 
-export default function init({ registerCapability, registerTranslations }: PluginInitContext): void {
+interface QueueConfigSaveResult {
+  success?: boolean;
+  settings?: Record<string, unknown>;
+  error?: string;
+}
+
+interface QueueConfigSaveExtra {
+  pluginId?: string;
+  settings?: Record<string, unknown>;
+  i18n?: I18n;
+}
+
+export default function init({
+  addHook,
+  pluginId,
+  registerCapability,
+  registerTranslations,
+}: PluginInitContext): void {
   if (!registerCapability) {
     throw new Error('The Typecho runtime does not provide generic capability registration.');
   }
@@ -86,4 +104,34 @@ export default function init({ registerCapability, registerTranslations }: Plugi
       createCloudflareTaskQueue(env, getOwnPluginConfig())
     ),
   });
+
+  addHook?.(
+    'plugin:config:beforeSave',
+    pluginId,
+    (result: QueueConfigSaveResult, extra?: QueueConfigSaveExtra): QueueConfigSaveResult => {
+      if (extra?.pluginId !== pluginId) return result;
+      try {
+        const normalized = validateQueueProviderConfig(extra.settings);
+        return {
+          success: true,
+          settings: normalized as unknown as Record<string, unknown>,
+        };
+      } catch (error) {
+        if (error instanceof QueueConfigValidationError) {
+          return {
+            success: false,
+            error: extra?.i18n?.t(
+              `plugin.${pluginId}.error.${error.code}`,
+              undefined,
+              error.message,
+            ) ?? error.message,
+          };
+        }
+        return {
+          success: false,
+          error: error instanceof Error ? error.message : 'Queue configuration validation failed.',
+        };
+      }
+    },
+  );
 }

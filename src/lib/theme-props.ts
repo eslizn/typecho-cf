@@ -141,6 +141,7 @@ export interface CommentNode {
 export interface CommentOptions {
   allowComment: boolean;
   requireMail: boolean;
+  requireUrl?: boolean;
   showUrl: boolean;
   showAvatar: boolean;
   avatarRating: string;

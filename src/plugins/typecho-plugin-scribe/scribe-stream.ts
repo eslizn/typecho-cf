@@ -65,6 +65,7 @@ export interface ScribeTaskPayload {
 }
 
 export interface ScribeStreamWriter {
+  readonly signal: AbortSignal;
   task(payload: ScribeTaskPayload): void;
   text(delta: string): void;
   progress(payload: ScribeProgressPayload): void;
@@ -112,6 +113,7 @@ export function createScribeEventStream(
 ): ReadableStream<Uint8Array> {
   let cancelled = false;
   let closed = false;
+  const abortController = new AbortController();
 
   return new ReadableStream<Uint8Array>({
     start(controller) {
@@ -120,6 +122,7 @@ export function createScribeEventStream(
         controller.enqueue(encoder.encode(encodeScribeEvent(name, payload)));
       };
       const writer: ScribeStreamWriter = {
+        signal: abortController.signal,
         task: payload => write('task', payload),
         text: delta => {
           if (typeof delta === 'string' && delta) write('text', { delta });
@@ -143,6 +146,7 @@ export function createScribeEventStream(
     },
     cancel() {
       cancelled = true;
+      abortController.abort();
     },
   });
 }

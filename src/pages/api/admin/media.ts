@@ -3,7 +3,7 @@ import { schema } from '@/db';
 import { hasPermission } from '@/lib/auth';
 import { isAdminActionResponse, requireAdminAction } from '@/lib/admin-auth';
 import { deleteAttachments } from '@/lib/attachment-lifecycle';
-import { resolveUniqueContentSlug } from '@/lib/slug';
+import { writeWithUniqueContentSlug } from '@/lib/slug';
 import { readAdminFormOrError } from '@/lib/input';
 import { eq } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
@@ -52,20 +52,19 @@ export const POST: APIRoute = async ({ request }) => {
 
   // Update attachment
   const name = formData.get('name')?.toString()?.trim() || attachment.title;
-  const slug = await resolveUniqueContentSlug(
+  if (action !== 'update') return error(400, 'admin.media.invalidAction', {}, 'Invalid action.');
+
+  await writeWithUniqueContentSlug(
     auth.db,
     formData.get('slug')?.toString() || attachment.slug,
     cid,
+    (slug) => auth.db.update(schema.contents).set({
+      title: name,
+      slug,
+      modified: Math.floor(Date.now() / 1000),
+    }).where(eq(schema.contents.cid, cid)),
     attachment.title || String(cid),
   );
-
-  if (action !== 'update') return error(400, 'admin.media.invalidAction', {}, 'Invalid action.');
-
-  await auth.db.update(schema.contents).set({
-    title: name,
-    slug,
-    modified: Math.floor(Date.now() / 1000),
-  }).where(eq(schema.contents.cid, cid));
 
   return new Response(null, {
     status: 302,

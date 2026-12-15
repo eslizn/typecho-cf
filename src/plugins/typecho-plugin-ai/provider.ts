@@ -309,12 +309,12 @@ export interface AiModelOption {
 }
 
 /**
- * Public chat model catalog: the aliases an admin can pick, merged and deduped
- * across every provider.
+ * Public chat model catalog: logical model names an admin or HTTP caller can
+ * pick (configured alias if set, otherwise the upstream model name), merged
+ * and deduped across every provider.
  *
- * Only the alias is published. The upstream model name is an internal detail of
- * the provider entry, so a model without an alias stays private and cannot be
- * selected by other plugins or through the HTTP surface.
+ * Only enabled models with text chat capability behind a valid public HTTPS
+ * base URL are published.
  */
 export function listChatModelOptions(config: AiConfig): AiModelOption[] {
   const options: AiModelOption[] = [];
@@ -322,13 +322,13 @@ export function listChatModelOptions(config: AiConfig): AiModelOption[] {
   for (const provider of config.providers) {
     if (!normalizeBaseUrl(provider.baseUrl)) continue;
     for (const model of provider.models) {
-      const alias = model.alias?.trim() || '';
-      if (!alias || !model.enabled || !model.model) continue;
+      if (!model.enabled || !model.model) continue;
       if (!model.capabilities.includes(AI_CAPABILITIES.chatGenerate)) continue;
       if (!model.modalities.includes(AI_MODALITIES.text)) continue;
-      if (seen.has(alias)) continue;
-      seen.add(alias);
-      options.push({ value: alias, label: alias });
+      const logical = logicalModelName(model);
+      if (!logical || seen.has(logical)) continue;
+      seen.add(logical);
+      options.push({ value: logical, label: logical });
     }
   }
   return options;
@@ -407,8 +407,14 @@ export async function validateAiConfig(
     const listResults = await runPool(jobs, limits.concurrency, async (provider): Promise<ListResult> => {
       try {
         const response = await fetchProvider(provider, '/models', fetcher, controller.signal, limits);
-        if (response.status === 404 || response.status === 405) return { provider, fallback: true };
-        if (!response.ok) throw upstreamValidationError(provider, response.status);
+        if (response.status === 404 || response.status === 405) {
+          await response.body?.cancel().catch(() => {});
+          return { provider, fallback: true };
+        }
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          throw upstreamValidationError(provider, response.status);
+        }
         const body = await readJsonBounded(response, limits.responseBodyBytes, controller.signal, deadline);
         const ids = extractModelIds(body);
         const limitsById = extractModelLimits(body);
@@ -456,7 +462,10 @@ export async function validateAiConfig(
             controller.signal,
             limits,
           );
-          if (!response.ok) throw upstreamValidationError(item.provider, response.status, item.model.model);
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => {});
+            throw upstreamValidationError(item.provider, response.status, item.model.model);
+          }
           const body = await readJsonBounded(response, limits.responseBodyBytes, controller.signal, deadline);
           const returnedId = extractSingleModelId(body);
           if (returnedId !== item.model.model) {
@@ -739,7 +748,7 @@ function supportsIpv4PrivateRange(parts: number[]): boolean {
 }
 
 function isIpLiteral(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '');
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (host.includes(':')) return true;
   const parts = host.split('.');
   return parts.length === 4 && parts.every(part => /^\d+$/.test(part) && Number(part) <= 255);

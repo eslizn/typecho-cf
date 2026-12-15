@@ -34,7 +34,7 @@ export interface ContentPathOptions {
 // pagination-normalized effective path (/page/N/ is already stripped).
 export const CONTENT_ROUTE_PATHS = [
   /^\/archives\/\d+\/?$/,
-  /^\/contents\/\d+\/?$/,
+  /^\/contents\/[^/]+\/?$/,
   /^\/[^/]+$/,
   /^\/category\/[^/]+\/?$/,
 ];

@@ -302,7 +302,7 @@ const displayFieldValue = displayValue(value ?? defaultValue(field), field);
       <p>
         {Object.entries(options).map(([optionKey, optionLabel]) => (
           <span class="admin-choice">
-            <input type="radio" id={`${id}-${optionKey}`} name={name} value={optionKey} checked={String(displayFieldValue) === optionKey} disabled={!visible || isOptionDisabled(field, optionKey)} />
+            <input type="radio" id={`${id}-${optionKey}`} name={name} value={optionKey} checked={String(displayFieldValue) === optionKey} disabled={!visible || isOptionDisabled(field, optionKey)} data-option-disabled={isOptionDisabled(field, optionKey) ? 'true' : undefined} />
             <label for={`${id}-${optionKey}`}>{localizeOption(field, path, optionKey, optionLabel).value}</label>
           </span>
         ))}
@@ -326,7 +326,7 @@ const displayFieldValue = displayValue(value ?? defaultValue(field), field);
             : String(displayFieldValue) === optionKey;
           return (
             <span class="admin-choice">
-              <input type="checkbox" id={`${id}-${optionKey}`} name={name} value={optionKey} checked={checked} disabled={!visible || isOptionDisabled(field, optionKey)} />
+              <input type="checkbox" id={`${id}-${optionKey}`} name={name} value={optionKey} checked={checked} disabled={!visible || isOptionDisabled(field, optionKey)} data-option-disabled={isOptionDisabled(field, optionKey) ? 'true' : undefined} />
               <label for={`${id}-${optionKey}`}>{localizeOption(field, path, optionKey, optionLabel).value}</label>
             </span>
           );

@@ -168,7 +168,7 @@ export function renderContent(text: string, maxExcerptLength = 200): RenderedCon
   );
   const parsed = marked.parse(content, { async: false }) as string;
   const html = sanitizeHtml(parsed, SANITIZE_OPTIONS);
-  const plain = stripHtmlTags(parsed);
+  const plain = stripHtmlTags(html);
   const plainExcerpt = plain.length <= maxExcerptLength
     ? plain
     : `${plain.substring(0, maxExcerptLength)}...`;
@@ -356,6 +356,12 @@ function buildCommentSanitizeOptions(htmlTagAllowed?: string | null, markdown = 
   return result;
 }
 
+const DANGEROUS_TAG_DENYLIST = new Set([
+  'script', 'style', 'svg', 'math', 'object', 'embed', 'iframe', 'frame',
+  'frameset', 'applet', 'form', 'input', 'button', 'textarea', 'select',
+  'meta', 'base', 'link', 'template', 'noscript', 'portal', 'title',
+]);
+
 function parseAllowedHtmlTags(htmlTagAllowed?: string | null): {
   allowedTags: string[];
   allowedAttributes: Record<string, string[]>;
@@ -369,6 +375,7 @@ function parseAllowedHtmlTags(htmlTagAllowed?: string | null): {
 
   while ((match = tagRe.exec(htmlTagAllowed)) !== null) {
     const tag = match[1].toLowerCase();
+    if (DANGEROUS_TAG_DENYLIST.has(tag)) continue;
     allowedTags.push(tag);
 
     // Match either `name=` or a bare attribute name (e.g. `<a href>`).

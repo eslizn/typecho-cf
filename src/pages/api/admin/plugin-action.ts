@@ -1,7 +1,7 @@
 import type { APIRoute } from 'astro';
 import { isAdminActionResponse, jsonAdminActionError, requireAdminAction } from '@/lib/admin-auth';
 import { applyFilter } from '@/lib/plugin';
-import { hasPermission } from '@/lib/auth';
+import { hasPermission, UserGroup } from '@/lib/auth';
 import { withTimeout } from '@/lib/timeout';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { readBoundedJson } from '@/lib/input';
@@ -56,14 +56,16 @@ export const POST: APIRoute = async ({ request }) => {
   // opted in fails closed. Handlers return the plain group string.
   let requiredGroup = DEFAULT_ACTION_ROLE;
   try {
-  const declared = await applyFilter(pluginCtx, `plugin:${pluginId}:action:authorize`, DEFAULT_ACTION_ROLE, {
+    const declared = await applyFilter(pluginCtx, `plugin:${pluginId}:action:authorize`, DEFAULT_ACTION_ROLE, {
       action,
       payload: body.payload || {},
       user: auth.user,
       i18n: auth.i18n,
       capabilityRuntime: auth.pluginCtx.capabilityRuntime,
     });
-    if (typeof declared === 'string' && declared) requiredGroup = declared;
+    if (typeof declared === 'string' && Object.prototype.hasOwnProperty.call(UserGroup, declared)) {
+      requiredGroup = declared;
+    }
   } catch {
     // Filter threw → keep the safe default.
   }

@@ -10,6 +10,7 @@
 import type { AstroIntegration } from 'astro';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { satisfies, valid, validRange } from 'semver';
 import {
   discoverRuntimePackageDependencies,
@@ -52,9 +53,12 @@ function derivePluginId(packageName: string, manifest?: Record<string, any>): st
  */
 function findEntryFile(packageDir: string, manifest?: Record<string, any>): string | null {
   // Check manifest-specified entry
-  if (manifest?.entry) {
-    const entryPath = join(packageDir, manifest.entry);
-    if (existsSync(entryPath)) return manifest.entry;
+  if (typeof manifest?.entry === 'string' && manifest.entry.trim()) {
+    const normalized = manifest.entry.trim().replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+    if (normalized && !normalized.startsWith('/') && !normalized.split('/').includes('..')) {
+      const entryPath = join(packageDir, normalized);
+      if (existsSync(entryPath)) return normalized;
+    }
   }
 
   // Try common entry files
@@ -118,7 +122,15 @@ function addPluginDependency(
     : undefined;
 
   if (!targetPlugin) {
-    if (dependency.kind === 'required' && looksLikePluginPackage(dependency.packageName)) {
+    // Installed non-plugin packages (e.g. markdown-it-plugin-*) are regular
+    // libraries, not missing Typecho plugins.
+    const isBrokenPluginTarget = dependency.target
+      ? isTypechoPlugin(dependency.target.packageJson.keywords)
+      : false;
+    if (
+      dependency.kind === 'required'
+      && (isBrokenPluginTarget || (!dependency.target && looksLikePluginPackage(dependency.packageName)))
+    ) {
       plugin.issues.push({
         pluginId: plugin.id,
         dependencyId: dependency.packageName,
@@ -267,15 +279,13 @@ function tryLoadPlugin(packageName: string, packageDir: string, importBase?: str
     }
   }
 
-  if (!manifest.id) {
-    // Construct manifest from package.json fields
-    manifest = {
-      name: pkgJson.name || packageName,
-      description: pkgJson.description || '',
-      author: typeof pkgJson.author === 'string' ? pkgJson.author : pkgJson.author?.name || '',
-      version: pkgJson.version || '0.0.0',
-    };
-  }
+  manifest = {
+    name: pkgJson.name || packageName,
+    description: pkgJson.description || '',
+    author: typeof pkgJson.author === 'string' ? pkgJson.author : pkgJson.author?.name || '',
+    version: pkgJson.version || '0.0.0',
+    ...manifest,
+  };
 
   const id = derivePluginId(packageName, manifest);
   manifest.id = id;
@@ -297,7 +307,7 @@ function tryLoadPlugin(packageName: string, packageDir: string, importBase?: str
     manifest,
     entryFile,
     importPath: importBase
-      ? `${importBase}/${entryFile.replace(/\\/g, '/')}`
+      ? `${importBase}/${entryFile}`
       : `${packageName}/${entryFile}`,
     dependencies: [],
     issues: [],
@@ -337,7 +347,7 @@ export default function pluginLoaderIntegration(): AstroIntegration {
     name: 'typecho-plugin-loader',
     hooks: {
       'astro:config:setup': ({ config, updateConfig }) => {
-        const rootDir = config.root ? config.root.pathname.replace(/^\/([A-Z]:)/, '$1') : process.cwd();
+        const rootDir = config.root ? fileURLToPath(config.root) : process.cwd();
 
         // Discover plugins
         discoveredPlugins = discoverPlugins(rootDir);

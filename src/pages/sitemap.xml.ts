@@ -2,7 +2,7 @@ import type { APIRoute } from 'astro';
 import { getDb, schema } from '@/db';
 import { loadOptions, computeUrls } from '@/lib/options';
 import { escapeXml } from '@/lib/escape';
-import { and, eq, lte, or, sql } from 'drizzle-orm';
+import { and, eq, isNull, lte, or, sql } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
 
 const SITEMAP_SHARD_SIZE = 1000;
@@ -47,6 +47,7 @@ export function publicContentFilter(nowSec: number) {
     or(eq(schema.contents.type, 'post'), eq(schema.contents.type, 'page')),
     eq(schema.contents.status, 'publish'),
     lte(schema.contents.created, nowSec),
+    or(isNull(schema.contents.password), eq(schema.contents.password, '')),
   );
 }
 

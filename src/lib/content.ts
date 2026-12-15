@@ -225,6 +225,16 @@ export function formatDate(
   const s = String(parts.second).padStart(2, '0');
   const n = String(parts.month);
   const j = String(parts.day);
+  const mod100 = parts.day % 100;
+  const S = mod100 >= 11 && mod100 <= 13
+    ? 'th'
+    : parts.day % 10 === 1
+      ? 'st'
+      : parts.day % 10 === 2
+        ? 'nd'
+        : parts.day % 10 === 3
+          ? 'rd'
+          : 'th';
   const c = new Date(timestamp * 1000).toISOString();
 
   // For UTC, use a synthetic UTC date matching the local calendar fields. For
@@ -236,12 +246,12 @@ export function formatDate(
   let F: string | undefined;
   let M: string | undefined;
 
-  const replacements: Record<string, string> = { Y, m, d, H, i, s, n, j, c };
+  const replacements: Record<string, string> = { Y, m, d, H, i, s, n, j, S, c };
 
   // Single-pass replacement: match either an escaped char (\X) or a format letter (X).
   // This prevents substituted values from being re-processed by subsequent replacements.
   // Month-name formatters are only created when F/M actually appears.
-  return format.replace(/\\(.)|(Y|m|d|H|i|s|n|j|F|M|c)/g, (match, escaped, token) => {
+  return format.replace(/\\(.)|(Y|m|d|H|i|s|n|j|S|F|M|c)/g, (match, escaped, token) => {
     if (escaped !== undefined) {
       // \X — output the literal character X (strips the backslash)
       return escaped;

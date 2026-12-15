@@ -1,9 +1,10 @@
-import { buildPermalink, escapeAttr, escapeHtml, fetchWithTimeout, getOption, hasPermission, normalizeHttpUrl, parseAttachmentMeta, parsePluginOption, renderMarkdown, safeJsonForScript, setOption, stripHtmlTags, stripTypechoMarkers } from 'typecho/plugin-sdk';
+import { buildPermalink, escapeAttr, escapeHtml, fetchWithTimeout, getOption, hasPermission, normalizeHttpUrl, parseAttachmentMeta, parsePluginOption, renderMarkdown, safeJsonForScript, stripHtmlTags, stripTypechoMarkers } from 'typecho/plugin-sdk';
 import type { I18n, PluginInitContext, TimezoneSetting } from 'typecho/plugin-sdk';
 import type { Database } from 'typecho/db';
 import { schema } from 'typecho/db';
 import { env } from 'cloudflare:workers';
 import { and, eq, sql } from 'drizzle-orm';
+import { INTERNAL_PLUGIN_FIELD_PREFIX } from '@/lib/constants';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 import sanitizeHtml from 'sanitize-html';
 import en from './locales/en.json';
@@ -52,6 +53,7 @@ interface WeChatJson {
   errcode?: number;
   errmsg?: string;
   access_token?: string;
+  expires_in?: number;
   media_id?: string;
   url?: string;
 }
@@ -108,6 +110,55 @@ const WECHAT_SANITIZE_OPTIONS: sanitizeHtml.IOptions = {
   allowedSchemes: ['http', 'https', 'data'],
 };
 
+const MAX_IMAGE_REDIRECTS = 3;
+
+function decodeHtmlAttrEntities(value: string): string {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function sanitizeSecretError(message: string): string {
+  return message
+    .replace(/([?&](?:access_token|secret)=)[^&\s]+/gi, '$1[redacted]')
+    .slice(0, 512);
+}
+
+function isPublicImageUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan') || host === 'metadata.google.internal') {
+    return false;
+  }
+  if (host.includes(':')) return false;
+  const ipv4 = host.split('.');
+  if (ipv4.length === 4 && ipv4.every(part => /^\d+$/.test(part))) {
+    const octets = ipv4.map(Number);
+    if (octets.some(n => n > 255)) return false;
+    const [a, b] = octets;
+    if (
+      a === 0 || a === 10 || a === 127
+      || (a === 169 && b === 254)
+      || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168)
+      || (a === 100 && b >= 64 && b <= 127)
+      || a >= 224
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function getConfig(options?: Record<string, unknown>): WeChatMpConfig {
   const config = {
     ...DEFAULTS,
@@ -129,7 +180,7 @@ export function normalizeConfig(settings?: Record<string, unknown>, i18n?: I18n)
   if (!config.appId || !config.appSecret) {
     throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.configRequired', '请填写微信公众号 AppID 和 AppSecret'));
   }
-  if (config.defaultCoverUrl && !normalizeHttpUrl(config.defaultCoverUrl)) {
+  if (config.defaultCoverUrl && (!normalizeHttpUrl(config.defaultCoverUrl) || !isPublicImageUrl(config.defaultCoverUrl))) {
     throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.coverUrlInvalid', '默认封面图片 URL 格式不正确，必须使用 http 或 https'));
   }
   return config;
@@ -163,8 +214,8 @@ export function extractImageUrls(html: string): string[] {
   const urls: string[] = [];
   const seen = new Set<string>();
   for (const match of html.matchAll(/<img\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)) {
-    const url = (match[1] || '').trim();
-    if (!url || seen.has(url)) continue;
+    const url = decodeHtmlAttrEntities((match[1] || '').trim());
+    if (!url || /^data:/i.test(url) || seen.has(url)) continue;
     seen.add(url);
     urls.push(url);
   }
@@ -180,7 +231,7 @@ function absoluteUrl(url: string, siteUrl?: string): string {
 
 function replaceImageUrls(html: string, replacements: Map<string, string>): string {
   return html.replace(/(<img\b[^>]*\bsrc=["'])([^"']+)(["'][^>]*>)/gi, (all, prefix, src, suffix) => {
-    const next = replacements.get(src);
+    const next = replacements.get(src) ?? replacements.get(decodeHtmlAttrEntities(src.trim()));
     return next ? `${prefix}${escapeAttr(next)}${suffix}` : all;
   });
 }
@@ -235,7 +286,7 @@ async function requestWeChatJson(url: string, init: RequestInit, label: string, 
   return data;
 }
 
-async function getAccessToken(config: WeChatMpConfig, i18n?: I18n): Promise<string> {
+async function getAccessToken(config: WeChatMpConfig, i18n?: I18n): Promise<{ token: string; ttlMs: number }> {
   const params = new URLSearchParams({
     grant_type: 'client_credential',
     appid: config.appId,
@@ -245,15 +296,35 @@ async function getAccessToken(config: WeChatMpConfig, i18n?: I18n): Promise<stri
     method: 'GET',
   }, translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.operation.getAccessToken', '获取 access_token'), i18n);
   if (!data.access_token) throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.accessTokenMissing', '微信公众号未返回 access_token'));
-  return data.access_token;
+  const expiresIn = Number(data.expires_in);
+  const ttlMs = Number.isFinite(expiresIn) && expiresIn > 120
+    ? Math.min(7_000_000, (expiresIn - 120) * 1000)
+    : 7_000_000;
+  return { token: data.access_token, ttlMs };
 }
 
 const tokenCache = new Map<string, { token: string; expiresAt: number }>();
-async function getAccessTokenCached(config: WeChatMpConfig, i18n?: I18n): Promise<string> {
-  const cached = tokenCache.get(config.appId);
-  if (cached && cached.expiresAt > Date.now()) return cached.token;
-  const token = await getAccessToken(config, i18n);
-  tokenCache.set(config.appId, { token, expiresAt: Date.now() + 7_000_000 });
+
+function tokenCacheKey(config: WeChatMpConfig): string {
+  return `${config.appId}\0${config.appSecret}`;
+}
+
+function invalidateAccessToken(config: WeChatMpConfig): void {
+  tokenCache.delete(tokenCacheKey(config));
+}
+
+function isInvalidAccessTokenError(error: unknown): boolean {
+  return error instanceof WeChatApiError && (error.errcode === 40001 || error.errcode === 42001);
+}
+
+async function getAccessTokenCached(config: WeChatMpConfig, i18n?: I18n, forceRefresh = false): Promise<string> {
+  const cacheKey = tokenCacheKey(config);
+  if (!forceRefresh) {
+    const cached = tokenCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.token;
+  }
+  const { token, ttlMs } = await getAccessToken(config, i18n);
+  tokenCache.set(cacheKey, { token, expiresAt: Date.now() + ttlMs });
   return token;
 }
 
@@ -325,15 +396,19 @@ async function fetchImageBlob(
     contentType: string,
     contentLength?: number,
   ): Promise<{ blob: Blob; filename: string }> => {
-    if (timeoutError) throw timeoutError;
+    const rejectEarly = async (error: Error): Promise<never> => {
+      await body?.cancel().catch(() => undefined);
+      throw error;
+    };
+    if (timeoutError) return rejectEarly(timeoutError);
     if (typeof contentLength === 'number' && contentLength > MAX_WECHAT_IMAGE_BYTES) {
-      throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.imageTooLarge', '单张图片超过 10 MiB 限制，请压缩图片后重试'));
+      return rejectEarly(new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.imageTooLarge', '单张图片超过 10 MiB 限制，请压缩图片后重试')));
     }
     if (typeof contentLength === 'number' && budget.usedBytes + contentLength > MAX_WECHAT_SYNC_IMAGE_BYTES) {
-      throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.syncImagesTooLarge', '本次同步图片总量超过 30 MiB 限制，请减少或压缩图片后重试'));
+      return rejectEarly(new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.syncImagesTooLarge', '本次同步图片总量超过 30 MiB 限制，请减少或压缩图片后重试')));
     }
     if (!contentType.toLowerCase().startsWith('image/')) {
-      throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.notImage', `不是可上传的图片：${imageUrl}`));
+      return rejectEarly(new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.notImage', `不是可上传的图片：${imageUrl}`)));
     }
     const blob = await readBoundedImageBody(body, contentType, budget, value => { reader = value; }, i18n);
     return { blob, filename: filenameFromUrl(imageUrl, contentType) };
@@ -345,25 +420,56 @@ async function fetchImageBlob(
       const bucket = getDefaultUploadBucket();
       if (bucket) {
         const object = await bucket.get(localUpload.key);
-        if (!object) {
-          if (localUpload.definitive) {
-            throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.localImageMissing', `读取站内图片失败：R2 对象不存在：${localUpload.key}`));
-          }
-        } else {
+        if (object) {
           const contentType = object.httpMetadata?.contentType || 'image/jpeg';
           return readResponse(object.body, contentType, object.size);
+        }
+        if (localUpload.definitive) {
+          throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.localImageMissing', `读取站内图片失败：R2 对象不存在：${localUpload.key}`));
         }
       }
     }
 
-    const response = await fetch(imageUrl, { method: 'GET', signal: controller.signal });
-    if (!response.ok) throw new Error(translate(
-      i18n,
-      'plugin.typecho-plugin-wechat-publisher.message.imageReadFailed',
-      `读取图片失败：${response.status}，URL：${imageUrl}`,
-      { status: response.status, url: imageUrl },
-    ));
-    const contentType = response.headers.get('Content-Type') || 'image/jpeg';
+    let currentUrl = imageUrl;
+    let response: Response | null = null;
+    for (let redirectCount = 0; redirectCount <= MAX_IMAGE_REDIRECTS; redirectCount += 1) {
+      if (!isPublicImageUrl(currentUrl)) {
+        throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.coverUrlInvalid', '图片 URL 不合法或不允许访问内网地址'));
+      }
+      const next = await fetch(currentUrl, { method: 'GET', redirect: 'manual', signal: controller.signal });
+      if (next.status >= 300 && next.status < 400) {
+        const location = next.headers.get('location');
+        await next.body?.cancel().catch(() => undefined);
+        if (!location || redirectCount === MAX_IMAGE_REDIRECTS) {
+          throw new Error(translate(
+            i18n,
+            'plugin.typecho-plugin-wechat-publisher.message.imageReadFailed',
+            `读取图片失败：${next.status}，URL：${currentUrl}`,
+            { status: next.status, url: currentUrl },
+          ));
+        }
+        try {
+          currentUrl = new URL(location, currentUrl).toString();
+        } catch {
+          throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.coverUrlInvalid', '图片重定向 URL 无效'));
+        }
+        continue;
+      }
+      response = next;
+      break;
+    }
+
+    if (!response || !response.ok) {
+      const status = response?.status ?? 0;
+      await response?.body?.cancel().catch(() => undefined);
+      throw new Error(translate(
+        i18n,
+        'plugin.typecho-plugin-wechat-publisher.message.imageReadFailed',
+        `读取图片失败：${status}，URL：${currentUrl}`,
+        { status, url: currentUrl },
+      ));
+    }
+    const contentType = (response.headers.get('Content-Type') || '').trim();
     const contentLengthValue = Number(response.headers.get('Content-Length'));
     const contentLength = Number.isSafeInteger(contentLengthValue) && contentLengthValue >= 0
       ? contentLengthValue
@@ -455,7 +561,9 @@ async function loadAttachmentCover(db: Database | undefined, cid: number): Promi
   return '';
 }
 
-function syncStateOptionName(cid: number): string {
+export const WECHAT_SYNC_STATE_FIELD_NAME = `${INTERNAL_PLUGIN_FIELD_PREFIX}${PLUGIN_ID}:sync`;
+
+function legacySyncStateOptionName(cid: number): string {
   return `plugin:${PLUGIN_ID}:post:${cid}`;
 }
 
@@ -471,7 +579,7 @@ function parseSyncState(value: string | null | undefined): SyncState | null {
   }
 }
 
-async function loadLegacySyncState(db: Database, cid: number): Promise<SyncState | null> {
+async function loadLegacyFieldSyncState(db: Database, cid: number): Promise<SyncState | null> {
   const row = await db.query.fields.findFirst({
     where: and(eq(schema.fields.cid, cid), eq(schema.fields.name, 'wechat_publisher_draft_media_id')),
   }).catch(() => null);
@@ -480,21 +588,47 @@ async function loadLegacySyncState(db: Database, cid: number): Promise<SyncState
 }
 
 async function loadSyncState(db: Database, cid: number): Promise<SyncState | null> {
-  const state = parseSyncState(await getOption(db, syncStateOptionName(cid)));
-  if (state) return state;
+  const fieldRow = await db.query.fields.findFirst({
+    where: and(eq(schema.fields.cid, cid), eq(schema.fields.name, WECHAT_SYNC_STATE_FIELD_NAME)),
+  }).catch(() => null);
+  const fieldState = parseSyncState(fieldRow?.str_value);
+  if (fieldState) return fieldState;
 
-  const legacyState = await loadLegacySyncState(db, cid);
-  if (legacyState) {
-    await saveSyncState(db, cid, legacyState.mediaId);
+  // Transparent migration from previous typecho_options storage.
+  const legacyOptionState = parseSyncState(await getOption(db, legacySyncStateOptionName(cid)).catch(() => null));
+  if (legacyOptionState) {
+    await saveSyncState(db, cid, legacyOptionState.mediaId);
+    return legacyOptionState;
   }
-  return legacyState;
+
+  const legacyFieldState = await loadLegacyFieldSyncState(db, cid);
+  if (legacyFieldState) {
+    await saveSyncState(db, cid, legacyFieldState.mediaId);
+  }
+  return legacyFieldState;
 }
 
 async function saveSyncState(db: Database, cid: number, mediaId: string): Promise<void> {
-  await setOption(db, syncStateOptionName(cid), JSON.stringify({
+  const serialized = JSON.stringify({
     mediaId,
     updatedAt: Math.floor(Date.now() / 1000),
-  }));
+  });
+  await db.insert(schema.fields).values({
+    cid,
+    name: WECHAT_SYNC_STATE_FIELD_NAME,
+    type: 'str',
+    str_value: serialized,
+    int_value: 0,
+    float_value: 0,
+  }).onConflictDoUpdate({
+    target: [schema.fields.cid, schema.fields.name],
+    set: {
+      type: 'str',
+      str_value: serialized,
+      int_value: 0,
+      float_value: 0,
+    },
+  });
 }
 
 async function addDraft(accessToken: string, article: WeChatArticle, i18n?: I18n): Promise<string> {
@@ -578,8 +712,8 @@ async function syncPostToWeChat(
   }
 
   const siteUrl = typeof options?.siteUrl === 'string' ? options.siteUrl : '';
-  let html = renderWeChatHtml(post.text || '');
-  const imageUrls = extractImageUrls(html);
+  const initialHtml = renderWeChatHtml(post.text || '');
+  const imageUrls = extractImageUrls(initialHtml);
   if (imageUrls.length > MAX_WECHAT_BODY_IMAGES) {
     throw new Error(translate(
       i18n,
@@ -588,7 +722,6 @@ async function syncPostToWeChat(
       { limit: MAX_WECHAT_BODY_IMAGES },
     ));
   }
-  const imageBudget: WeChatImageBudget = { usedBytes: 0 };
   const coverSource = imageUrls[0]
     || await loadAttachmentCover(db, cid)
     || config.defaultCoverUrl;
@@ -596,15 +729,6 @@ async function syncPostToWeChat(
     throw new Error(translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.coverRequired', '微信公众号草稿需要封面图，请在正文添加图片或配置默认封面图片 URL'));
   }
 
-  const accessToken = await getAccessTokenCached(config, i18n);
-  const uploadResults = await mapWithConcurrency(imageUrls, WECHAT_IMAGE_UPLOAD_CONCURRENCY, async src => {
-    const uploadedUrl = await uploadArticleImage(accessToken, src, siteUrl, imageBudget, i18n);
-    return [src, uploadedUrl] as const;
-  });
-  const replacements = new Map<string, string>(uploadResults);
-  html = replaceImageUrls(html, replacements);
-
-  const coverMediaId = await uploadCoverImage(accessToken, coverSource, siteUrl, imageBudget, i18n);
   const authorName = config.author
     || await loadAuthorName(db, post.authorId)
     || user?.screenName
@@ -614,46 +738,67 @@ async function syncPostToWeChat(
     ? buildPermalink(post, siteUrl, permalinkPattern, options?.pagePattern as string | undefined,
         typeof options?.timezone === 'string' ? options.timezone as TimezoneSetting : undefined)
     : '';
-
-  const article: WeChatArticle = {
-    title: (post.title || translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.untitled', '无标题')).slice(0, 64),
-    author: authorName.slice(0, 8),
-    digest: plainDigest(html),
-    content: html,
-    content_source_url: sourceUrl,
-    thumb_media_id: coverMediaId,
-    need_open_comment: config.needOpenComment === '1' ? 1 : 0,
-    only_fans_can_comment: config.onlyFansCanComment === '1' ? 1 : 0,
-  };
-
   const existingState = await loadSyncState(db, cid);
-  let mediaId = existingState?.mediaId || '';
-  let mode: 'created' | 'updated' = 'created';
-  if (mediaId) {
-    try {
-      await updateDraft(accessToken, mediaId, article, i18n);
-      mode = 'updated';
-    } catch (error) {
-      if (!isStaleDraftError(error)) throw error;
-      mediaId = '';
-    }
-  }
-  if (!mediaId) {
-    mediaId = await addDraft(accessToken, article, i18n);
-    mode = 'created';
-  }
 
-  await saveSyncState(db, cid, mediaId);
-  return {
-    handled: true,
-    success: true,
-    mediaId,
-    mode,
-    uploadedImages: imageUrls.length,
+  const runWithToken = async (accessToken: string): Promise<PluginActionResult> => {
+    const imageBudget: WeChatImageBudget = { usedBytes: 0 };
+    const uploadResults = await mapWithConcurrency(imageUrls, WECHAT_IMAGE_UPLOAD_CONCURRENCY, async src => {
+      const uploadedUrl = await uploadArticleImage(accessToken, src, siteUrl, imageBudget, i18n);
+      return [src, uploadedUrl] as const;
+    });
+    const replacements = new Map<string, string>(uploadResults);
+    const html = replaceImageUrls(initialHtml, replacements);
+
+    const coverMediaId = await uploadCoverImage(accessToken, coverSource, siteUrl, imageBudget, i18n);
+    const article: WeChatArticle = {
+      title: (post.title || translate(i18n, 'plugin.typecho-plugin-wechat-publisher.message.untitled', '无标题')).slice(0, 64),
+      author: authorName.slice(0, 8),
+      digest: plainDigest(html),
+      content: html,
+      content_source_url: sourceUrl,
+      thumb_media_id: coverMediaId,
+      need_open_comment: config.needOpenComment === '1' ? 1 : 0,
+      only_fans_can_comment: config.onlyFansCanComment === '1' ? 1 : 0,
+    };
+
+    let mediaId = existingState?.mediaId || '';
+    let mode: 'created' | 'updated' = 'created';
+    if (mediaId) {
+      try {
+        await updateDraft(accessToken, mediaId, article, i18n);
+        mode = 'updated';
+      } catch (error) {
+        if (!isStaleDraftError(error)) throw error;
+        mediaId = '';
+      }
+    }
+    if (!mediaId) {
+      mediaId = await addDraft(accessToken, article, i18n);
+      mode = 'created';
+    }
+
+    await saveSyncState(db, cid, mediaId);
+    return {
+      handled: true,
+      success: true,
+      mediaId,
+      mode,
+      uploadedImages: imageUrls.length,
+    };
   };
+
+  let accessToken = await getAccessTokenCached(config, i18n);
+  try {
+    return await runWithToken(accessToken);
+  } catch (error) {
+    if (!isInvalidAccessTokenError(error)) throw error;
+    invalidateAccessToken(config);
+    accessToken = await getAccessTokenCached(config, i18n, true);
+    return await runWithToken(accessToken);
+  }
 }
 
-const inFlightSyncs = new Map<number, Promise<PluginActionResult>>();
+const inFlightSyncs = new Map<string, Promise<PluginActionResult>>();
 
 function syncPostToWeChatOncePerCid(
   db: Database | undefined,
@@ -666,13 +811,18 @@ function syncPostToWeChatOncePerCid(
   if (!Number.isInteger(cid) || cid <= 0) {
     return syncPostToWeChat(db, options, payload, user, i18n);
   }
-  const current = inFlightSyncs.get(cid);
+  // Scope coalescing by authorization tier / user ID so an unauthorized caller
+  // can never latch onto an in-flight sync initiated by an authorized user.
+  const scopeKey = hasPermission(user?.group || 'visitor', 'editor')
+    ? `${cid}:editor`
+    : `${cid}:user:${user?.uid ?? 0}`;
+  const current = inFlightSyncs.get(scopeKey);
   if (current) return current;
 
   const pending = syncPostToWeChat(db, options, payload, user, i18n);
-  inFlightSyncs.set(cid, pending);
+  inFlightSyncs.set(scopeKey, pending);
   const cleanup = (): void => {
-    if (inFlightSyncs.get(cid) === pending) inFlightSyncs.delete(cid);
+    if (inFlightSyncs.get(scopeKey) === pending) inFlightSyncs.delete(scopeKey);
   };
   void pending.then(cleanup, cleanup);
   return pending;
@@ -748,8 +898,15 @@ function adminFooterHtml(i18n?: I18n): string {
     var box = document.createElement('div');
     var isError = type === 'error';
     box.className = 'typecho-wechat-notice typecho-option-tabs notice typecho-dismissible admin-notice ' + (isError ? 'notice-error admin-notice--error' : 'notice-success admin-notice--success');
-    box.innerHTML = '<p></p><button type="button" class="typecho-notice-close" aria-label="' + messages.close + '">&times;</button>';
-    box.querySelector('p').textContent = message;
+    var p = document.createElement('p');
+    p.textContent = message;
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'typecho-notice-close';
+    closeBtn.setAttribute('aria-label', messages.close);
+    closeBtn.textContent = '\u00d7';
+    box.appendChild(p);
+    box.appendChild(closeBtn);
     var main = document.querySelector('.typecho-page-main');
     if (main) main.insertBefore(box, main.firstChild);
   }
@@ -808,7 +965,8 @@ export default function init({ addHook, pluginId, registerTranslations }: Plugin
   registerTranslations?.('en', en);
   registerTranslations?.('zh-CN', zhCN);
 
-  addHook('admin:managePosts:titleActions', pluginId, (html: string, extra?: { post?: ManagePostTitleActionPost; options?: Record<string, unknown>; i18n?: I18n }) => {
+  addHook('admin:managePosts:titleActions', pluginId, (html: string, extra?: { post?: ManagePostTitleActionPost; options?: Record<string, unknown>; user?: { group?: string | null }; i18n?: I18n }) => {
+    if (extra?.user && !hasPermission(extra.user.group || 'visitor', 'editor')) return html;
     const post = extra?.post;
     if (!canRenderSyncTitleAction(post, extra?.options)) return html;
     return html + titleActionButton(post.cid, extra?.i18n);
@@ -825,12 +983,14 @@ export default function init({ addHook, pluginId, registerTranslations }: Plugin
     (result: { success: boolean; settings?: Record<string, unknown>; error?: string }, extra?: { pluginId?: string; settings?: Record<string, unknown>; i18n?: I18n }) => {
       if (extra?.pluginId !== pluginId) return result;
       try {
-        return { success: true, settings: normalizeConfig(extra.settings || {}, extra.i18n) };
+        const normalized = normalizeConfig(extra.settings || {}, extra.i18n);
+        tokenCache.clear();
+        return { success: true, settings: normalized };
       } catch (error) {
         return {
           success: false,
           error: error instanceof Error
-            ? error.message
+            ? sanitizeSecretError(error.message)
             : translate(extra?.i18n, 'plugin.typecho-plugin-wechat-publisher.message.configValidationFailed', '微信公众号配置校验失败'),
         };
       }
@@ -864,7 +1024,7 @@ export default function init({ addHook, pluginId, registerTranslations }: Plugin
           handled: true,
           success: false,
           error: error instanceof Error
-            ? error.message
+            ? sanitizeSecretError(error.message)
             : translate(extra?.i18n, 'plugin.typecho-plugin-wechat-publisher.message.syncFailed', '同步微信公众号失败'),
         };
       }

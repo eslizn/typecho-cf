@@ -143,4 +143,27 @@ describe('queue observability', () => {
 
     expect(snapshot.api).toEqual({ configured: true, available: false });
   });
+
+  it('aborts pagination once the overall observability time budget is exhausted', async () => {
+    let clock = 1_000;
+    const fetch = vi.fn(async () => {
+      // Simulate each paginated request consuming 5s of wall time.
+      clock += 5_000;
+      return jsonResponse({
+        success: true,
+        result: [{ queue_id: 'other', queue_name: 'other-queue' }],
+        result_info: { total_pages: 10 },
+      });
+    });
+
+    const snapshot = await getQueueDashboardSnapshot({
+      accountId: 'account-id',
+      apiToken: 'token',
+    }, { fetch, now: () => clock });
+
+    // Budget is 8s: page 1 starts at 0ms elapsed, page 2 starts at 5s elapsed,
+    // page 3 sees 10s elapsed (> 8s) and aborts before issuing fetch #3.
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(snapshot.api).toEqual({ configured: true, available: false });
+  });
 });

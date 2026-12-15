@@ -92,6 +92,7 @@ function retryDelay(attempt: number, requested?: unknown): number {
 
 function safeText(value: string): string {
   return value
+    .replace(/((?:authorization)\s*[:=]\s*(?:(?:bearer|basic|digest|token)\s+)?)[^\s,;]+/gi, '$1[redacted]')
     .replace(/((?:password|passphrase|secret|token|cookie|authorization|csrf|payload|headers?|credential|bearer|auth[_-]?code|(?:api|access|private|signing|encryption|client)[_-]?key|(?<![a-z0-9])key)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
     .slice(0, MAX_LOG_TEXT_LENGTH);
 }
@@ -298,18 +299,15 @@ class InFlightScheduler {
   }
 
   private pump(): void {
-    // A timed-out handler cannot be forcefully stopped. If it still occupies
-    // this task's configured capacity, retry queued deliveries immediately
-    // instead of leaving the Queue batch waiting forever or starting an
-    // overlapping handler in this isolate.
+    // A timed-out handler cannot be forcefully stopped. If late handlers alone
+    // saturate this task's configured capacity or the isolate's global cap,
+    // retry queued deliveries immediately instead of waiting forever. When
+    // healthy handlers are still running, wait for them to release slots.
     for (let index = this.pending.length - 1; index >= 0; index -= 1) {
       const item = this.pending[index];
       if (
-        (
-          (this.runningByTask.get(item.taskIdentity) ?? 0) >= item.taskConcurrency
-          && (this.lateHandlersByTask.get(item.taskIdentity) ?? 0) > 0
-        )
-        || (this.running + this.lateHandlers >= TASK_GLOBAL_MAX_IN_FLIGHT && this.lateHandlers > 0)
+        (this.lateHandlersByTask.get(item.taskIdentity) ?? 0) >= item.taskConcurrency
+        || this.lateHandlers >= TASK_GLOBAL_MAX_IN_FLIGHT
       ) {
         this.pending.splice(index, 1);
         void Promise.resolve()
@@ -379,6 +377,29 @@ class InFlightScheduler {
 // handler reservations must outlive a single delivered batch.
 const isolateScheduler = new InFlightScheduler();
 
+function hasFailedDependency(
+  pluginId: string,
+  diagnostics: TaskDispatchRuntime['activationDiagnostics'],
+  initFailures: TaskDispatchRuntime['initFailures'],
+): boolean {
+  const visited = new Set<string>([pluginId]);
+  const queue: string[] = [pluginId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const issue of diagnostics) {
+      if (issue.pluginId !== current || !issue.dependencyId) continue;
+      if (Object.prototype.hasOwnProperty.call(initFailures, issue.dependencyId)) {
+        return true;
+      }
+      if (!visited.has(issue.dependencyId)) {
+        visited.add(issue.dependencyId);
+        queue.push(issue.dependencyId);
+      }
+    }
+  }
+  return false;
+}
+
 async function processMessage(
   message: TaskMessageLike,
   runtime: TaskDispatchRuntime,
@@ -407,13 +428,14 @@ async function processMessage(
   }
 
   if (envelope.pluginId !== CORE_TASK_OWNER_ID && !runtime.activatedPlugins.has(envelope.pluginId)) {
-    // A consumer whose required provider failed init is removed from the
-    // active set too, but that is transient — retry so the task survives the
-    // provider's retry budget instead of being silently acked and lost.
-    const blockedByFailedDependency = runtime.activationDiagnostics.some(issue =>
-      issue.pluginId === envelope.pluginId
-      && !!issue.dependencyId
-      && Object.prototype.hasOwnProperty.call(runtime.initFailures, issue.dependencyId));
+    // A consumer whose required provider failed init (directly or transitively)
+    // is removed from the active set too, but that is transient — retry so the
+    // task survives the provider's retry budget instead of being silently acked.
+    const blockedByFailedDependency = hasFailedDependency(
+      envelope.pluginId,
+      runtime.activationDiagnostics,
+      runtime.initFailures,
+    );
     if (blockedByFailedDependency) {
       structuredTaskLog('task.retry_dependency_init_failure', envelope, attempt);
       await finalizer.retry(retryDelay(attempt));

@@ -84,4 +84,12 @@ describe('generateCreateSQL', () => {
       }
     }
   });
+
+  it('emits NOT NULL on TEXT PRIMARY KEY columns to match Drizzle migrations', () => {
+    const stmts = generateCreateSQL();
+    const loginFailures = stmts.find(s => s.includes('`typecho_login_failures`')) ?? '';
+    const passwordReset = stmts.find(s => s.includes('`typecho_password_reset_requests`')) ?? '';
+    expect(loginFailures).toMatch(/`ip`\s+text\s+PRIMARY KEY\s+NOT NULL/i);
+    expect(passwordReset).toMatch(/`email`\s+text\s+PRIMARY KEY\s+NOT NULL/i);
+  });
 });

@@ -6,5 +6,9 @@
   "plugin.typecho-plugin-queue.config.accountId.label": "Cloudflare account ID",
   "plugin.typecho-plugin-queue.config.accountId.description": "Optional. Enables account-level queue configuration and metrics.",
   "plugin.typecho-plugin-queue.config.apiToken.label": "Cloudflare API token",
-  "plugin.typecho-plugin-queue.config.apiToken.description": "Optional. Use a token with only the Queues Read permission. Stored in the site database."
+  "plugin.typecho-plugin-queue.config.apiToken.description": "Optional. Use a token with only the Queues Read permission. Stored in the site database.",
+  "plugin.typecho-plugin-queue.error.invalidQueueName": "Queue name must be 1-255 characters without whitespace or control characters.",
+  "plugin.typecho-plugin-queue.error.invalidAccountId": "Cloudflare account ID must be 1-64 characters using letters, digits, underscore, or hyphen.",
+  "plugin.typecho-plugin-queue.error.invalidApiToken": "Cloudflare API token must be at most 512 characters without whitespace or control characters.",
+  "plugin.typecho-plugin-queue.error.incompleteApiCredentials": "Provide both Cloudflare account ID and API token together, or leave both empty."
 }

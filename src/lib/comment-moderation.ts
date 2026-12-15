@@ -90,6 +90,8 @@ export async function getModeratableComment(
  * Missing comments retain the legacy "skip" behaviour, while any forbidden
  * row rejects the whole selection before writes begin.
  */
+const D1_IN_CHUNK_SIZE = 80;
+
 export async function getModeratableComments(
   db: Database,
   coids: number[],
@@ -97,12 +99,17 @@ export async function getModeratableComments(
   i18n?: I18n,
 ): Promise<CommentRow[] | Response> {
   if (coids.length === 0) return [];
-  const idList = sql.join(coids.map(coid => sql`${coid}`), sql`, `);
-  const rows = await db
-    .select({ comment: schema.comments, contentAuthorId: schema.contents.authorId })
-    .from(schema.comments)
-    .leftJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
-    .where(sql`${schema.comments.coid} IN (${idList})`);
+  const rows: Array<{ comment: CommentRow; contentAuthorId: number | null }> = [];
+  for (let offset = 0; offset < coids.length; offset += D1_IN_CHUNK_SIZE) {
+    const chunk = coids.slice(offset, offset + D1_IN_CHUNK_SIZE);
+    const idList = sql.join(chunk.map(coid => sql`${coid}`), sql`, `);
+    const chunkRows = await db
+      .select({ comment: schema.comments, contentAuthorId: schema.contents.authorId })
+      .from(schema.comments)
+      .leftJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
+      .where(sql`${schema.comments.coid} IN (${idList})`);
+    rows.push(...chunkRows);
+  }
   const byId = new Map(rows.map(row => [row.comment.coid, row]));
   const isAdmin = hasPermission(user.group || 'visitor', 'administrator');
   const comments: CommentRow[] = [];
@@ -181,13 +188,14 @@ export async function deleteSpamCommentsForUser(
 ): Promise<number> {
   const isAdmin = hasPermission(user.group || 'visitor', 'administrator');
   if (isAdmin) {
-    const before = await db
-      .select({ coid: schema.comments.coid })
+    const [row] = await db
+      .select({ count: sql<number>`count(*)` })
       .from(schema.comments)
       .where(eq(schema.comments.status, 'spam'));
-    if (before.length === 0) return 0;
+    const count = Number(row?.count ?? 0);
+    if (count === 0) return 0;
     await db.delete(schema.comments).where(eq(schema.comments.status, 'spam'));
-    return before.length;
+    return count;
   }
 
   // Non-admin: clear spam attached to posts the user currently owns.
@@ -195,19 +203,20 @@ export async function deleteSpamCommentsForUser(
   // comment.ownerId. A correlated subquery keeps the statement under D1's
   // 100-bound-parameter cap regardless of how many posts the user owns.
   const ownedContent = sql`SELECT ${schema.contents.cid} FROM ${schema.contents} WHERE ${schema.contents.authorId} = ${user.uid}`;
-  const before = await db
-    .select({ coid: schema.comments.coid })
+  const [row] = await db
+    .select({ count: sql<number>`count(*)` })
     .from(schema.comments)
     .where(and(
       eq(schema.comments.status, 'spam'),
       sql`${schema.comments.cid} IN (${ownedContent})`,
     ));
-  if (before.length === 0) return 0;
+  const count = Number(row?.count ?? 0);
+  if (count === 0) return 0;
   await db.delete(schema.comments).where(and(
     eq(schema.comments.status, 'spam'),
     sql`${schema.comments.cid} IN (${ownedContent})`,
   ));
-  return before.length;
+  return count;
 }
 
 export async function purgeCommentModerationCache(

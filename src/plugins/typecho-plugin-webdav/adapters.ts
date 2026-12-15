@@ -504,7 +504,9 @@ export async function tianyiResolvePath(mount: StorageMount, targetPath: string)
 
     if (currentId === (mount.rootDir || '-11') && TIANYI_ROOT_FOLDERS[target]) {
       const specialId = TIANYI_ROOT_FOLDERS[target];
-      return { id: specialId, isFolder: true, name: target };
+      if (isLast) return { id: specialId, isFolder: true, name: target };
+      currentId = specialId;
+      continue;
     }
 
     const cacheKey = `${currentId}::${target}`;
@@ -620,7 +622,7 @@ function toHex(bytes: Uint8Array): string {
 
 export function canonicalQuery(params: Record<string, string>): string {
   return Object.entries(params)
-    .sort(([a], [b]) => a.localeCompare(b))
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([key, value]) => `${encodePathSegment(key)}=${encodePathSegment(value)}`)
     .join('&');
 }
@@ -707,7 +709,7 @@ export async function s3Fetch(
   body?: BodyInit | null,
 ): Promise<Response> {
   const signed = await signS3Headers(mount, method, key, query, headers);
-  return fetchWithTimeout(signed.url, { method, headers: signed.headers, body });
+  return fetchWithTimeout(signed.url, { method, headers: signed.headers, body, redirect: 'manual' });
 }
 
 /**
@@ -725,7 +727,10 @@ async function s3CopyObject(
 ): Promise<Response | null> {
   const copySource = `/${encodePathSegment(mount.bucket)}/${encodeKeyPath(pk(mount, srcK))}`;
   const response = await s3Fetch(mount, 'PUT', pk(mount, destK), {}, { 'x-amz-copy-source': copySource });
-  if (!response.ok) return new Response(`Storage copy failed (${response.status})`, { status: 502 });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return new Response(`Storage copy failed (${response.status})`, { status: 502 });
+  }
   const body = await response.text();
   if (/<Error[\s>]/i.test(body)) return new Response('Storage copy failed', { status: 502 });
   return null;
@@ -783,6 +788,8 @@ function decodeXml(value: string): string {
     .replace(/&amp;/g, '&');
 }
 
+const S3_LIST_MAX_PAGES = 50;
+
 export async function listObjects(mount: StorageMount, prefix: string, workerEnv?: Record<string, unknown>, limit = 0, offset = 0): Promise<S3ListResult> {
   if (mount.provider === 'r2') {
     return listR2Objects(mount, prefix, workerEnv);
@@ -796,26 +803,44 @@ export async function listObjects(mount: StorageMount, prefix: string, workerEnv
     return tianyiListFiles(mount, resolved.id, limit, offset);
   }
 
-  const response = await s3Fetch(mount, 'GET', '', {
-    'delimiter': '/', 'list-type': '2', 'max-keys': '1000', 'prefix': prefix,
-  });
-  if (!response.ok) {
-    throw new Error(`List storage failed (${response.status})`);
-  }
+  const prefixes: string[] = [];
+  const objects: S3Object[] = [];
+  let continuationToken: string | undefined;
+  for (let page = 0; page < S3_LIST_MAX_PAGES; page++) {
+    const query: Record<string, string> = {
+      'delimiter': '/', 'list-type': '2', 'max-keys': '1000', 'prefix': prefix,
+    };
+    if (continuationToken) query['continuation-token'] = continuationToken;
+    const response = await s3Fetch(mount, 'GET', '', query);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`List storage failed (${response.status})`);
+    }
 
-  const xml = await response.text();
-  const prefixes = Array.from(xml.matchAll(/<CommonPrefixes>[\s\S]*?<Prefix>([\s\S]*?)<\/Prefix>[\s\S]*?<\/CommonPrefixes>/g))
-    .map(match => decodeXml(match[1] || ''));
-  const objects = Array.from(xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g))
-    .map((match): S3Object => {
-      const block = match[1] || '';
-      return {
-        key: decodeXml(block.match(/<Key>([\s\S]*?)<\/Key>/)?.[1] || ''),
-        size: Number(block.match(/<Size>([\s\S]*?)<\/Size>/)?.[1] || 0),
-        etag: decodeXml(block.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1] || ''),
-        lastModified: decodeXml(block.match(/<LastModified>([\s\S]*?)<\/LastModified>/)?.[1] || ''),
-      };
-    });
+    const xml = await response.text();
+    prefixes.push(
+      ...Array.from(xml.matchAll(/<CommonPrefixes>[\s\S]*?<Prefix>([\s\S]*?)<\/Prefix>[\s\S]*?<\/CommonPrefixes>/g))
+        .map(match => decodeXml(match[1] || '')),
+    );
+    objects.push(
+      ...Array.from(xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g))
+        .map((match): S3Object => {
+          const block = match[1] || '';
+          return {
+            key: decodeXml(block.match(/<Key>([\s\S]*?)<\/Key>/)?.[1] || ''),
+            size: Number(block.match(/<Size>([\s\S]*?)<\/Size>/)?.[1] || 0),
+            etag: decodeXml(block.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1] || ''),
+            lastModified: decodeXml(block.match(/<LastModified>([\s\S]*?)<\/LastModified>/)?.[1] || ''),
+          };
+        }),
+    );
+
+    const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+    const nextTokenMatch = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
+    const nextToken = nextTokenMatch ? decodeXml(nextTokenMatch[1] || '').trim() : '';
+    if (!isTruncated || !nextToken || nextToken === continuationToken) break;
+    continuationToken = nextToken;
+  }
 
   return { prefixes, objects };
 }
@@ -895,19 +920,30 @@ function createR2Ops(mount: StorageMount): StorageOps {
   return {
     async read(k, method, workerEnv) {
       const bucket = getR2Bucket(mount, workerEnv);
-      const object = await bucket.get(pk(mount, k));
+      const fullKey = pk(mount, k);
+      if (method === 'HEAD') {
+        const meta = await bucket.head(fullKey);
+        if (!meta) return new Response('Not Found', { status: 404 });
+        const headers = new Headers();
+        if (meta.size != null) headers.set('Content-Length', String(meta.size));
+        if (meta.httpEtag || meta.etag) headers.set('ETag', meta.httpEtag || meta.etag || '');
+        if (meta.uploaded) headers.set('Last-Modified', meta.uploaded.toUTCString());
+        if (meta.httpMetadata?.contentType) headers.set('Content-Type', meta.httpMetadata.contentType);
+        return new Response(null, { status: 200, headers });
+      }
+      const object = await bucket.get(fullKey);
       if (!object) return new Response('Not Found', { status: 404 });
       const headers = new Headers();
       if (object.size != null) headers.set('Content-Length', String(object.size));
       if (object.httpEtag || object.etag) headers.set('ETag', object.httpEtag || object.etag || '');
       if (object.uploaded) headers.set('Last-Modified', object.uploaded.toUTCString());
       if (object.httpMetadata?.contentType) headers.set('Content-Type', object.httpMetadata.contentType);
-      return new Response(method === 'HEAD' ? null : object.body, { status: 200, headers });
+      return new Response(object.body, { status: 200, headers });
     },
 
     async write(k, body, contentType, workerEnv) {
       const bucket = getR2Bucket(mount, workerEnv);
-      await bucket.put(pk(mount, k), (body ?? '') as string | ReadableStream | ArrayBuffer | Blob, {
+      await bucket.put(pk(mount, k), (body ?? '') as string | ReadableStream | ArrayBuffer | ArrayBufferView | Blob, {
         httpMetadata: contentType ? { contentType } : undefined,
       });
       return new Response(null, { status: 201 });
@@ -939,13 +975,16 @@ function createR2Ops(mount: StorageMount): StorageOps {
     },
 
     async move(srcK, destK, workerEnv) {
+      const srcFull = pk(mount, srcK);
+      const destFull = pk(mount, destK);
+      if (srcFull === destFull) return new Response(null, { status: 204 });
       const bucket = getR2Bucket(mount, workerEnv);
-      const sourceObject = await bucket.get(pk(mount, srcK));
+      const sourceObject = await bucket.get(srcFull);
       if (!sourceObject) return new Response('Not Found', { status: 404 });
-      await bucket.put(pk(mount, destK), sourceObject.body, {
+      await bucket.put(destFull, sourceObject.body, {
         httpMetadata: sourceObject.httpMetadata,
       });
-      await bucket.delete(pk(mount, srcK));
+      await bucket.delete(srcFull);
       return new Response(null, { status: 201 });
     },
 
@@ -979,6 +1018,7 @@ function createS3Ops(mount: StorageMount): StorageOps {
     async read(k, method, _workerEnv) {
       const response = await s3Fetch(mount, method, pk(mount, k));
       if (response.status === 404 || response.status === 403) {
+        await response.body?.cancel().catch(() => {});
         return new Response('Not Found', { status: 404 });
       }
       return response;
@@ -988,20 +1028,32 @@ function createS3Ops(mount: StorageMount): StorageOps {
       const headers: Record<string, string> = {};
       if (contentType) headers['content-type'] = contentType;
       const response = await s3Fetch(mount, 'PUT', pk(mount, k), {}, headers, body);
-      if (!response.ok) return new Response(`Storage write failed (${response.status})`, { status: 502 });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return new Response(`Storage write failed (${response.status})`, { status: 502 });
+      }
+      await response.body?.cancel().catch(() => {});
       return new Response(null, { status: 201 });
     },
 
     async mkdir(k, _workerEnv) {
       const dirKey = k.endsWith('/') ? pk(mount, k) : `${pk(mount, k)}/`;
       const response = await s3Fetch(mount, 'PUT', dirKey, {}, { 'content-type': 'application/x-directory' }, '');
-      if (!response.ok) return new Response(`Storage write failed (${response.status})`, { status: 502 });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return new Response(`Storage write failed (${response.status})`, { status: 502 });
+      }
+      await response.body?.cancel().catch(() => {});
       return new Response(null, { status: 201 });
     },
 
     async delete(k, _workerEnv) {
       const response = await s3Fetch(mount, 'DELETE', pk(mount, k));
-      if (!response.ok && response.status !== 404) return new Response(`Storage delete failed (${response.status})`, { status: 502 });
+      if (!response.ok && response.status !== 404) {
+        await response.body?.cancel().catch(() => {});
+        return new Response(`Storage delete failed (${response.status})`, { status: 502 });
+      }
+      await response.body?.cancel().catch(() => {});
       return new Response(null, { status: 204 });
     },
 
@@ -1011,12 +1063,15 @@ function createS3Ops(mount: StorageMount): StorageOps {
     },
 
     async move(srcK, destK, _workerEnv) {
+      if (pk(mount, srcK) === pk(mount, destK)) return new Response(null, { status: 204 });
       const failure = await s3CopyObject(mount, srcK, destK);
       if (failure) return failure;
       const deleteResponse = await s3Fetch(mount, 'DELETE', pk(mount, srcK));
       if (!deleteResponse.ok && deleteResponse.status !== 404) {
+        await deleteResponse.body?.cancel().catch(() => {});
         return new Response(`Storage move cleanup failed (${deleteResponse.status})`, { status: 502 });
       }
+      await deleteResponse.body?.cancel().catch(() => {});
       return new Response(null, { status: 201 });
     },
 

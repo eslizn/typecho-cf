@@ -129,3 +129,51 @@ describe('mergeLegacyMetas', () => {
     expect(result.options[0].value).toBe('2');
   });
 });
+
+describe('migrate helpers security & conversion', () => {
+  it('rejects SQL-injection table prefixes and accepts valid identifier prefixes', async () => {
+    const { validateTablePrefix } = await import('../../scripts/migrate');
+    expect(validateTablePrefix('typecho_')).toBe('typecho_');
+    expect(validateTablePrefix('blog2_')).toBe('blog2_');
+    expect(() => validateTablePrefix('typecho_; DROP TABLE users--')).toThrow();
+    expect(() => validateTablePrefix('a"b')).toThrow();
+  });
+
+  it('preserves existing $PBKDF2$ hashes instead of wrapping them as $LEGACY$', async () => {
+    const { convertPasswordHash } = await import('../../scripts/migrate');
+    const pbkdf2 = '$PBKDF2$100000$abcd$' + '0'.repeat(64);
+    expect(convertPasswordHash(pbkdf2)).toBe(pbkdf2);
+    expect(convertPasswordHash('$P$Babcdef')).toBe('$PHPASS$$P$Babcdef');
+  });
+
+  it('converts PHP serialized attachments with numeric size and mime over file extension', async () => {
+    const { rewriteAttachmentText } = await import('../../scripts/migrate');
+    const phpSerialized =
+      'a:5:{s:4:"name";s:9:"photo.jpg";s:4:"path";s:28:"/usr/uploads/2024/03/a.jpg";s:4:"size";i:12345;s:4:"type";s:3:"jpg";s:4:"mime";s:10:"image/jpeg";}';
+    const parsed = JSON.parse(rewriteAttachmentText(phpSerialized, 'https://blog.example/')!);
+    expect(parsed).toEqual({
+      name: 'photo.jpg',
+      path: 'usr/uploads/2024/03/a.jpg',
+      size: 12345,
+      type: 'image/jpeg',
+      url: 'https://blog.example/usr/uploads/2024/03/a.jpg',
+    });
+  });
+});
+
+describe('reset-password helpers', () => {
+  it('passes SQL directly in argv with --json and rotates authCode', async () => {
+    const { buildD1ExecuteArgs, buildResetPasswordUpdateSql, hashPassword } = await import('../../scripts/reset-password');
+    const hash = hashPassword('StrongPass123!');
+    const sql = buildResetPasswordUpdateSql("o'admin", hash, 'rotated-auth-code');
+    expect(sql).toContain(`password = '${hash}'`);
+    expect(sql).toContain("authCode = 'rotated-auth-code'");
+    expect(sql).toContain("name = 'o''admin'");
+
+    const args = buildD1ExecuteArgs(sql, 'typecho-cf-db', true);
+    expect(args).toContain('--remote');
+    expect(args).toContain('--json');
+    expect(args[args.length - 2]).toBe('--command');
+    expect(args[args.length - 1]).toBe(sql);
+  });
+});

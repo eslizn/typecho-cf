@@ -41,8 +41,8 @@ interface RequireAdminActionOptions {
  * `<form enctype=text/plain>`-style cross-site POSTs are rejected even
  * if the attacker somehow guesses a CSRF token.
  *
- * If siteUrl is not yet configured (fresh install / test fixtures), we
- * fall back to permissive — there is no trust anchor to compare against.
+ * When siteUrl is empty, the request URL's own origin is used as the
+ * trust anchor (missing Origin/Referer is still rejected).
  */
 export function isSameOriginRequest(request: Request, siteUrl: string): boolean {
   if (!siteUrl) {
@@ -113,7 +113,7 @@ export async function requireAdminAction(
     if (!isSameOriginRequest(request, options.siteUrl || '')) {
       return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, errorI18n);
     }
-    const csrfError = await requireAdminCSRF(request, options.secret as string, auth.user.authCode!, auth.uid, errorI18n);
+    const csrfError = await requireAdminCSRF(request, options.secret as string, auth.user.authCode!, auth.uid, errorI18n, maxBodyBytes);
     if (csrfError) return csrfError;
   }
 

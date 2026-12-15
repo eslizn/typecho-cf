@@ -85,4 +85,24 @@ describe('POST /api/admin/comment', () => {
     const saved = await db.query.comments.findFirst({ where: eq(schema.comments.coid, comment.coid) });
     expect(saved).toMatchObject({ cid: comment.cid, ownerId: comment.ownerId, status: 'approved', author: 'Filtered' });
   });
+
+  it('rejects javascript: author URLs and honors _rejected from comment:beforeSave', async () => {
+    const comment = await seedComment();
+    const admin = await db.query.users.findFirst();
+    const cookie = await makeAuthCookie(db, admin!.uid, authCode, secret);
+
+    const badUrlRes = await POST({
+      request: await request({ coid: String(comment.coid), author: 'Alice', url: 'javascript:alert(1)', text: 'ok' }, cookie),
+      url: new URL('https://example.com/api/admin/comment'),
+    } as any);
+    expect(badUrlRes.status).toBe(400);
+
+    filter.mockImplementationOnce(async (_ctx: any, _point: string, value: any) => ({ ...value, _rejected: 'Blocked by filter' }));
+    const rejectedRes = await POST({
+      request: await request({ coid: String(comment.coid), author: 'Alice', url: 'https://ok.example', text: 'spam' }, cookie),
+      url: new URL('https://example.com/api/admin/comment'),
+    } as any);
+    expect(rejectedRes.status).toBe(403);
+    expect(await rejectedRes.text()).toContain('Blocked by filter');
+  });
 });

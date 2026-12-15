@@ -83,7 +83,7 @@ const isIndex = currentPath === '/';
                   </li>
                   <li>
                     {t('theme.meta.time', {}, 'Date:')} <time datetime={new Date((post.created) * 1000).toISOString()} itemprop="datePublished">
-                      {formatDate(post.created, 'Y-m-d', options.timezone, i18n.locale)}
+                      {formatDate(post.created, options.postDateFormat || 'Y-m-d', options.timezone, i18n.locale)}
                     </time>
                   </li>
                   {post.categories.length > 0 && (

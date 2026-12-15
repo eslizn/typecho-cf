@@ -858,4 +858,94 @@ describe('POST /api/admin/content', () => {
     expect(mockDoHook.mock.calls.map((call: any[]) => call[1])).toEqual(['post:beforeDelete']);
     batchSpy.mockRestore();
   });
+
+  it('rejects purely numeric slugs for standalone pages and defaults blank page slugs to page-<cid>', async () => {
+    const cookie = await makeAuthCookie(testDb, 1, TEST_AUTH_CODE, TEST_SECRET);
+
+    // Numeric-only page slug is rejected on create
+    const badCreateReq = await makeContentRequest({
+      do: 'create',
+      type: 'page',
+      title: 'Numeric Page',
+      slug: '2026',
+      text: 'body',
+    }, cookie);
+    const badCreateRes = await POST({ request: badCreateReq, locals: {} } as any);
+    expect(badCreateRes.status).toBe(400);
+
+    // Blank page slug auto-generates non-numeric page-<cid>
+    const autoCreateReq = await makeContentRequest({
+      do: 'create',
+      type: 'page',
+      title: 'About',
+      slug: '',
+      text: 'about body',
+    }, cookie);
+    const autoCreateRes = await POST({ request: autoCreateReq, locals: {} } as any);
+    expect(autoCreateRes.status).toBe(302);
+    const [createdPage] = await testDb.select().from(schema.contents).where(eq(schema.contents.type, 'page'));
+    expect(createdPage?.slug).toBe(`page-${createdPage.cid}`);
+
+    // Numeric-only page slug is also rejected on update
+    const badUpdateReq = await makeContentRequest({
+      do: 'update',
+      type: 'page',
+      cid: String(createdPage.cid),
+      title: 'About Updated',
+      slug: '42',
+      text: 'about body 2',
+    }, cookie);
+    const badUpdateRes = await POST({ request: badUpdateReq, locals: {} } as any);
+    expect(badUpdateRes.status).toBe(400);
+
+    // Posts may still use numeric slugs (Typecho default convention)
+    const numericPostReq = await makeContentRequest({
+      do: 'create',
+      type: 'post',
+      title: 'Numeric Post',
+      slug: '12345',
+      text: 'post body',
+    }, cookie);
+    const numericPostRes = await POST({ request: numericPostReq, locals: {} } as any);
+    expect(numericPostRes.status).toBe(302);
+  });
+
+  it('preserves internal _plugin: fields across edits, ignores spoofed form writes, and cleans them up on delete', async () => {
+    const [post] = await testDb.insert(schema.contents).values({
+      title: 'Plugin Field Post',
+      slug: 'plugin-field-post',
+      type: 'post',
+      status: 'publish',
+      authorId: 1,
+    }).returning();
+    await testDb.insert(schema.fields).values([
+      { cid: post.cid, name: '_plugin:typecho-plugin-wechat-publisher:sync', type: 'str', str_value: '{"mediaId":"keep-me"}' },
+      { cid: post.cid, name: 'user_field', type: 'str', str_value: 'old-value' },
+    ]);
+
+    const cookie = await makeAuthCookie(testDb, 1, TEST_AUTH_CODE, TEST_SECRET);
+    const updateReq = await makeContentRequest({
+      do: 'update',
+      type: 'post',
+      cid: String(post.cid),
+      title: 'Plugin Field Post Updated',
+      slug: 'plugin-field-post',
+      text: 'updated body',
+      'fieldNames[]': '_plugin:typecho-plugin-wechat-publisher:sync',
+      'fieldTypes[_plugin:typecho-plugin-wechat-publisher:sync]': 'str',
+      'fieldValues[_plugin:typecho-plugin-wechat-publisher:sync]': '{"mediaId":"spoofed"}',
+    }, cookie);
+    const updateRes = await POST({ request: updateReq, locals: {} } as any);
+    expect(updateRes.status).toBe(302);
+
+    const fieldsAfterEdit = await testDb.select().from(schema.fields).where(eq(schema.fields.cid, post.cid));
+    expect(fieldsAfterEdit.map(f => ({ name: f.name, str_value: f.str_value }))).toEqual([
+      { name: '_plugin:typecho-plugin-wechat-publisher:sync', str_value: '{"mediaId":"keep-me"}' },
+    ]);
+
+    const deleteReq = await makeContentRequest({ do: 'delete', cid: String(post.cid) }, cookie);
+    const deleteRes = await POST({ request: deleteReq, locals: {} } as any);
+    expect(deleteRes.status).toBe(302);
+    expect(await testDb.select().from(schema.fields).where(eq(schema.fields.cid, post.cid))).toHaveLength(0);
+  });
 });

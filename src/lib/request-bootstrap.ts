@@ -2,7 +2,7 @@ import { env } from 'cloudflare:workers';
 import { getDb, getPrimaryDb } from '@/db';
 import { setRequestCoreContext, type RequestCoreContext } from '@/lib/context';
 import { ensureDatabaseReady, TablesMissingError } from '@/lib/isolate-boot';
-import { ensureSecret, loadOptions } from '@/lib/options';
+import { ensureSecret, invalidateOptionsSnapshot, loadOptions, type SiteOptions } from '@/lib/options';
 import { parsePageNumber } from '@/lib/input';
 import {
   doHook,
@@ -18,7 +18,7 @@ import { createCoreRequestI18n, createRequestI18n } from '@/lib/i18n-runtime';
 import type { I18n, ResolvedLocale } from '@/lib/i18n';
 import { createRequestCapabilityRuntime } from '@/lib/request-capability';
 import { loadPluginSecurityOptions } from '@/lib/security-options';
-import { putCacheSafely } from '@/lib/cache';
+import { peekCacheVersion, putCacheSafely, resetCacheVersionMemo } from '@/lib/cache';
 
 export interface RequestTarget {
   originalUrl: URL;
@@ -55,13 +55,21 @@ export interface ResponseFinalization {
 // (plugin route, cache hit, whitelist rejection, or the normal route). Keep
 // request:end exactly-once at the finalization boundary.
 const finalizedRequests = new WeakSet<Request>();
+const authenticatedRequests = new WeakSet<Request>();
+
+/** Mark a request as having authenticated a user so it can never be written to shared edge cache. */
+export function markRequestAuthenticated(request: Request): void {
+  authenticatedRequests.add(request);
+}
 
 /** Resolve Typecho `/page/N/` syntax without short-circuiting middleware. */
 export function resolveRequestTarget(request: Request, locals: App.Locals): RequestTarget {
   const originalUrl = new URL(request.url);
   const effectiveUrl = new URL(originalUrl);
   const originalPath = originalUrl.pathname;
-  const match = originalPath.match(/^(.*)\/page\/([^/]+)\/?$/);
+  const method = request.method.toUpperCase();
+  const isReadMethod = method === 'GET' || method === 'HEAD';
+  const match = isReadMethod ? originalPath.match(/^(.*)\/page\/(\d+)\/?$/) : null;
   let routeTarget: string | undefined;
 
   if (match) {
@@ -86,6 +94,20 @@ export interface BootstrapOptions {
   refreshPluginSecurity?: boolean;
 }
 
+function pluginSecurityOptionsDiffer(before: SiteOptions, after: SiteOptions): boolean {
+  if ((before.activatedPlugins ?? '') !== (after.activatedPlugins ?? '')) return true;
+  const beforeRec = before as Record<string, unknown>;
+  const afterRec = after as Record<string, unknown>;
+  const keys = new Set([
+    ...Object.keys(beforeRec).filter((k) => k.startsWith('plugin:')),
+    ...Object.keys(afterRec).filter((k) => k.startsWith('plugin:')),
+  ]);
+  for (const key of keys) {
+    if (beforeRec[key] !== afterRec[key]) return true;
+  }
+  return false;
+}
+
 /** Initialize the database, Site Options, and activated Hook Context once. */
 export async function bootstrapRequestCore(
   request: Request,
@@ -106,16 +128,28 @@ export async function bootstrapRequestCore(
 
   const db = getDb(d1);
   try {
-    let options = await loadOptions(db);
+    const primaryFallback = () => getPrimaryDb(d1);
+    let options = await loadOptions(db, primaryFallback);
     if (!options.installed) {
       return { ok: false, response: new Response(null, { status: 302, headers: { Location: '/install' } }) };
     }
     if (!options.secret) {
       await ensureSecret(db);
-      options = await loadOptions(db);
+      options = await loadOptions(db, primaryFallback);
     }
     if (bootstrapOptions.refreshPluginSecurity) {
-      options = await loadPluginSecurityOptions(getPrimaryDb(d1), options);
+      const primaryDb = getPrimaryDb(d1);
+      const refreshed = await loadPluginSecurityOptions(primaryDb, options);
+      if (pluginSecurityOptionsDiffer(options, refreshed)) {
+        // Another PoP updated plugin activation or config while this isolate's
+        // public memo was warm. Drop the stale public snapshot and sync the
+        // version memo from primary so subsequent public requests do not flip
+        // global activation state back and thrash activationGeneration.
+        resetCacheVersionMemo();
+        invalidateOptionsSnapshot();
+        await peekCacheVersion(primaryDb).catch(() => undefined);
+      }
+      options = refreshed;
     }
 
     // Plugins are always activated before the route, cache, and capability
@@ -175,12 +209,13 @@ export async function finalizeRequestResponse(
     { request: finalization.request, i18n: finalization.i18n },
     finalization.pluginCtx,
   );
+  const isAuthenticated = authenticatedRequests.has(finalization.request);
   const hasContentPassword = (finalization.request.method === 'GET' || finalization.request.method === 'HEAD')
     && new URL(finalization.request.url).searchParams.has('password');
-  if (finalization.autoLocale || hasContentPassword) {
+  if (finalization.autoLocale || hasContentPassword || isAuthenticated) {
     const headers = new Headers(finalized.headers);
     if (finalization.autoLocale) headers.set('Vary', mergeVary(headers.get('Vary'), ['Accept-Language']));
-    if (hasContentPassword) headers.set('Cache-Control', 'private, no-store');
+    if (hasContentPassword || isAuthenticated) headers.set('Cache-Control', 'private, no-store');
     finalized = new Response(finalized.body, {
       status: finalized.status,
       statusText: finalized.statusText,
@@ -194,9 +229,12 @@ export async function finalizeRequestResponse(
   // Cookie-setting responses may contain visitor-specific HTML. Removing
   // only Set-Cookie would still share that body with other visitors.
   const cacheControl = finalized.headers.get('Cache-Control') || '';
-  const responseIsPublic = !finalized.headers.has('Set-Cookie')
+  const varyHeader = finalized.headers.get('Vary') || '';
+  const hasWildcardVary = /(?:^|,)\s*\*\s*(?:$|,)/.test(varyHeader);
+  const responseIsPublic = !isAuthenticated
+    && !finalized.headers.has('Set-Cookie')
     && !/(?:^|,)\s*(?:private|no-store|no-cache)\b/i.test(cacheControl)
-    && finalized.headers.get('Vary')?.trim() !== '*';
+    && !hasWildcardVary;
   if (finalization.cacheKey && cacheableStatus && responseIsPublic) {
     const isNotFound = finalized.status === 404;
     const cacheHeaders = new Headers(finalized.headers);

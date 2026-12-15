@@ -680,7 +680,7 @@ function options(settings: Record<string, unknown>) {
 ### 运行
 
 ```sh
-npx vitest run src/plugins/<插件名>/index.test.ts
+pnpm exec vitest run src/plugins/<插件名>/index.test.ts
 ```
 
 ### 新插件检查清单

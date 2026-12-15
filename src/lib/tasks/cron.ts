@@ -74,9 +74,10 @@ function parseCronField(
 
     let start: number;
     let end: number;
+    const implicitMax = definition.name === 'dayOfWeek' ? 6 : definition.maximum;
     if (base === '*') {
       start = definition.minimum;
-      end = definition.maximum;
+      end = implicitMax;
     } else if (base.includes('*')) {
       throw invalidCronField(field, definition.name);
     } else if (base.includes('-')) {
@@ -92,7 +93,12 @@ function parseCronField(
     } else {
       start = parseInteger(base, field, definition.name);
       ensureInRange(start, definition.minimum, definition.maximum, field, definition.name);
-      end = slashIndex === -1 ? start : definition.maximum;
+      if (slashIndex === -1) {
+        end = start;
+      } else {
+        if (definition.name === 'dayOfWeek' && start === 7) start = 0;
+        end = implicitMax;
+      }
     }
 
     for (let value = start; value <= end; value += step) {

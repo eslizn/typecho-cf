@@ -38,8 +38,8 @@ const canNest = commentOptions.threaded && depth < maxDepth - 1;
         />
       )}
       <cite class="fn">
-        {node.url && commentOptions.showUrl ? (
-          <a href={node.url} rel="external nofollow">{node.author}</a>
+        {node.url && /^https?:\/\//i.test(node.url.trim()) && commentOptions.showUrl ? (
+          <a href={node.url.trim()} rel={commentOptions.urlNofollow ? 'external nofollow' : 'external'}>{node.author}</a>
         ) : (
           node.author
         )}

@@ -17,7 +17,7 @@ import { resolveI18nMessage } from '@/lib/i18n';
 import type { WebDavConfig } from './types';
 import {
   readPluginSettings, normalizeConfig, normalizeInteger, parseBoolean, normalizeRoutePath,
-  matchConfiguredWebDavRoute,
+  matchConfiguredWebDavRoute, resolveWebDavTarget,
 } from './config';
 import { handleWebDavRequest, createStorageAdapter } from './protocol';
 import { clearTianyiSessionCache } from './adapters';
@@ -118,7 +118,8 @@ async function handleAdminApiRequest(request: Request, config: WebDavConfig, wor
         }), { headers: jsonHeaders });
       }
 
-      const isTianyi = config.mounts.some(m => m.provider === 'tianyi' && (m.mount === '' || rawPath.startsWith(m.mount)));
+      const targetMount = resolveWebDavTarget(config, rawPath);
+      const isTianyi = targetMount?.mount.provider === 'tianyi';
       const result = await adapter.list(rawPath, workerEnv, isTianyi ? pageSize : 0, isTianyi ? offset : 0);
       const prefixes = [...result.prefixes];
       const objects: typeof result.objects = [];
@@ -222,13 +223,15 @@ async function handleAdminApiRequest(request: Request, config: WebDavConfig, wor
     if (action === 'rename') {
       const newPath = body.newPath || '';
       if (!targetPath || !newPath) return jsonResponse({ error: translate(i18n, 'plugin.typecho-plugin-webdav.api.paramsRequired', 'Required parameters are missing.') }, 400, jsonHeaders);
-      if (targetPath === newPath) return jsonResponse({ error: translate(i18n, 'plugin.typecho-plugin-webdav.api.sameName', 'The new name is the same as the old name.') }, 400, jsonHeaders);
-      const readResp = await adapter.read(targetPath, workerEnv);
-      if (!readResp.ok) return jsonResponse({ error: translate(i18n, 'plugin.typecho-plugin-webdav.api.sourceReadFailed', 'Could not read the source file.') }, 502, jsonHeaders);
-      if (!readResp.body) return jsonResponse({ error: translate(i18n, 'plugin.typecho-plugin-webdav.api.sourceReadFailed', 'Could not read the source file.') }, 500, jsonHeaders);
-      const ct = readResp.headers.get('content-type') || 'application/octet-stream';
-      await adapter.write(newPath, readResp.body, ct, workerEnv);
-      await adapter.delete(targetPath, workerEnv);
+      const srcTarget = resolveWebDavTarget(config, targetPath);
+      const destTarget = resolveWebDavTarget(config, newPath);
+      if (!srcTarget || !destTarget || !srcTarget.key || !destTarget.key) {
+        return jsonResponse({ error: translate(i18n, 'plugin.typecho-plugin-webdav.api.paramsRequired', 'Required parameters are missing.') }, 400, jsonHeaders);
+      }
+      if (srcTarget.mount.mount === destTarget.mount.mount && srcTarget.key === destTarget.key) {
+        return jsonResponse({ error: translate(i18n, 'plugin.typecho-plugin-webdav.api.sameName', 'The new name is the same as the old name.') }, 400, jsonHeaders);
+      }
+      await adapter.move(targetPath, newPath, workerEnv);
       return jsonResponse({ success: true, message: translate(i18n, 'plugin.typecho-plugin-webdav.ui.renamed', 'Renamed successfully.') }, 200, jsonHeaders);
     }
     return jsonResponse({ error: `${translate(i18n, 'plugin.typecho-plugin-webdav.api.unknownAction', 'Unknown action')}: ${action}` }, 400, jsonHeaders);
@@ -312,7 +315,7 @@ function adminPageHtml(csrf: string, pageSize: number, i18n?: I18n): string {
       <tbody id="file-list-body"><tr><td colspan="5"><h6 class="typecho-list-table-title"><span class="loading">${t('plugin.typecho-plugin-webdav.ui.loading', 'Loading…')}</span></h6></td></tr></tbody>
     </table>
   </div>
-<div id="upload-modal" class="webdav-modal"><div class="webdav-modal-dialog webdav-modal-dialog--wide"><h3 class="webdav-modal-title">${t('plugin.typecho-plugin-webdav.ui.uploadTitle', 'Upload files')}</h3><p class="webdav-modal-help">${t('plugin.typecho-plugin-webdav.ui.uploadTo', 'Upload to:')} <span id="upload-dir-path">/</span></p><input type="file" id="upload-file-input" class="webdav-modal-input" multiple webkitdirectory=""><progress id="upload-progress" value="0" max="100" class="webdav-progress"></progress><div class="webdav-modal-actions"><button class="btn btn-s" id="btn-upload-cancel">${t('plugin.typecho-plugin-webdav.ui.cancel', 'Cancel')}</button><button class="btn primary btn-s" id="btn-upload-confirm">${t('plugin.typecho-plugin-webdav.ui.uploadFile', 'Upload files')}</button></div></div></div>
+<div id="upload-modal" class="webdav-modal"><div class="webdav-modal-dialog webdav-modal-dialog--wide"><h3 class="webdav-modal-title">${t('plugin.typecho-plugin-webdav.ui.uploadTitle', 'Upload files')}</h3><p class="webdav-modal-help">${t('plugin.typecho-plugin-webdav.ui.uploadTo', 'Upload to:')} <span id="upload-dir-path">/</span></p><input type="file" id="upload-file-input" class="webdav-modal-input" multiple><progress id="upload-progress" value="0" max="100" class="webdav-progress"></progress><div class="webdav-modal-actions"><button class="btn btn-s" id="btn-upload-cancel">${t('plugin.typecho-plugin-webdav.ui.cancel', 'Cancel')}</button><button class="btn primary btn-s" id="btn-upload-confirm">${t('plugin.typecho-plugin-webdav.ui.uploadFile', 'Upload files')}</button></div></div></div>
   <div id="mkdir-modal" class="webdav-modal"><div class="webdav-modal-dialog"><h3 class="webdav-modal-title">${t('plugin.typecho-plugin-webdav.ui.newFolder', 'New folder')}</h3><p class="webdav-modal-help">${t('plugin.typecho-plugin-webdav.ui.createIn', 'Create under')} <span id="mkdir-dir-path">/</span></p><input type="text" id="mkdir-name-input" class="text w-100 webdav-modal-input" placeholder="${t('plugin.typecho-plugin-webdav.ui.folderName', 'Folder name')}"><div class="webdav-modal-actions"><button class="btn btn-s" id="btn-mkdir-cancel">${t('plugin.typecho-plugin-webdav.ui.cancel', 'Cancel')}</button><button class="btn primary btn-s" id="btn-mkdir-confirm">${t('plugin.typecho-plugin-webdav.ui.create', 'Create')}</button></div></div></div>
   <div id="rename-modal" class="webdav-modal"><div class="webdav-modal-dialog"><h3 class="webdav-modal-title">${t('plugin.typecho-plugin-webdav.ui.rename', 'Rename')}</h3><input type="text" id="rename-input" class="text w-100 webdav-modal-input" placeholder="${t('plugin.typecho-plugin-webdav.ui.newName', 'New name')}"><div class="webdav-modal-actions"><button class="btn btn-s" id="btn-rename-cancel">${t('plugin.typecho-plugin-webdav.ui.cancel', 'Cancel')}</button><button class="btn primary btn-s" id="btn-rename-confirm">${t('plugin.typecho-plugin-webdav.ui.confirm', 'Confirm')}</button></div></div></div>
 </div>
@@ -408,6 +411,10 @@ export default function init({ addHook, pluginId, registerTranslations, register
       if (extra?.pluginId !== pluginId) return result;
 
       try {
+        const rawRoutePath = String(extra.settings?.routePath ?? '').trim();
+        if (rawRoutePath && (/[?#\\]/.test(rawRoutePath) || /[\u0000-\u0020\u007f]/.test(rawRoutePath) || rawRoutePath.includes('//') || rawRoutePath.split('/').some(seg => seg === '.' || seg === '..'))) {
+          throw new Error(translate(extra?.i18n, 'plugin.typecho-plugin-webdav.config.invalidRoutePath', 'Invalid WebDAV route path.'));
+        }
         const config = normalizeConfig(extra.settings || {});
         clearTianyiSessionCache();
         return {
@@ -420,6 +427,7 @@ export default function init({ addHook, pluginId, registerTranslations, register
             failBanMaxFailures: config.failBanMaxFailures,
             failBanWindowSeconds: config.failBanWindowSeconds,
             failBanSeconds: config.failBanSeconds,
+            fileListPageSize: config.fileListPageSize,
           },
         };
       } catch (error) {
@@ -477,7 +485,12 @@ export default function init({ addHook, pluginId, registerTranslations, register
               extra.i18n,
             );
             if (csrfError) {
-              return { handled: true, response: jsonResponse({ error: csrfError }, 403, { 'Content-Type': 'application/json' }) };
+              const csrfMessage = (await csrfError.text().catch(() => '')).trim()
+                || translate(extra.i18n, 'core.error.csrfInvalid', 'Invalid CSRF token.');
+              return {
+                handled: true,
+                response: jsonResponse({ error: csrfMessage }, csrfError.status || 403, { 'Content-Type': 'application/json' }),
+              };
             }
           }
 

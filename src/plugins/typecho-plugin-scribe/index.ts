@@ -2,7 +2,7 @@ import { canManageResource, hasPermission, parseAttachmentMeta, parsePluginOptio
 import type { CapabilityRuntimeContext, I18n, PluginInitContext } from 'typecho/plugin-sdk';
 import type { Database } from 'typecho/db';
 import { schema } from 'typecho/db';
-import { and, desc, eq, inArray, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lte, or } from 'drizzle-orm';
 import en from './locales/en.json';
 import zhCN from './locales/zh-CN.json';
 import { editorHtml } from './editor-ui';
@@ -481,6 +481,7 @@ async function validateConfig(
 async function loadStyleSamples(db: Database | undefined, count: number): Promise<StyleSample[]> {
   if (!db || count <= 0) return [];
 
+  const now = Math.floor(Date.now() / 1000);
   const rows = await db
     .select({
       title: schema.contents.title,
@@ -490,6 +491,8 @@ async function loadStyleSamples(db: Database | undefined, count: number): Promis
     .where(and(
       eq(schema.contents.type, 'post'),
       eq(schema.contents.status, 'publish'),
+      lte(schema.contents.created, now),
+      or(isNull(schema.contents.password), eq(schema.contents.password, '')),
     ))
     .orderBy(desc(schema.contents.created))
     .limit(count);
@@ -638,7 +641,7 @@ async function loadContentAssets(
 
   const cid = parsePositiveInt(payload.cid);
   const attachmentIds = Array.isArray(payload.attachmentIds)
-    ? [...new Set(payload.attachmentIds.map(parsePositiveInt).filter(Boolean))]
+    ? [...new Set(payload.attachmentIds.map(parsePositiveInt).filter(Boolean))].slice(0, 50)
     : [];
   const bodyAssets = extractBodyAssets(payload.body || '');
   const attachmentAssets = await loadAttachmentAssets(db, cid, attachmentIds, user, i18n);
@@ -783,38 +786,85 @@ async function requestDraftStream(
         throw new Error(chatErrorMessage(error, i18n, config.model));
       }
 
+      if (writer.signal.aborted) {
+        if (isChatStream(result)) {
+          await result.cancel().catch(() => {});
+        }
+        return;
+      }
+
       if (isChatStream(result)) {
         const reader = result.getReader();
+        const cancelOnAbort = (): void => {
+          void reader.cancel().catch(() => {});
+        };
+        if (writer.signal.aborted) {
+          cancelOnAbort();
+        } else {
+          writer.signal.addEventListener('abort', cancelOnAbort, { once: true });
+        }
+
         let pending = '';
-        let started = false;
+        let openingResolved = false;
         let lastUsage: ScribeUsage | undefined;
         let outputText = '';
 
-        for (;;) {
-          const next = await reader.read();
-          if (next.done) break;
-          const chunk = next.value;
-          if (chunk?.usage) lastUsage = chunk.usage;
-          if (!providerReportedProgress) localProgress.reportChunk(chunk);
+        try {
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) break;
+            const chunk = next.value;
+            if (chunk?.usage) lastUsage = chunk.usage;
+            if (!providerReportedProgress) localProgress.reportChunk(chunk);
 
-          const chunkContent = streamContentFromChunk(chunk);
-          if (!chunkContent) continue;
-          announceActivity('streaming');
-          pending = started
-            ? pending + chunkContent
-            : chunkContent.replace(/^\s*```(?:markdown|md)?\s*/i, '');
-          started = true;
-          if (pending.length > STREAM_TAIL_HOLD) {
-            const delta = pending.slice(0, pending.length - STREAM_TAIL_HOLD);
-            pending = pending.slice(pending.length - STREAM_TAIL_HOLD);
-            if (delta) {
-              outputText += delta;
-              writer.text(delta);
+            const chunkContent = streamContentFromChunk(chunk);
+            if (!chunkContent) continue;
+            announceActivity('streaming');
+            pending += chunkContent;
+
+            if (!openingResolved) {
+              const trimmedStart = pending.trimStart();
+              if (!trimmedStart) continue;
+              // Hold until we know whether the opening tokens form a markdown code fence.
+              if (
+                /^`{1,2}$/.test(trimmedStart)
+                || /^```(?:markdown|md)?[ \t]*$/i.test(trimmedStart)
+                || /^```(?:m|ma|mar|mark|markd|markdo|markdow)$/i.test(trimmedStart)
+              ) {
+                continue;
+              }
+              const openingMatch = trimmedStart.match(/^```(?:markdown|md)?\s+/i);
+              if (openingMatch) {
+                pending = trimmedStart.slice(openingMatch[0].length);
+              }
+              openingResolved = true;
             }
+
+            if (pending.length > STREAM_TAIL_HOLD) {
+              const delta = pending.slice(0, pending.length - STREAM_TAIL_HOLD);
+              pending = pending.slice(pending.length - STREAM_TAIL_HOLD);
+              if (delta) {
+                outputText += delta;
+                writer.text(delta);
+              }
+            }
+          }
+        } finally {
+          writer.signal.removeEventListener('abort', cancelOnAbort);
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore when the stream reader has already been released.
           }
         }
 
-        const tail = sanitizeAssistantText(pending);
+        if (writer.signal.aborted) {
+          return;
+        }
+
+        const tail = outputText.length === 0
+          ? sanitizeAssistantText(pending)
+          : pending.trimEnd().replace(/\s*```$/i, '').trimEnd();
         if (tail) {
           outputText += tail;
           writer.text(tail);

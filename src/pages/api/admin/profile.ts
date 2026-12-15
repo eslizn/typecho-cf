@@ -47,15 +47,18 @@ export const POST: APIRoute = async ({ request }) => {
   const updateData: Record<string, unknown> = {
     screenName,
     mail,
-    url: null,
   };
 
-  if (url) {
-    const normalizedUrl = normalizeHttpUrl(url);
-    if (normalizedUrl === null) {
-      return error(400, 'admin.profile.urlInvalid', {}, 'The profile URL is invalid.');
+  if (formData.has('url')) {
+    if (url) {
+      const normalizedUrl = normalizeHttpUrl(url);
+      if (normalizedUrl === null) {
+        return error(400, 'admin.profile.urlInvalid', {}, 'The profile URL is invalid.');
+      }
+      updateData.url = normalizedUrl;
+    } else {
+      updateData.url = null;
     }
-    updateData.url = normalizedUrl;
   }
 
   if (password) {

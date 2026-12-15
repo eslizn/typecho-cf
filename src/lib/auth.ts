@@ -1,6 +1,8 @@
 import { eq } from 'drizzle-orm';
 import type { Database } from '@/db';
 import { schema } from '@/db';
+import { REQUEST_BODY_LIMITS } from '@/lib/constants';
+import { InputError, inputErrorResponse, readBoundedFormData, readBoundedJson } from '@/lib/input';
 import { i18nMessage, type I18n } from '@/lib/i18n';
 import { textError } from '@/lib/http';
 
@@ -28,8 +30,13 @@ const groupHierarchy: Record<string, number> = {
  * Lower number = higher privilege
  */
 export function hasPermission(userGroup: string, requiredGroup: string, strict = false): boolean {
-  const userLevel = groupHierarchy[userGroup] ?? 4;
-  const requiredLevel = groupHierarchy[requiredGroup] ?? 4;
+  if (!Object.prototype.hasOwnProperty.call(groupHierarchy, requiredGroup)) {
+    return false;
+  }
+  const userLevel = Object.prototype.hasOwnProperty.call(groupHierarchy, userGroup)
+    ? groupHierarchy[userGroup]
+    : 4;
+  const requiredLevel = groupHierarchy[requiredGroup];
   return strict ? userLevel === requiredLevel : userLevel <= requiredLevel;
 }
 
@@ -148,10 +155,12 @@ export async function validateAuthToken(
   const parts = token.split(':');
   if (parts.length !== 2) return null;
 
-  const uid = parseInt(parts[0], 10);
+  const rawUid = parts[0];
   const hash = parts[1];
+  if (!/^[1-9]\d*$/.test(rawUid) || !hash) return null;
 
-  if (isNaN(uid)) return null;
+  const uid = Number(rawUid);
+  if (!Number.isSafeInteger(uid)) return null;
 
   const user = await db.query.users.findFirst({
     where: eq(schema.users.uid, uid),
@@ -215,9 +224,18 @@ export async function requireAdminCSRF(
   authCode: string,
   uid: number,
   i18n?: I18n,
+  maxBodyBytes: number = REQUEST_BODY_LIMITS.adminForm,
 ): Promise<Response | null> {
   const failureMessage = i18nMessage('core.error.csrf', 'CSRF validation failed');
-  const token = await extractAdminCSRFToken(request);
+  let token: string | null;
+  try {
+    token = await extractAdminCSRFToken(request, maxBodyBytes);
+  } catch (error) {
+    if (error instanceof InputError && error.status === 413) {
+      return inputErrorResponse(error, i18n);
+    }
+    token = null;
+  }
   if (!token) {
     return textError(403, failureMessage, undefined, i18n);
   }
@@ -238,7 +256,7 @@ export async function requireAdminCSRF(
  *   4. Query string `_` param (state-changing GETs are rare; covered for
  *      legacy callers).
  */
-async function extractAdminCSRFToken(request: Request): Promise<string | null> {
+async function extractAdminCSRFToken(request: Request, maxBodyBytes: number): Promise<string | null> {
   // 1. Header takes priority — covers fetch/AJAX clients without a body.
   const headerToken = request.headers.get('x-csrf-token');
   if (headerToken) return headerToken;
@@ -246,24 +264,29 @@ async function extractAdminCSRFToken(request: Request): Promise<string | null> {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
 
-  // POST with FormData → read from body
+  // POST with FormData or JSON → read bounded body so chunked uploads cannot
+  // bypass size limits before the endpoint's own bounded parser runs.
   if (method === 'POST') {
-    const contentType = request.headers.get('content-type') || '';
+    const contentType = (request.headers.get('content-type') || '').toLowerCase();
     if (contentType.includes('application/x-www-form-urlencoded') ||
         contentType.includes('multipart/form-data')) {
       try {
-        const cloned = request.clone();
-        const formData = await cloned.formData();
+        const formData = await readBoundedFormData(request.clone() as unknown as Request, maxBodyBytes);
         const token = formData.get('_')?.toString();
         if (token) return token;
-      } catch { /* ignore parse errors */ }
+      } catch (error) {
+        if (error instanceof InputError && error.status === 413) throw error;
+        /* ignore malformed parse errors */
+      }
     }
     if (contentType.includes('application/json')) {
       try {
-        const cloned = request.clone();
-        const body = await cloned.json() as Record<string, unknown>;
-        if (body._) return String(body._);
-      } catch { /* ignore parse errors */ }
+        const body = await readBoundedJson(request.clone() as unknown as Request, maxBodyBytes) as Record<string, unknown>;
+        if (body && typeof body === 'object' && body._) return String(body._);
+      } catch (error) {
+        if (error instanceof InputError && error.status === 413) throw error;
+        /* ignore malformed parse errors */
+      }
     }
   }
 

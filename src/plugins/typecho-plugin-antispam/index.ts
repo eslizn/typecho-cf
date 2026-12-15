@@ -48,6 +48,11 @@ function validateMode(raw: unknown): SpamMode {
 const PLUGIN_ID = 'typecho-plugin-antispam';
 const HONEYPOT_FIELD = 'address_confirm';
 const TOKEN_FIELD = 'antispam_token';
+export const ANTISPAM_TOKEN_PATH = '/_antispam/token';
+
+function isTimeCheckEnabled(raw: Readonly<Record<string, unknown>>): boolean {
+  return raw.timeCheck !== '0' && raw.timeCheck !== false;
+}
 
 function intOrDefault(raw: unknown, fallback: number, min: number): number {
   const n = parseInt(String(raw ?? ''), 10);
@@ -59,7 +64,7 @@ function getConfig(options?: Record<string, unknown>): AntiSpamConfig {
   return {
     mode: validateMode(raw.mode),
     honeypot: raw.honeypot !== '0' && raw.honeypot !== false,
-    timeCheck: raw.timeCheck !== '0' && raw.timeCheck !== false,
+    timeCheck: isTimeCheckEnabled(raw),
     minTime: intOrDefault(raw.minTime, DEFAULTS.minTime, 0),
     maxTime: intOrDefault(raw.maxTime, DEFAULTS.maxTime, 1),
     linkCheck: raw.linkCheck === '1' || raw.linkCheck === true,
@@ -166,15 +171,37 @@ function buildHoneypotHtml(i18n?: I18n): string {
   const label = i18n?.t('plugin.typecho-plugin-antispam.ui.address', undefined, 'Address') ?? 'Address';
   return `<div style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden;" aria-hidden="true" tabindex="-1">
 <label for="comment-${HONEYPOT_FIELD}">${escapeAttr(label)}</label>
-<input type="text" name="${escapeAttr(HONEYPOT_FIELD)}" id="comment-${escapeAttr(HONEYPOT_FIELD)}" tabindex="-1" autocomplete="off">
+<input type="text" name="${escapeAttr(HONEYPOT_FIELD)}" id="comment-${escapeAttr(HONEYPOT_FIELD)}" form="comment-form" tabindex="-1" autocomplete="off">
 </div>`;
 }
 
-function buildTokenHtml(token: string): string {
-  return `<input type="hidden" name="${escapeAttr(TOKEN_FIELD)}" value="${escapeAttr(token)}">`;
+/**
+ * Emit an empty hidden token input plus a lightweight loader that fetches a
+ * fresh, uncached token from ANTISPAM_TOKEN_PATH when the comment form is
+ * present. Keeping the SSR HTML free of render timestamps preserves public
+ * edge caching while measuring each visitor's real dwell time.
+ */
+function buildTokenLoaderHtml(): string {
+  const inputId = `comment-${TOKEN_FIELD}`;
+  return `<input type="hidden" id="${escapeAttr(inputId)}" name="${escapeAttr(TOKEN_FIELD)}" value="" form="comment-form">`
+    + `<script>(function(){`
+    + `var form=document.getElementById('comment-form');`
+    + `var input=document.getElementById(${JSON.stringify(inputId)});`
+    + `if(!form||!input)return;`
+    + `var pending=fetch(${JSON.stringify(ANTISPAM_TOKEN_PATH)},{method:'GET',credentials:'same-origin',cache:'no-store'})`
+    + `.then(function(r){return r.ok?r.json():null;})`
+    + `.then(function(d){if(d&&typeof d.token==='string')input.value=d.token;})`
+    + `.catch(function(){});`
+    + `form.addEventListener('submit',function(e){`
+    + `if(input.value||!pending)return;`
+    + `e.preventDefault();`
+    + `var p=pending;pending=null;`
+    + `p.then(function(){form.submit();});`
+    + `});`
+    + `})();</script>`;
 }
 
-async function buildSnippet(options?: Record<string, unknown>, i18n?: I18n): Promise<{ headHtml: string; bodyHtml: string }> {
+function buildSnippet(options?: Record<string, unknown>, i18n?: I18n): { headHtml: string; bodyHtml: string } {
   const config = getConfig(options);
 
   let bodyHtml = '';
@@ -183,12 +210,8 @@ async function buildSnippet(options?: Record<string, unknown>, i18n?: I18n): Pro
     bodyHtml += buildHoneypotHtml(i18n);
   }
 
-  if (config.timeCheck) {
-    const secret = getSecret(options);
-    if (secret) {
-      const token = await generateToken(secret);
-      bodyHtml += buildTokenHtml(token);
-    }
+  if (config.timeCheck && getSecret(options)) {
+    bodyHtml += buildTokenLoaderHtml();
   }
 
   return { headHtml: '', bodyHtml };
@@ -207,9 +230,74 @@ function rejectComment(commentData: MutableCommentData, mode: SpamMode, reason: 
   return commentData;
 }
 
-export default function init({ addHook, pluginId, registerTranslations }: PluginInitContext): void {
+interface RouteResult {
+  handled: boolean;
+  response?: Response;
+}
+
+interface RouteExtra {
+  request?: Request;
+  path?: string;
+  options?: Record<string, unknown>;
+  i18n?: I18n;
+}
+
+export default function init({ addHook, pluginId, registerRouteResolver, registerTranslations }: PluginInitContext): void {
   registerTranslations?.('en', en);
   registerTranslations?.('zh-CN', zhCN);
+
+  registerRouteResolver?.(({ config }) => (
+    isTimeCheckEnabled(config) ? [{ path: ANTISPAM_TOKEN_PATH, match: 'exact' }] : []
+  ));
+
+  addHook('request:route', pluginId, async (
+    result: RouteResult,
+    extra?: RouteExtra,
+  ): Promise<RouteResult> => {
+    if (result?.handled || !extra?.request || !extra.path) return result;
+    const normalizedPath = extra.path.replace(/\/+$/, '');
+    if (normalizedPath !== ANTISPAM_TOKEN_PATH) return result;
+
+    const config = getConfig(extra.options);
+    if (!config.timeCheck) return result;
+
+    const noStoreHeaders = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'private, no-store',
+    };
+    if (extra.request.method.toUpperCase() !== 'GET') {
+      return {
+        handled: true,
+        response: new Response(JSON.stringify({ error: 'Method not allowed' }), {
+          status: 405,
+          headers: { ...noStoreHeaders, Allow: 'GET' },
+        }),
+      };
+    }
+
+    const secret = getSecret(extra.options);
+    if (!secret) {
+      return {
+        handled: true,
+        response: new Response(JSON.stringify({
+          error: extra.i18n?.t(
+            'plugin.typecho-plugin-antispam.reason.siteSecretMissing',
+            undefined,
+            '站点安全密钥未配置',
+          ) ?? '站点安全密钥未配置',
+        }), { status: 503, headers: noStoreHeaders }),
+      };
+    }
+
+    const token = await generateToken(secret);
+    return {
+      handled: true,
+      response: new Response(JSON.stringify({ token }), {
+        status: 200,
+        headers: noStoreHeaders,
+      }),
+    };
+  });
 
   addHook('comment:beforeSave', pluginId, async (
     commentData: MutableCommentData,
@@ -273,12 +361,12 @@ export default function init({ addHook, pluginId, registerTranslations }: Plugin
     return commentData;
   });
 
-  addHook('frontend:footer', pluginId, async (
+  addHook('frontend:footer', pluginId, (
     bodyHtml: string,
     extra?: { options?: Record<string, unknown>; pageContext?: { hasComments?: boolean }; i18n?: I18n },
   ) => {
     if (!extra?.pageContext?.hasComments) return bodyHtml;
-    const snippet = await buildSnippet(extra?.options, extra.i18n);
+    const snippet = buildSnippet(extra?.options, extra.i18n);
     return bodyHtml + snippet.bodyHtml;
   });
 }

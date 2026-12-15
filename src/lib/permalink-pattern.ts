@@ -108,6 +108,7 @@ export function compilePermalinkPattern(
   }
   source += pattern.slice(cursor).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (source.endsWith('/')) source = `${source.slice(0, -1)}/?`;
+  else if (kind === 'category') source = `${source}/?`;
 
   try {
     const regex = new RegExp(`^${source}$`);

@@ -3,6 +3,7 @@ import { schema } from '@/db';
 import { generateRss2 } from '@/lib/feed';
 import { clampFeedItems, buildFeedItem, getFeedRuntime, renderFeedResponse } from '@/lib/feed-helpers';
 import { eq, and, desc } from 'drizzle-orm';
+import { buildCategoryLink } from '@/lib/content';
 import { publicFeedCondition, publishedPostCondition } from '@/lib/content-visibility';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 
@@ -37,12 +38,18 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
     );
   }
 
+  const encodedSlug = encodeURIComponent(slug);
   const config = {
     title: i18n.t('feed.category.title', { siteTitle: options.title, category: cat.name || '' }, `${options.title} - Category: ${cat.name || ''}`),
-    link: `${urls.siteUrl}/category/${slug}/`,
+    link: buildCategoryLink(
+      cat.slug || slug,
+      urls.siteUrl,
+      options.categoryPattern as string | undefined,
+      cat.mid,
+    ),
     description: '',
     // Self-referencing <atom:link rel="self"> must point at this feed, not the site root.
-    feedUrl: `${urls.siteUrl}/category/${slug}/feed.xml`,
+    feedUrl: `${urls.siteUrl}/category/${encodedSlug}/feed.xml`,
     i18n,
     lastBuildDate: items[0]?.date || new Date(),
   };

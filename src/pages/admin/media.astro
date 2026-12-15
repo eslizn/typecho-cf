@@ -29,6 +29,11 @@ if (!attachment || attachment.type !== 'attachment') {
   return new Response(null, { status: 302, headers: { Location: '/admin/manage-medias' } });
 }
 
+const isAdmin = hasPermission(user!.group || 'visitor', 'administrator');
+if (!isAdmin && attachment.authorId !== user!.uid) {
+  return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
+}
+
 let meta: any = {};
 try { meta = JSON.parse(attachment.text || '{}'); } catch {}
 

@@ -22,6 +22,7 @@ export interface StorageMount {
   secretAccessKey: string;
   prefix: string;
   pathStyle: boolean;
+  allowInsecureEndpoint?: boolean;
   username: string;
   password: string;
   rootDir: string;

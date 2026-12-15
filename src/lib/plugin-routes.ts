@@ -48,6 +48,13 @@ export function clearPluginRouteClaims(pluginId: string): void {
   ownerClaims.delete(pluginId);
 }
 
+/** Fully remove an owner's route resolver, readiness state, and claims. */
+export function unregisterPluginRouteOwner(pluginId: string): void {
+  resolvers.delete(pluginId);
+  readyOwners.delete(pluginId);
+  ownerClaims.delete(pluginId);
+}
+
 /**
  * Rebuild all active route claims from the current activation set.
  *
@@ -153,11 +160,12 @@ export function isPluginRoute(
   routeClaims?: ReadonlyArray<PluginRouteClaim>,
 ): boolean {
   if (typeof path !== 'string') return false;
+  const normalizedExact = path.length > 1 ? path.replace(/\/+$/, '') : path;
 
   const claims = routeClaims ?? [...ownerClaims.values()].flat();
   for (const claim of claims) {
     if (claim.match === 'exact') {
-      if (path === claim.path) return true;
+      if (normalizedExact === claim.path) return true;
     } else if (path === claim.path || path.startsWith(`${claim.path}/`)) {
       return true;
     }
@@ -175,11 +183,12 @@ export function resetPluginRouteRegistry(): void {
 function normalizeRoutePath(path: unknown): string | null {
   if (typeof path !== 'string' || path.length === 0) return null;
   if (!path.startsWith('/') || path === '/') return null;
-  if (path.startsWith('//')) return null;
+  if (/[\s\u0000-\u001f\u007f]/.test(path)) return null;
+  if (path.includes('//')) return null;
   if (path.includes('?') || path.includes('#') || path.includes('\\')) return null;
 
   const segments = path.split('/');
-  if (segments.some(segment => segment === '..')) return null;
+  if (segments.some(segment => segment === '..' || segment === '.')) return null;
 
   const normalized = path.replace(/\/+$/, '');
   return normalized === '/' ? null : normalized;

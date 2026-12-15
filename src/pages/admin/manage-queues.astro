@@ -63,15 +63,17 @@ function formatBytes(value: number | null): string {
 }
 
 function formatTimestamp(timestampMs: number | null): string {
-  if (timestampMs === null) return '-';
+  if (timestampMs === null || !Number.isFinite(timestampMs)) return '-';
+  const date = new Date(timestampMs);
+  if (Number.isNaN(date.getTime())) return '-';
   try {
     return new Intl.DateTimeFormat(ctx.i18n.locale, {
       dateStyle: 'medium',
       timeStyle: 'medium',
       timeZone: options.timezone || 'UTC',
-    }).format(new Date(timestampMs));
+    }).format(date);
   } catch {
-    return new Date(timestampMs).toISOString();
+    return date.toISOString();
   }
 }
 

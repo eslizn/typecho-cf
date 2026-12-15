@@ -1,7 +1,7 @@
 import type { APIRoute } from 'astro';
 import { schema } from '@/db';
 import { isAdminActionResponse, jsonAdminActionError, requireAdminAction } from '@/lib/admin-auth';
-import { resolveUniqueMetaSlug } from '@/lib/slug';
+import { writeWithUniqueMetaSlug } from '@/lib/slug';
 import { invalidateSiteCache } from '@/lib/cache';
 import { readAdminFormOrError } from '@/lib/input';
 import { i18nMessage } from '@/lib/i18n';
@@ -73,16 +73,16 @@ async function handler({ request, url }: { request: Request; locals: App.Locals;
 
   if (action === 'create') {
     if (!name) return error(400, 'admin.meta.nameRequired', {}, 'Name is required.');
-    const finalSlug = await resolveUniqueMetaSlug(db, slug, type, 0, name);
-
-    await db.insert(schema.metas).values({
-      name,
-      slug: finalSlug,
-      type,
-      description: description || null,
-      count: 0,
-      order: 0,
-    });
+    await writeWithUniqueMetaSlug(db, slug, type, 0, (finalSlug) =>
+      db.insert(schema.metas).values({
+        name,
+        slug: finalSlug,
+        type,
+        description: description || null,
+        count: 0,
+        order: 0,
+      }),
+    name);
 
     await invalidateSiteCache(db);
     return new Response(null, { status: 302, headers: { Location: redirectTo } });
@@ -96,13 +96,13 @@ async function handler({ request, url }: { request: Request; locals: App.Locals;
     if (!existing) {
       return error(404, 'admin.meta.notFound', {}, 'The metadata does not exist or has a different type.');
     }
-    const finalSlug = await resolveUniqueMetaSlug(db, slug, type, mid, name);
-
-    await db.update(schema.metas).set({
-      name,
-      slug: finalSlug,
-      description: description || null,
-    }).where(and(eq(schema.metas.mid, mid), eq(schema.metas.type, type)));
+    await writeWithUniqueMetaSlug(db, slug, type, mid, (finalSlug) =>
+      db.update(schema.metas).set({
+        name,
+        slug: finalSlug,
+        description: description || null,
+      }).where(and(eq(schema.metas.mid, mid), eq(schema.metas.type, type))),
+    name);
 
     await invalidateSiteCache(db);
     return new Response(null, { status: 302, headers: { Location: redirectTo } });
@@ -131,7 +131,7 @@ async function handler({ request, url }: { request: Request; locals: App.Locals;
       }
       const used: Array<{ mid: number | null }> = [];
       for (const chunk of chunkArray(deleteIds, D1_SAFE_IN_LIST_SIZE)) {
-        used.push(...await db.select({ mid: schema.relationships.mid })
+        used.push(...await db.selectDistinct({ mid: schema.relationships.mid })
           .from(schema.relationships)
           .where(inArray(schema.relationships.mid, chunk)));
       }

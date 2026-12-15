@@ -88,7 +88,7 @@ const totalComments = commentPagination.totalComments;
           </article>
 
           {/* Comments */}
-          {(!page.hasPassword || page.passwordVerified) && commentOptions.allowComment && (
+          {(!page.hasPassword || page.passwordVerified) && (totalComments > 0 || commentOptions.allowComment) && (
             <div id="comments">
               {totalComments > 0 && (
                 <>
@@ -106,70 +106,84 @@ const totalComments = commentPagination.totalComments;
                 </>
               )}
 
-              <div id="respond" class="respond">
-                <h3 id="response">{t('theme.comments.add', {}, 'Add a new comment')}</h3>
-                <div class="cancel-comment-reply" style="display:none">
-                  <a id="cancel-comment-reply-link" href={`${page.permalink}#respond`} rel="nofollow"
-                    onclick="return TypechoComment.cancelReply()">{t('theme.comments.cancelReply', {}, 'Cancel reply')}</a>
-                </div>
-                <form method="post" action="/api/comment" id="comment-form" role="form">
-                  <input type="hidden" name="cid" value={String(page.cid)} />
-                  <input type="hidden" name="parent" id="comment-parent" value="0" />
-                  {page.hasPassword && page.passwordVerified && (
-                    <input type="hidden" name="password" value={Astro.url.searchParams.get('password') || ''} />
-                  )}
-                  {commentOptions.securityToken && (
-                    <input type="hidden" name="_" value={commentOptions.securityToken} />
-                  )}
-                  {isLoggedIn ? (
-                    <p>{t('theme.comments.loginAs', {}, 'Logged in as:')} <a href={urls.profileUrl}>{user?.screenName || user?.name}</a></p>
-                  ) : (
-                    <>
+              {commentOptions.allowComment ? (
+                <>
+                  <div id="respond" class="respond">
+                    <div class="cancel-comment-reply">
+                      <a id="cancel-comment-reply-link" href={`${page.permalink}#respond`} rel="nofollow" style="display:none"
+                        onclick="return TypechoComment.cancelReply()">{t('theme.comments.cancelReply', {}, 'Cancel reply')}</a>
+                    </div>
+                    <h3 id="response">{t('theme.comments.add', {}, 'Add a new comment')}</h3>
+                    {isLoggedIn && (
+                      <div class="comment-login-status">
+                        <p>{t('theme.comments.loginAs', {}, 'Logged in as:')} <a href={urls.profileUrl}>{user?.screenName || user?.name}</a>.</p>
+                        <form method="post" action={urls.logoutUrl} class="logout-form"><button type="submit">{t('theme.sidebar.logout', {}, 'Log out')} &raquo;</button></form>
+                      </div>
+                    )}
+                    <form method="post" action="/api/comment" id="comment-form" role="form">
+                      <input type="hidden" name="cid" value={String(page.cid)} />
+                      <input type="hidden" name="parent" id="comment-parent" value="0" />
+                      {page.hasPassword && page.passwordVerified && (
+                        <input type="hidden" name="password" value={Astro.url.searchParams.get('password') || ''} />
+                      )}
+                      {commentOptions.securityToken && (
+                        <input type="hidden" name="_" value={commentOptions.securityToken} />
+                      )}
+                      {!isLoggedIn && (
+                        <>
+                          <p>
+                            <label for="author" class="required">{t('theme.comments.author', {}, 'Name')}</label>
+                            <input type="text" name="author" id="author" class="text" required />
+                          </p>
+                          <p>
+                            <label for="mail" class:list={[{ required: commentOptions.requireMail }]}>{t('theme.comments.email', {}, 'Email')}</label>
+                            <input type="email" name="mail" id="mail" class="text" required={commentOptions.requireMail} />
+                          </p>
+                          <p>
+                            <label for="url" class:list={[{ required: commentOptions.requireUrl }]}>{t('theme.comments.website', {}, 'Website')}</label>
+                            <input type="url" name="url" id="url" class="text" placeholder="http://" required={commentOptions.requireUrl} />
+                          </p>
+                        </>
+                      )}
                       <p>
-                        <label for="author" class="required">{t('theme.comments.author', {}, 'Name')}</label>
-                        <input type="text" name="author" id="author" class="text" required />
+                        <label for="textarea" class="required">{t('theme.comments.content', {}, 'Content')}</label>
+                        <textarea rows="8" cols="50" name="text" id="textarea" class="textarea" required></textarea>
                       </p>
-                      <p>
-                        <label for="mail">{t('theme.comments.email', {}, 'Email')}</label>
-                        <input type="email" name="mail" id="mail" class="text" />
-                      </p>
-                    </>
-                  )}
-                  <p>
-                    <label for="textarea" class="required">{t('theme.comments.content', {}, 'Content')}</label>
-                    <textarea rows="8" cols="50" name="text" id="textarea" class="textarea" required></textarea>
-                  </p>
-                  <p><button type="submit" class="submit">{t('theme.comments.submit', {}, 'Submit comment')}</button></p>
-                </form>
-              </div>
-              <script is:inline>
-                var TypechoComment = {
-                  dom: function (id) { return document.getElementById(id); },
-                  reply: function (commentId, coid) {
-                    var comment = this.dom(commentId);
-                    var respond = this.dom('respond');
-                    var cancelLink = this.dom('cancel-comment-reply-link');
-                    var parentInput = this.dom('comment-parent');
-                    if (!comment || !respond || !parentInput) return true;
-                    parentInput.value = coid;
-                    comment.appendChild(respond);
-                    if (cancelLink) cancelLink.style.display = '';
-                    try { this.dom('textarea').focus(); } catch {}
-                    return false;
-                  },
-                  cancelReply: function () {
-                    var respond = this.dom('respond');
-                    var cancelLink = this.dom('cancel-comment-reply-link');
-                    var parentInput = this.dom('comment-parent');
-                    var comments = this.dom('comments');
-                    if (!respond || !comments || !parentInput) return false;
-                    parentInput.value = '0';
-                    if (cancelLink) cancelLink.style.display = 'none';
-                    comments.appendChild(respond);
-                    return false;
-                  }
-                };
-              </script>
+                      <p><button type="submit" class="submit">{t('theme.comments.submit', {}, 'Submit comment')}</button></p>
+                    </form>
+                  </div>
+                  <script is:inline>
+                    var TypechoComment = {
+                      dom: function (id) { return document.getElementById(id); },
+                      reply: function (commentId, coid) {
+                        var comment = this.dom(commentId);
+                        var respond = this.dom('respond');
+                        var cancelLink = this.dom('cancel-comment-reply-link');
+                        var parentInput = this.dom('comment-parent');
+                        if (!comment || !respond || !parentInput) return true;
+                        parentInput.value = coid;
+                        comment.appendChild(respond);
+                        if (cancelLink) cancelLink.style.display = '';
+                        try { this.dom('textarea').focus(); } catch {}
+                        return false;
+                      },
+                      cancelReply: function () {
+                        var respond = this.dom('respond');
+                        var cancelLink = this.dom('cancel-comment-reply-link');
+                        var parentInput = this.dom('comment-parent');
+                        var comments = this.dom('comments');
+                        if (!respond || !comments || !parentInput) return false;
+                        parentInput.value = '0';
+                        if (cancelLink) cancelLink.style.display = 'none';
+                        comments.appendChild(respond);
+                        return false;
+                      }
+                    };
+                  </script>
+                </>
+              ) : (
+                <h3>{t('theme.comments.closed', {}, 'Comments are closed')}</h3>
+              )}
             </div>
           )}
         </div>

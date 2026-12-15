@@ -845,4 +845,48 @@ describe('Middleware: content path whitelist (default URLs rejected once custom 
     });
     advanceOptionsSnapshotGeneration();
   });
+
+  it('serves cached public pages before permalink SQL and request:route even while WebDAV is active', async () => {
+    await testDb.insert(schema.options).values({
+      name: 'cacheEnabled', user: 0, value: '1',
+    }).onConflictDoUpdate({
+      target: [schema.options.user, schema.options.name],
+      set: { value: '1' },
+    });
+    advanceOptionsSnapshotGeneration();
+    await saveWebDavConfig('/webdav', true);
+
+    const firstNext = vi.fn(async () => new Response('cached-about-page', {
+      status: 200,
+      headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    }));
+    const firstRes = await onRequest(makeCtx('/pages/about/'), firstNext) as Response;
+    expect(firstRes.status).toBe(200);
+    expect(firstNext).toHaveBeenCalledWith('/contents/456/');
+
+    // Second request must return from edge cache before running permalink DB lookups or next().
+    const findFirstSpy = vi.spyOn(testDb.query.contents, 'findFirst');
+    const secondNext = vi.fn(async () => new Response('should-not-render', { status: 200 }));
+    const secondRes = await onRequest(makeCtx('/pages/about/'), secondNext) as Response;
+    expect(secondRes.status).toBe(200);
+    expect(await secondRes.text()).toBe('cached-about-page');
+    expect(secondNext).not.toHaveBeenCalled();
+    expect(findFirstSpy).not.toHaveBeenCalled();
+    findFirstSpy.mockRestore();
+
+    // WebDAV's declared plugin route still bypasses cache and challenges with 401.
+    const davNext = vi.fn(async () => new Response('not found', { status: 404 }));
+    const davRes = await onRequest(makeCtx('/webdav'), davNext) as Response;
+    expect(davRes.status).toBe(401);
+    expect(davNext).not.toHaveBeenCalled();
+
+    // Restore cacheEnabled = 0 for isolation.
+    await testDb.insert(schema.options).values({
+      name: 'cacheEnabled', user: 0, value: '0',
+    }).onConflictDoUpdate({
+      target: [schema.options.user, schema.options.name],
+      set: { value: '0' },
+    });
+    advanceOptionsSnapshotGeneration();
+  });
 });

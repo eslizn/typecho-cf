@@ -342,7 +342,7 @@ async function prepareArchiveData(
       name: string | null;
       slug: string | null;
     }>;
-    if (!authorMap && authors.length > 0) {
+    if (!authorMap && authorStatements.length > 0) {
       authorMap = new Map(authors.map(author => [author.uid, author]));
     }
   }
@@ -495,6 +495,10 @@ export async function prepareMonthData(
   });
 }
 
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
 export async function prepareSearchData(
   ctx: RequestContext,
   keywords: string,
@@ -505,17 +509,32 @@ export async function prepareSearchData(
   // G4-5: bound keyword length both as a UX guard (single chars match
   // huge swaths of LIKE) and as a cheap rate-limit on D1 LIKE scans.
   const trimmed = keywords.trim().slice(0, 50);
-  const isUsefulKeyword = trimmed.length >= 2;
-  // FTS5's trigram tokenizer only indexes/matches terms of >= FTS_MIN_CHARS;
-  // shorter quoted terms are silently dropped by MATCH (a keyword like
-  // "to be" or "性能 优化" would match nothing). Enable FTS only when EVERY
-  // whitespace-separated term is long enough — otherwise the LIKE branch
-  // below matches the literal substring, preserving multi-term semantics.
+  const isUsefulKeyword = Array.from(trimmed).length >= 2;
+  // FTS5's trigram tokenizer only indexes/matches terms of >= FTS_MIN_CHARS
+  // Unicode code points; shorter quoted terms are silently dropped by MATCH.
+  // Enable FTS only when EVERY whitespace-separated term is long enough —
+  // otherwise the LIKE branch below matches the literal substring.
   const terms = trimmed.split(/\s+/).filter(Boolean);
   const useFts = isUsefulKeyword
     && terms.length > 0
-    && terms.every((term) => term.length >= FTS_MIN_CHARS)
+    && terms.every((term) => Array.from(term).length >= FTS_MIN_CHARS)
     && isFtsAvailable();
+
+  const unprotected = sql`(${schema.contents.password} IS NULL OR ${schema.contents.password} = '')`;
+  let extraWhere: ReturnType<typeof sql> | undefined;
+  if (!isUsefulKeyword) {
+    extraWhere = sql`1 = 0`;
+  } else if (useFts) {
+    // Password-protected posts may still be discovered by their public title,
+    // never by probing hidden body text through the FTS5 index.
+    const titleMatchesAllTerms = and(
+      ...terms.map((term) => sql`${schema.contents.title} LIKE ${`%${escapeLikePattern(term)}%`} ESCAPE '\\'`),
+    );
+    extraWhere = sql`(${unprotected} OR (${titleMatchesAllTerms}))`;
+  } else {
+    const likePattern = `%${escapeLikePattern(trimmed)}%`;
+    extraWhere = sql`(${schema.contents.title} LIKE ${likePattern} ESCAPE '\\' OR (${unprotected} AND ${schema.contents.text} LIKE ${likePattern} ESCAPE '\\'))`;
+  }
 
   return prepareArchiveData(ctx, requestUrl, locals, url, {
     archiveTitle: getRequestI18n(ctx).t(
@@ -527,13 +546,7 @@ export async function prepareSearchData(
     baseUrl: buildSearchLink(trimmed, ctx.urls.siteUrl),
     hookPoint: 'archive:search',
     hookParams: { keywords: trimmed },
-    // empty/too-short keyword → no results, never scans; keywords with any
-    // short term (or an unavailable FTS index) keep the LIKE scan.
-    extraWhere: !isUsefulKeyword
-      ? sql`1 = 0`
-      : useFts
-        ? undefined
-        : sql`(${schema.contents.title} LIKE ${`%${trimmed}%`} OR ${schema.contents.text} LIKE ${`%${trimmed}%`})`,
+    extraWhere,
     ftsMatch: useFts ? buildFtsMatchExpression(trimmed) : null,
   });
 }

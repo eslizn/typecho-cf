@@ -13,7 +13,11 @@ import {
   pluginHasConfig,
   getPluginConfigDefaults,
   getPluginActivationActionPlan,
+  loadPluginConfig,
+  refreshPluginRoutes,
+  getPluginRouteClaimsSnapshot,
 } from '@/lib/plugin';
+import { createRequestCapabilityRuntime } from '@/lib/request-capability';
 import { jsonError, jsonOk } from '@/lib/http';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { readBoundedJson } from '@/lib/input';
@@ -62,6 +66,7 @@ export const POST: APIRoute = async ({ request }) => {
           const existing = auth.options[`plugin:${pluginId}`];
           if (!existing) {
             await setOption(auth.db, `plugin:${pluginId}`, JSON.stringify(defaults));
+            (auth.options as Record<string, unknown>)[`plugin:${pluginId}`] = JSON.stringify(defaults);
           }
         }
       }
@@ -69,8 +74,22 @@ export const POST: APIRoute = async ({ request }) => {
 
     // Save to DB and update runtime state
     const newIds = activationPlan.effective;
-    await setOption(auth.db, 'activatedPlugins', JSON.stringify(newIds));
+    const serialized = JSON.stringify(newIds);
+    await setOption(auth.db, 'activatedPlugins', serialized);
+    (auth.options as Record<string, unknown>).activatedPlugins = serialized;
     await setActivatedPlugins(auth.pluginCtx, newIds);
+    auth.pluginCtx.routeResolverFailures = refreshPluginRoutes(
+      auth.pluginCtx.activatedPlugins,
+      id => loadPluginConfig(auth.options, id),
+    );
+    auth.pluginCtx.routeClaims = getPluginRouteClaimsSnapshot();
+    auth.pluginCtx.capabilityRuntime = createRequestCapabilityRuntime({
+      request,
+      db: auth.db,
+      options: auth.options,
+      activatedPlugins: auth.pluginCtx.activatedPlugins,
+      activationGeneration: auth.pluginCtx.activationGeneration,
+    });
 
     // setOption() advanced cacheVersion above: public pages and other PoPs
     // pick up the new plugin set on their next request.

@@ -21,6 +21,17 @@ export const PLUGIN_CONFIG_TIMEOUT_MS = 5_000;
 /** Maximum page number accepted from untrusted pagination input. */
 export const MAX_PAGE_NUMBER = 10_000;
 
+/** Per-IP rate limit for public user registration (reuses typecho_login_failures). */
+export const REGISTER_RATE_LIMIT = {
+  enabled: true,
+  windowSeconds: 900,
+  maxFailures: 10,
+  banSeconds: 900,
+} as const;
+
+/** Reserved prefix for internal plugin-owned rows in typecho_fields (hidden from editor UI and preserved on content save). */
+export const INTERNAL_PLUGIN_FIELD_PREFIX = '_plugin:';
+
 /** Declared request-body limits grouped by endpoint risk and payload shape. */
 export const REQUEST_BODY_LIMITS = {
   auth: 16 * 1024,

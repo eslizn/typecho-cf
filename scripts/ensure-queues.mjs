@@ -310,7 +310,10 @@ export async function ensureQueues({
       log(`[queues] exists after concurrent create: ${queueName}`);
       continue;
     }
-    throw new Error(`wrangler queues create failed for '${queueName}' (${commandStatus(result)}); deployment was stopped`);
+    const detail = commandFailureDetail(result);
+    throw new Error(
+      `wrangler queues create failed for '${queueName}' (${commandStatus(result)})${detail ? `: ${detail}` : ''}; deployment was stopped`,
+    );
   }
 
   return { queueNames, created, configPath, environment: context.environment };

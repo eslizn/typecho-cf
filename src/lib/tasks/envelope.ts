@@ -99,7 +99,80 @@ function readLocalSlot(value: unknown): TaskLocalSlot | null {
   return { year, month, day, hour, minute, weekday, timezone };
 }
 
-function assertJsonValue(value: unknown, ancestors: Set<object>): void {
+const MAX_PAYLOAD_NESTING_DEPTH = 64;
+
+const FORBIDDEN_EXACT_PAYLOAD_KEYS = new Set([
+  'password',
+  'passwd',
+  'passphrase',
+  'cookie',
+  'cookies',
+  'setcookie',
+  'authorization',
+  'proxyauthorization',
+  'csrf',
+  'csrftoken',
+  'xsrf',
+  'xsrftoken',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'bearertoken',
+  'authtoken',
+  'sessiontoken',
+  'sessionid',
+  'authcode',
+  'apikey',
+  'secret',
+  'secretkey',
+  'clientsecret',
+  'privatekey',
+  'headers',
+  'requestheaders',
+  'rawheaders',
+]);
+
+const FORBIDDEN_SUFFIX_PAYLOAD_KEYS = [
+  'password',
+  'passwd',
+  'passphrase',
+  'cookie',
+  'cookies',
+  'authorization',
+  'csrftoken',
+  'xsrftoken',
+  'accesstoken',
+  'refreshtoken',
+  'bearertoken',
+  'authtoken',
+  'sessiontoken',
+  'authcode',
+  'apikey',
+  'secretkey',
+  'clientsecret',
+  'privatekey',
+  'requestheaders',
+  'rawheaders',
+] as const;
+
+export function isSensitivePayloadKey(key: string): boolean {
+  const normalized = key.trim().toLowerCase().replace(/[-_\s]+/g, '');
+  if (!normalized) return false;
+  if (FORBIDDEN_EXACT_PAYLOAD_KEYS.has(normalized)) return true;
+  if (
+    normalized.startsWith('has')
+    || normalized.startsWith('is')
+    || normalized.startsWith('require')
+  ) {
+    return false;
+  }
+  return FORBIDDEN_SUFFIX_PAYLOAD_KEYS.some(suffix => normalized.endsWith(suffix));
+}
+
+function assertJsonValue(value: unknown, ancestors: Set<object>, depth = 0): void {
+  if (depth > MAX_PAYLOAD_NESTING_DEPTH) {
+    throw new RangeError(`Task payload exceeds maximum nesting depth of ${MAX_PAYLOAD_NESTING_DEPTH}`);
+  }
   if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new TypeError('Task payload contains a non-finite number');
@@ -119,7 +192,7 @@ function assertJsonValue(value: unknown, ancestors: Set<object>): void {
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
-      for (const item of value) assertJsonValue(item, ancestors);
+      for (const item of value) assertJsonValue(item, ancestors, depth + 1);
       return;
     }
 
@@ -130,7 +203,10 @@ function assertJsonValue(value: unknown, ancestors: Set<object>): void {
     }
     const record = value as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-      assertJsonValue(record[key], ancestors);
+      if (isSensitivePayloadKey(key)) {
+        throw new TypeError(`Task payload must not contain sensitive field "${key}"`);
+      }
+      assertJsonValue(record[key], ancestors, depth + 1);
     }
   } finally {
     ancestors.delete(value);
@@ -148,12 +224,12 @@ function normalizePayload(value: unknown): unknown {
     throw new TypeError('Task payload must be JSON serializable');
   }
 
-  assertJsonValue(value, new Set<object>());
-
   const bytes = new TextEncoder().encode(serialized).byteLength;
   if (bytes > MAX_TASK_PAYLOAD_BYTES) {
     throw new RangeError(`Task payload exceeds ${MAX_TASK_PAYLOAD_BYTES} UTF-8 bytes`);
   }
+
+  assertJsonValue(value, new Set<object>());
 
   try {
     return JSON.parse(serialized) as unknown;

@@ -177,4 +177,29 @@ describe('POST /api/admin/plugin-action', () => {
     const body = await res.json<{ success: boolean }>();
     expect(body.success).toBe(true);
   });
+
+  it('fails closed (403) when plugin auth filter returns an unrecognized role', async () => {
+    await testDb.insert(schema.users).values({
+      uid: 4, name: 'contrib3', password: 'x', mail: 'c3@example.com',
+      url: '', screenName: 'Contrib3', created: 0, activated: 0, logged: 0,
+      group: 'contributor', authCode: 'authcodecontrib3',
+    });
+    addHook(
+      'plugin:typecho-plugin-test:action:authorize',
+      'typecho-plugin-test',
+      () => 'bogus-role',
+    );
+    addHook('plugin:typecho-plugin-test:action', 'typecho-plugin-test', async () => ({
+      handled: true, success: true,
+    }));
+
+    const cookie = await makeAuthCookie(testDb, 4, 'authcodecontrib3', SECRET);
+    const req = new Request('https://example.com/api/admin/plugin-action', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie, origin: 'https://example.com' },
+      body: JSON.stringify({ plugin: 'typecho-plugin-test', action: 'bogus', payload: {} }),
+    });
+    const res = await POST({ request: req } as any);
+    expect(res.status).toBe(403);
+  });
 });

@@ -19,14 +19,27 @@ describe('resolveRequestTarget()', () => {
     expect((locals as any)._page).toBe(23);
   });
 
-  it('normalizes hostile page segments before a route can query with them', () => {
-    const locals = {} as App.Locals;
-    const target = resolveRequestTarget(new Request('https://example.com/page/Infinity/'), locals);
-    expect(target.routeTarget).toBe('/');
-    expect((locals as any)._page).toBe(1);
+  it('leaves non-numeric /page/<segment>/ paths untouched and clamps numeric pagination bounds', () => {
+    const nonNumericLocals = {} as App.Locals;
+    const customPage = resolveRequestTarget(new Request('https://example.com/page/about/'), nonNumericLocals);
+    expect(customPage.routeTarget).toBeUndefined();
+    expect(customPage.effectivePath).toBe('/page/about/');
+    expect((nonNumericLocals as any)._page).toBeUndefined();
 
-    resolveRequestTarget(new Request('https://example.com/page/999999999999/'), locals);
-    expect((locals as any)._page).toBe(10_000);
+    const hostile = resolveRequestTarget(new Request('https://example.com/page/Infinity/'), nonNumericLocals);
+    expect(hostile.routeTarget).toBeUndefined();
+    expect(hostile.effectivePath).toBe('/page/Infinity/');
+    expect((nonNumericLocals as any)._page).toBeUndefined();
+
+    const zeroLocals = {} as App.Locals;
+    const zero = resolveRequestTarget(new Request('https://example.com/page/0/'), zeroLocals);
+    expect(zero.routeTarget).toBe('/');
+    expect((zeroLocals as any)._page).toBe(1);
+
+    const overflowLocals = {} as App.Locals;
+    const overflow = resolveRequestTarget(new Request('https://example.com/page/999999999999/'), overflowLocals);
+    expect(overflow.routeTarget).toBe('/');
+    expect((overflowLocals as any)._page).toBe(10_000);
   });
 });
 

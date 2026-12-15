@@ -40,6 +40,7 @@ export async function saveIncomingFeedback(
   if ((content.created ?? 0) > Math.floor(Date.now() / 1000)) {
     return new Response('not-found', { status: 404 });
   }
+  if (content.password) return new Response('password-protected', { status: 403 });
   if (content.allowPing !== '1') return new Response('pinging-not-allowed', { status: 403 });
   const sourceUrl = normalizeHttpUrl(input.url);
   if (!sourceUrl || !input.author.trim() || !input.text.trim()) return new Response('invalid-feedback', { status: 400 });
@@ -89,10 +90,11 @@ export async function saveIncomingFeedback(
   const author = String(value.author || '').slice(0, 150);
   const mail = String(value.mail || '').slice(0, 150);
   const url = String(value.url || '').slice(0, 255);
+  const agent = String(value.agent || '').slice(0, 255);
   const insertStatement = db.insert(schema.comments).values({
     cid: input.cid, created: now, author, authorId: 0,
     ownerId: content.authorId || 0, mail, url,
-    ip: input.ip, agent: input.agent, text, type: input.type, status, parent: 0,
+    ip: input.ip, agent, text, type: input.type, status, parent: 0,
   }).returning({ coid: schema.comments.coid });
   // Feedback and its approved counter must commit together, just like a
   // normal comment. A failed counter update must not leave a saved row.

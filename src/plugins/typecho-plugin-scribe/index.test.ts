@@ -437,4 +437,62 @@ describe('typecho-plugin-scribe', () => {
     expect(doneEvent).not.toContain('"inputTokensEstimated":true');
     expect(doneEvent).not.toContain('"outputTokensEstimated":true');
   });
+
+  it('strips split opening code fences and preserves leading whitespace on tail flush', async () => {
+    const hooks = collectHooks();
+    const action = hooks.get('plugin:typecho-plugin-scribe:action')![0];
+    // Enough text before the tail to trigger mid-stream flushing, with a leading space in the final tail.
+    const generate = vi.fn(async () => chatChunks([
+      '```',
+      'mark',
+      'down\n',
+      'First sentence with enough length to flush',
+      ' tail words\n```',
+    ]));
+
+    const result = await action({ handled: false }, {
+      action: 'generate',
+      payload: { contentType: 'post', title: 'Fence test' },
+      capabilityRuntime: aiRuntime(generate),
+      options: scribeOptions(),
+    });
+
+    const sse = await result.response.text();
+    const textDeltas = [...sse.matchAll(/^event: text\ndata: (.+)$/gm)]
+      .map(match => JSON.parse(match[1]).delta as string)
+      .join('');
+    expect(textDeltas).toBe('First sentence with enough length to flush tail words');
+    expect(textDeltas).not.toContain('```');
+  });
+
+  it('excludes password-protected and future posts from style samples', async () => {
+    const db = await createTestDb();
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      await db.insert(schema.contents).values([
+        { cid: 1, title: 'Public Past', slug: 'public-past', type: 'post', status: 'publish', created: now - 60, text: 'Public sample body' },
+        { cid: 2, title: 'Secret Post', slug: 'secret-post', type: 'post', status: 'publish', password: 'pw', created: now - 30, text: 'Secret sample body' },
+        { cid: 3, title: 'Future Post', slug: 'future-post', type: 'post', status: 'publish', created: now + 3600, text: 'Future sample body' },
+      ]);
+
+      const action = collectHooks().get('plugin:typecho-plugin-scribe:action')![0];
+      const generate = vi.fn(async (_request: any) => chatChunks(['正文']));
+      const result = await action({ handled: false }, {
+        action: 'generate',
+        payload: { title: 'Test' },
+        db,
+        user: { uid: 1, group: 'administrator' },
+        capabilityRuntime: aiRuntime(generate),
+        options: scribeOptions({ stylePostCount: '5' }),
+      });
+      await result.response.text();
+
+      const prompt = String(generate.mock.calls[0]?.[0]?.messages?.[1]?.content ?? '');
+      expect(prompt).toContain('Public sample body');
+      expect(prompt).not.toContain('Secret sample body');
+      expect(prompt).not.toContain('Future sample body');
+    } finally {
+      await disposeTestDb(db);
+    }
+  });
 });

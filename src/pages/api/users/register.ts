@@ -2,7 +2,9 @@ import type { APIRoute } from 'astro';
 import { getDb, schema } from '@/db';
 import { loadOptions } from '@/lib/options';
 import { hashPassword, generateRandomString } from '@/lib/auth';
-import { PASSWORD_MIN_LENGTH, REQUEST_BODY_LIMITS } from '@/lib/constants';
+import { PASSWORD_MIN_LENGTH, REGISTER_RATE_LIMIT, REQUEST_BODY_LIMITS } from '@/lib/constants';
+import { getClientIp } from '@/lib/client-ip';
+import { loginLockedUntil, recordLoginFailure } from '@/lib/login-rate-limit';
 import { InputError, inputErrorMessage, readBoundedFormData } from '@/lib/input';
 import { REGISTER_NOTICE_FLASH_COOKIE, createFlashRedirectHeaders } from '@/lib/flash';
 import { eq } from 'drizzle-orm';
@@ -16,9 +18,18 @@ import { textError } from '@/lib/http';
 import { isSameOriginRequest } from '@/lib/admin-auth';
 import { createRequestCapabilityRuntime } from '@/lib/request-capability';
 
+function isUniqueConstraintError(error: unknown): string | null {
+  const message = error instanceof Error ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}` : String(error ?? '');
+  if (!/unique constraint failed/i.test(message)) return null;
+  if (/\.mail\b|typecho_users_mail/i.test(message)) return 'mail';
+  if (/\.name\b|typecho_users_name/i.test(message)) return 'name';
+  return 'unknown';
+}
+
 export const POST: APIRoute = async ({ request, locals }) => {
   const core = getRequestCoreContextFromLocals(locals);
   const db = core?.db ?? getDb(env.DB);
+  const primaryDb = getDb(env.DB, 'first-primary');
   const options = core?.options ?? await loadOptions(db);
   let i18n = core?.i18n ?? getRequestI18n(request, options);
   const pluginCtx: HookContext = core?.pluginCtx ?? { activatedPlugins: new Set<string>() };
@@ -44,6 +55,24 @@ export const POST: APIRoute = async ({ request, locals }) => {
   if (!isSameOriginRequest(request, options.siteUrl)) {
     return error(403, 'core.error.forbidden', {}, 'Forbidden');
   }
+
+  const clientIp = getClientIp(request);
+  const registerRateKey = `register:${clientIp}`;
+  const lockedUntil = await loginLockedUntil(primaryDb, registerRateKey, REGISTER_RATE_LIMIT);
+  if (lockedUntil > 0) {
+    const remaining = Math.max(1, Math.ceil((lockedUntil - Date.now()) / 1000));
+    return textError(
+      429,
+      i18nMessage(
+        'auth.registerRateLimited',
+        'Too many registration attempts. Please try again in {seconds} seconds.',
+        { seconds: remaining },
+      ),
+      { 'Retry-After': String(remaining), 'Cache-Control': 'no-store' },
+      i18n,
+    );
+  }
+  await recordLoginFailure(primaryDb, registerRateKey, REGISTER_RATE_LIMIT);
 
   let formData: FormData;
   try {
@@ -114,10 +143,10 @@ export const POST: APIRoute = async ({ request, locals }) => {
     return error(400, 'auth.nicknameTooLong', {}, 'The nickname is too long.');
   }
 
-  const [[existingName], [existingMail]] = await db.batch([
-    db.select({ uid: schema.users.uid }).from(schema.users)
+  const [[existingName], [existingMail]] = await primaryDb.batch([
+    primaryDb.select({ uid: schema.users.uid }).from(schema.users)
       .where(eq(schema.users.name, registrationData.name)).limit(1),
-    db.select({ uid: schema.users.uid }).from(schema.users)
+    primaryDb.select({ uid: schema.users.uid }).from(schema.users)
       .where(eq(schema.users.mail, registrationData.mail)).limit(1),
   ]);
   if (existingName) {
@@ -131,17 +160,25 @@ export const POST: APIRoute = async ({ request, locals }) => {
   const authCode = generateRandomString(32);
   const now = Math.floor(Date.now() / 1000);
 
-  const result = await db.insert(schema.users).values({
-    name: registrationData.name,
-    mail: registrationData.mail,
-    password: hashedPassword,
-    screenName: registrationData.screenName || registrationData.name,
-    created: now,
-    activated: now,
-    logged: 0,
-    group: 'subscriber',
-    authCode,
-  }).returning({ uid: schema.users.uid });
+  let result: Array<{ uid: number }>;
+  try {
+    result = await primaryDb.insert(schema.users).values({
+      name: registrationData.name,
+      mail: registrationData.mail,
+      password: hashedPassword,
+      screenName: registrationData.screenName || registrationData.name,
+      created: now,
+      activated: now,
+      logged: 0,
+      group: 'subscriber',
+      authCode,
+    }).returning({ uid: schema.users.uid });
+  } catch (caught) {
+    const conflict = isUniqueConstraintError(caught);
+    if (conflict === 'mail') return error(409, 'auth.emailTaken', {}, 'That email address is already in use.');
+    if (conflict) return error(409, 'auth.usernameTaken', {}, 'That username is already in use.');
+    throw caught;
+  }
 
   if (!result[0]?.uid) {
     return error(500, 'auth.registrationFailed', {}, 'Registration failed.');

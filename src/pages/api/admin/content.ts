@@ -4,7 +4,7 @@ import { type SiteOptions } from '@/lib/options';
 import { canManageResource, hasPermission } from '@/lib/auth';
 import { isAdminActionResponse, requireAdminAction } from '@/lib/admin-auth';
 import { normalizeSlug, readAdminFormOrError } from '@/lib/input';
-import { writeWithUniqueContentSlug } from '@/lib/slug';
+import { defaultPageSlug, isNumericOnlySlug, writeWithUniqueContentSlug } from '@/lib/slug';
 import { applyFilter, doHook } from '@/lib/plugin';
 import { invalidateSiteCache } from '@/lib/cache';
 import { jsonError, jsonOk } from '@/lib/http';
@@ -14,6 +14,7 @@ import { resolveContentWritePolicy } from '@/lib/content-status';
 import { formatDateTimeLocal, parseDateTimeLocalToTimestamp } from '@/lib/timezone';
 import { eq, and, sql, inArray, isNull, or, type SQL } from 'drizzle-orm';
 import { validateFilteredContent, WriteFilterError } from '@/lib/write-filter';
+import { INTERNAL_PLUGIN_FIELD_PREFIX } from '@/lib/constants';
 
 const WRITABLE_CONTENT_TYPES = new Set(['post', 'post_draft', 'page', 'page_draft']);
 
@@ -28,13 +29,18 @@ function isPageContentType(type: string | null | undefined): boolean {
 /**
  * Save custom fields for a content item.
  * Handles the field[name], fieldNames[], fieldTypes[] form pattern from Typecho.
+ * Internal plugin-owned fields prefixed with `_plugin:` are preserved across
+ * user saves and cannot be overwritten from form submissions.
  */
 function buildCustomFieldStatements(db: any, cid: number | SQL, formData: FormData): any[] {
   const cidCondition = typeof cid === 'number'
     ? eq(schema.fields.cid, cid)
     : sql`${schema.fields.cid} = ${cid}`;
-  const statements = [db.delete(schema.fields).where(cidCondition)];
-  const fieldNames = formData.getAll('fieldNames[]').map((v: any) => v.toString().trim()).filter(Boolean);
+  const userOwnedField = sql`substr(${schema.fields.name}, 1, ${INTERNAL_PLUGIN_FIELD_PREFIX.length}) != ${INTERNAL_PLUGIN_FIELD_PREFIX}`;
+  const statements = [db.delete(schema.fields).where(and(cidCondition, userOwnedField))];
+  const fieldNames = formData.getAll('fieldNames[]')
+    .map((v: any) => v.toString().trim())
+    .filter((name) => !!name && !name.startsWith(INTERNAL_PLUGIN_FIELD_PREFIX));
   for (const name of fieldNames) {
     const type = formData.get(`fieldTypes[${name}]`)?.toString() || 'str';
     const rawValue = formData.get(`fieldValues[${name}]`)?.toString() || '';
@@ -412,6 +418,9 @@ export const POST: APIRoute = async ({ request }) => {
   }
 
   if (action === 'create') {
+    if (type === 'page' && slugInput && isNumericOnlySlug(slugInput)) {
+      return error(400, 'admin.content.pageSlugNumericNotAllowed', {}, 'Page slugs cannot be numbers only.');
+    }
     const initialPassword = passwordInput ?? null;
     const policy = resolveContentWritePolicy({
       kind: type,
@@ -460,8 +469,12 @@ export const POST: APIRoute = async ({ request }) => {
     contentData.status = finalPolicy.status;
     contentData.password = finalPolicy.password;
 
+    const desiredSlug = String(contentData.slug || '').trim();
+    if (type === 'page' && desiredSlug && isNumericOnlySlug(desiredSlug)) {
+      return error(400, 'admin.content.pageSlugNumericNotAllowed', {}, 'Page slugs cannot be numbers only.');
+    }
+
     const tagPlan = await prepareTagPlan(db, tags);
-    const desiredSlug = contentData.slug as string;
     let newCid = 0;
     let finalSlug = '';
     // CID is part of the established collision suffix (`slug-<cid>`), so
@@ -470,10 +483,11 @@ export const POST: APIRoute = async ({ request }) => {
     // identified primary-key collision with a fresh candidate.
     for (let idAttempt = 0; idAttempt < 4; idAttempt++) {
       const candidateCid = await getNextContentId(db);
+      const fallbackSlug = type === 'page' ? defaultPageSlug(candidateCid) : String(candidateCid);
       try {
         const created = await writeWithUniqueContentSlug(
           db,
-          desiredSlug || String(candidateCid),
+          desiredSlug || fallbackSlug,
           candidateCid,
           async (resolvedSlug) => {
             const createStatements: any[] = [
@@ -517,7 +531,7 @@ export const POST: APIRoute = async ({ request }) => {
             if (!insertedCid) throw new Error('content-create-batch-returned-no-id');
             return { cid: insertedCid, slug: resolvedSlug };
           },
-          String(candidateCid),
+          fallbackSlug,
         );
         newCid = created.cid;
         finalSlug = created.slug;
@@ -569,6 +583,14 @@ export const POST: APIRoute = async ({ request }) => {
     if (existingBaseType === 'page' && !isEditor) {
       return error(403, 'core.error.forbidden', {}, 'Forbidden');
     }
+    if (existingBaseType === 'page' && slugInput && isNumericOnlySlug(slugInput)) {
+      return error(400, 'admin.content.pageSlugNumericNotAllowed', {}, 'Page slugs cannot be numbers only.');
+    }
+    const fallbackSlug = existingBaseType === 'page' ? defaultPageSlug(cid) : String(cid);
+    const existingSafeSlug = existingBaseType === 'page' && existing.slug && isNumericOnlySlug(existing.slug)
+      ? ''
+      : (existing.slug || '');
+    const resolvedInputSlug = slugInput || existingSafeSlug || fallbackSlug;
     const existingCreated = existing.created || now;
     const updateCreated = createdInput === undefined
       ? existingCreated
@@ -603,7 +625,7 @@ export const POST: APIRoute = async ({ request }) => {
       });
       const revisionBaseline: Record<string, unknown> = {
         title,
-        slug: slugInput || existing.slug || String(cid),
+        slug: resolvedInputSlug,
         created: existing.created || updateCreated,
         modified: now,
         text,
@@ -639,6 +661,9 @@ export const POST: APIRoute = async ({ request }) => {
       } catch (error) {
         if (error instanceof WriteFilterError) return jsonError(400, error.message);
         throw error;
+      }
+      if (existingBaseType === 'page' && isNumericOnlySlug(String(revisionData.slug || '').trim())) {
+        return error(400, 'admin.content.pageSlugNumericNotAllowed', {}, 'Page slugs cannot be numbers only.');
       }
       const tagPlan = await prepareTagPlan(db, tags, cid);
       // D1 serializes these write batches. The existence check and insertion
@@ -681,7 +706,7 @@ export const POST: APIRoute = async ({ request }) => {
     });
     const protectedContentData: Record<string, unknown> = {
       title,
-      slug: slugInput || existing.slug || String(cid),
+      slug: resolvedInputSlug,
       created: updateCreated,
       modified: now,
       text,
@@ -716,11 +741,14 @@ export const POST: APIRoute = async ({ request }) => {
     });
     contentData.status = finalPolicy.status;
     contentData.password = finalPolicy.password;
+    if (existingBaseType === 'page' && isNumericOnlySlug(String(contentData.slug || '').trim())) {
+      return error(400, 'admin.content.pageSlugNumericNotAllowed', {}, 'Page slugs cannot be numbers only.');
+    }
     const tagPlan = await prepareTagPlan(db, tags, cid);
     const revisionIds = db.select({ cid: schema.contents.cid }).from(schema.contents)
       .where(and(eq(schema.contents.parent, cid), eq(schema.contents.type, 'revision')));
 
-    await writeWithUniqueContentSlug(db, contentData.slug as string || String(cid), cid, async (finalSlug) => {
+    await writeWithUniqueContentSlug(db, String(contentData.slug || '').trim() || fallbackSlug, cid, async (finalSlug) => {
       contentData.slug = finalSlug;
       const updateStatements: any[] = [
         db.update(schema.contents).set(contentData as any).where(eq(schema.contents.cid, cid)),
@@ -749,7 +777,7 @@ export const POST: APIRoute = async ({ request }) => {
         );
       }
       await db.batch(updateStatements as [any, ...any[]]);
-    });
+    }, fallbackSlug);
 
     const finishData = { ...existing, ...contentData, cid };
     if (!isDraft) {
@@ -766,7 +794,7 @@ export const POST: APIRoute = async ({ request }) => {
       ...contentData,
     });
 
-    const editUrl = type === 'page' ? `/admin/write-page?cid=${cid}` : `/admin/write-post?cid=${cid}`;
+    const editUrl = existingBaseType === 'page' ? `/admin/write-page?cid=${cid}` : `/admin/write-post?cid=${cid}`;
     return new Response(null, {
       status: 302,
       headers: { Location: editUrl },
@@ -824,6 +852,9 @@ export const POST: APIRoute = async ({ request }) => {
         )`,
       )));
     deleteStatements.push(
+      db.update(schema.contents)
+        .set({ parent: 0 })
+        .where(and(eq(schema.contents.type, 'attachment'), inArray(schema.contents.parent, deleteCids))),
       db.delete(schema.relationships).where(inArray(schema.relationships.cid, deleteCids)),
       db.delete(schema.comments).where(inArray(schema.comments.cid, deleteCids)),
       db.delete(schema.fields).where(inArray(schema.fields.cid, deleteCids)),

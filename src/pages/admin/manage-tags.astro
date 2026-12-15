@@ -77,7 +77,7 @@ const editTag: any = editRows[0] ?? null;
                   </td>
                   <td class="kit-hidden-mb">{tag.slug}</td>
                   <td>
-                    <a class="balloon-button left size-small" href={`/admin/manage-posts?tag=${tag.slug}`}>{tag.count || 0}</a>
+                    <a class="balloon-button left size-small" href={`/admin/manage-posts?tag=${encodeURIComponent(tag.slug || '')}`}>{tag.count || 0}</a>
                   </td>
                 </tr>
               ))

@@ -6,6 +6,7 @@ import type { RequestContext } from '@/lib/context';
 import { applyFilterSafely } from '@/lib/plugin';
 import { getRequestI18n, type CommentRow } from './common';
 import type { CommentNode, CommentOptions } from '@/lib/theme-props';
+import { normalizeHttpUrl } from '@/lib/url';
 
 async function filterCommentRow(ctx: RequestContext, comment: CommentRow): Promise<CommentRow> {
   const filtered = await applyFilterSafely(ctx, 'comment:data', { ...comment }, {
@@ -57,7 +58,7 @@ export async function buildCommentTree(
       coid: c.coid,
       author: c.author || getRequestI18n(ctx).t('core.comment.anonymous', {}, 'Anonymous'),
       mail: c.mail || '',
-      url: c.url || '',
+      url: (c.url ? normalizeHttpUrl(c.url) : null) || '',
       text: renderedTexts[index],
       created: c.created || 0,
       children: [],
@@ -131,6 +132,7 @@ export function buildCommentOptions(options: SiteOptions, securityToken: string)
   return {
     allowComment: true,
     requireMail: !!options.commentsRequireMail,
+    requireUrl: !!options.commentsRequireURL,
     showUrl: !!options.commentsShowUrl,
     showAvatar: !!options.commentsAvatar,
     avatarRating: options.commentsAvatarRating || 'G',

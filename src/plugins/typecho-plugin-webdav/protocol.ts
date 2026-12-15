@@ -2,10 +2,12 @@ import type { WebDavConfig, StorageMount, S3Object } from './types';
 import {
   resolveWebDavTarget, matchWebDavRoute,
   stripMountPrefix, isCollectionPath, href,
-  getWebDavClientIp, isWebDavClientBanned, recordWebDavAuthFailure,
-  clearWebDavAuthFailures, authenticate,
+  splitPath, hasPathTraversal,
+  getWebDavClientIp, isWebDavClientBannedPersistent, recordWebDavAuthFailurePersistent,
+  clearWebDavAuthFailuresPersistent, authenticate,
 } from './config';
 import { getStorageOps } from './adapters';
+import { getDb } from 'typecho/db';
 import { escapeXml } from '@/lib/escape';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 
@@ -13,6 +15,32 @@ import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 
 const ALLOWED_METHODS = 'OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE';
 const XML_HEADERS = { 'Content-Type': 'application/xml; charset=utf-8' };
+const DOWNLOAD_SANDBOX_CSP = "default-src 'none'; sandbox; style-src 'unsafe-inline'";
+
+function buildAttachmentDisposition(key: string): string {
+  const filename = key.split('/').filter(Boolean).pop() || '';
+  if (!filename) return 'attachment';
+  const asciiFallback = filename.replace(/["\\\r\n]/g, '_').replace(/[^\x20-\x7e]/g, '_') || 'download';
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
+}
+
+/**
+ * Harden downloaded storage objects so uploaded HTML/SVG files cannot execute
+ * scripts in the blog's origin when opened in a browser.
+ */
+export function hardenFileDownloadResponse(response: Response, key: string): Response {
+  if (response.status < 200 || response.status >= 300) return response;
+  const headers = new Headers(response.headers);
+  headers.set('Content-Disposition', buildAttachmentDisposition(key));
+  headers.set('Content-Security-Policy', DOWNLOAD_SANDBOX_CSP);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Cache-Control', 'private, no-store');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
 // --- XML / HTML Helpers ---
 
@@ -246,7 +274,8 @@ async function handleRead(
   method: string, mount: StorageMount, key: string,
   workerEnv?: Record<string, unknown>,
 ): Promise<Response> {
-  return getStorageOps(mount).read(key, method as 'GET' | 'HEAD', workerEnv);
+  const response = await getStorageOps(mount).read(key, method as 'GET' | 'HEAD', workerEnv);
+  return hardenFileDownloadResponse(response, key);
 }
 
 async function handlePut(
@@ -257,16 +286,18 @@ async function handlePut(
 
   // WebDAV is not an unbounded write channel: uploads share the admin upload
   // ceiling, so a single PUT cannot fill the bucket (or buffer the isolate)
-  // without limit. Content-Length is checked up front, and chunked uploads are
-  // aborted by the counting stream below.
+  // without limit. Buffer into a known-length Uint8Array because R2 bucket.put
+  // and S3 PUT reject unknown-length TransformStreams on Cloudflare Workers.
   const declaredLength = Number(request.headers.get('content-length'));
   if (Number.isFinite(declaredLength) && declaredLength > MAX_PUT_BYTES) {
     return new Response('Payload Too Large', { status: 413 });
   }
 
   const contentType = request.headers.get('content-type') || undefined;
-  const body = request.body ? limitRequestBody(request.body, MAX_PUT_BYTES) : request.body;
   try {
+    const body = request.body
+      ? await readBoundedStreamBytes(request.body, MAX_PUT_BYTES)
+      : new Uint8Array(0);
     return await getStorageOps(mount).write(key, body, contentType, workerEnv);
   } catch (error) {
     if (error instanceof Error && error.message === PUT_TOO_LARGE) {
@@ -280,22 +311,36 @@ async function handlePut(
 const MAX_PUT_BYTES = REQUEST_BODY_LIMITS.uploadFile;
 const PUT_TOO_LARGE = 'webdav-payload-too-large';
 
-/** Abort a streamed upload as soon as it passes the ceiling. */
-function limitRequestBody(
+/** Read a stream up to maxBytes into a known-length Uint8Array, aborting immediately on overflow. */
+async function readBoundedStreamBytes(
   body: ReadableStream<Uint8Array>,
   maxBytes: number,
-): ReadableStream<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
   let total = 0;
-  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      total += chunk.byteLength;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
       if (total > maxBytes) {
-        controller.error(new Error(PUT_TOO_LARGE));
-        return;
+        await reader.cancel().catch(() => {});
+        throw new Error(PUT_TOO_LARGE);
       }
-      controller.enqueue(chunk);
-    },
-  }));
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const result = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
 }
 
 async function handleMkcol(mount: StorageMount, key: string, workerEnv?: Record<string, unknown>): Promise<Response> {
@@ -335,6 +380,11 @@ async function handleCopyMove(
   if (destination.mountName !== sourceMount.mount || !destination.key || destination.key.endsWith('/')) {
     return new Response('Cross-mount or collection copy is not supported', { status: 409 });
   }
+  // RFC 4918 §9.8.5 / §9.9.4: copying or moving a resource onto itself must
+  // never overwrite-and-delete the original object.
+  if (destination.mountName === sourceMount.mount && destination.key === sourceKey) {
+    return new Response('Source and destination are the same', { status: 403 });
+  }
 
   const overwrite = (request.headers.get('overwrite') || 'T').toUpperCase() !== 'F';
   if (!overwrite) {
@@ -354,25 +404,30 @@ export async function handleWebDavRequest(config: WebDavConfig, relativePath: st
   const request = extra.request!;
   if (request.method === 'OPTIONS') return optionsResponse();
 
-  if (!extra.db) return new Response('Database unavailable', { status: 503 });
+  if (!extra.db && !extra.env?.DB) return new Response('Database unavailable', { status: 503 });
   const clientIp = getWebDavClientIp(request);
   const hasBasicAuthAttempt = /^Basic\s+/i.test(request.headers.get('authorization') || '');
-  if (hasBasicAuthAttempt && isWebDavClientBanned(config, clientIp)) {
+
+  // Always verify Basic Auth credentials and fail-ban state against a fresh
+  // first-primary D1 session when a raw D1 binding is available so bans,
+  // password resets, and role changes apply immediately across isolates.
+  const authDb = extra.env?.DB ? getDb(extra.env.DB as D1Database, 'first-primary') : extra.db;
+  if (hasBasicAuthAttempt && await isWebDavClientBannedPersistent(authDb, config, clientIp)) {
     return new Response('Too many failed login attempts', {
       status: 429,
       headers: { 'Cache-Control': 'no-store', 'Retry-After': String(config.failBanSeconds) },
     });
   }
 
-  const authResult = await authenticate(request, extra.db as any);
+  const authResult = await authenticate(request, authDb as any);
   if (authResult instanceof Response) {
     if (hasBasicAuthAttempt && authResult.status === 401) {
-      recordWebDavAuthFailure(config, clientIp);
+      await recordWebDavAuthFailurePersistent(authDb, config, clientIp);
     }
     return authResult;
   }
   if (hasBasicAuthAttempt) {
-    clearWebDavAuthFailures(clientIp);
+    await clearWebDavAuthFailuresPersistent(authDb, clientIp);
   }
 
   const depthHeader = (request.headers.get('depth') || '1').toLowerCase();
@@ -383,6 +438,13 @@ export async function handleWebDavRequest(config: WebDavConfig, relativePath: st
 
   const target = resolveWebDavTarget(config, relativePath);
   if (!target) {
+    const cleanedRelative = relativePath.replace(/^\/+|\/+$/g, '');
+    if (cleanedRelative !== '') {
+      if (hasPathTraversal(splitPath(relativePath))) {
+        return new Response('Bad Request', { status: 400 });
+      }
+      return new Response('Not Found', { status: 404 });
+    }
     if (request.method === 'PROPFIND') return propfindRoot(config, depth);
     if (request.method === 'GET' || request.method === 'HEAD') return browserRootListing(config, request.method);
     return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'OPTIONS, PROPFIND' } });
@@ -442,15 +504,35 @@ export function createStorageAdapter(config: WebDavConfig) {
       if (!target) return null;
       return getStorageOps(target.mount).meta(target.key, workerEnv);
     },
-    read(path: string, workerEnv?: Record<string, unknown>) {
+    async read(path: string, workerEnv?: Record<string, unknown>) {
       const { ops, key } = resolve(path);
-      return ops.read(key, 'GET', workerEnv);
+      const response = await ops.read(key, 'GET', workerEnv);
+      return hardenFileDownloadResponse(response, key);
     },
-    async write(path: string, body: ReadableStream<Uint8Array> | null, contentType: string, workerEnv?: Record<string, unknown>) {
+    async write(path: string, body: ReadableStream<Uint8Array> | Uint8Array | null, contentType: string, workerEnv?: Record<string, unknown>) {
       const { ops, key } = resolve(path);
       if (!key || key.endsWith('/')) throw new Error('Invalid target');
-      const response = await ops.write(key, body, contentType, workerEnv);
+      const payload: Uint8Array<ArrayBuffer> = body instanceof ReadableStream
+        ? await readBoundedStreamBytes(body, MAX_PUT_BYTES)
+        : (body ? new Uint8Array(body) : new Uint8Array(0));
+      const response = await ops.write(key, payload, contentType, workerEnv);
       if (!response.ok) throw new Error(`Storage write failed (${response.status})`);
+      return response;
+    },
+    async move(srcPath: string, destPath: string, workerEnv?: Record<string, unknown>) {
+      const src = resolve(srcPath);
+      const dest = resolve(destPath);
+      if (!src.key || src.key.endsWith('/') || !dest.key || dest.key.endsWith('/')) {
+        throw new Error('Invalid target');
+      }
+      if (src.mount.mount !== dest.mount.mount) {
+        throw new Error('Cross-mount rename is not supported');
+      }
+      if (src.key === dest.key) {
+        throw new Error('Source and destination are the same');
+      }
+      const response = await src.ops.move(src.key, dest.key, workerEnv);
+      if (!response.ok) throw new Error(`Rename failed (${response.status})`);
       return response;
     },
     async mkdir(path: string, workerEnv?: Record<string, unknown>) {

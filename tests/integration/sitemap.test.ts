@@ -201,4 +201,22 @@ describe('GET /sitemap.xml and sitemap shards', () => {
     const response = await sitemapShard({ params: { part }, url, locals: {} } as any);
     expect(response.status).toBe(404);
   });
+
+  it('excludes password-protected posts and pages from both index and shard XML', async () => {
+    await testDb.insert(schema.contents).values([
+      { title: 'Public Post', slug: 'public-post', type: 'post', status: 'publish', created: 1_000, modified: 1_000, password: '' },
+      { title: 'Locked Post', slug: 'locked-post', type: 'post', status: 'publish', created: 1_000, modified: 1_000, password: 'secret' },
+      { title: 'Locked Page', slug: 'locked-page', type: 'page', status: 'publish', created: 1_000, modified: 1_000, password: 'secret' },
+    ]);
+
+    const index = await sitemapIndex({ locals: {} } as any);
+    const locations = indexLocations(await index.text());
+    expect(locations).toHaveLength(1);
+
+    const shard = await sitemapShard({ params: { part: '1' }, url: locations[0], locals: {} } as any);
+    const xml = await shard.text();
+    expect(indexLocations(xml).map(location => location.href)).toEqual([`${SITE_URL}/posts/public-post/`]);
+    expect(xml).not.toContain('locked-post');
+    expect(xml).not.toContain('locked-page');
+  });
 });

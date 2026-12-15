@@ -544,7 +544,9 @@ function normalizeConfigValue(field: ConfigField, value: unknown): unknown {
     // plugin, so membership cannot be checked here. Bound the shape instead;
     // the owning plugin re-validates the value in plugin:config:beforeSave.
     if (isCapabilityOptionSource(field.optionsSource)) {
-      return isDynamicOptionValue(candidate) ? candidate : normalizeScalarFallback(field, '');
+      return isDynamicOptionValue(candidate) && !disabledOptions(field).has(candidate)
+        ? candidate
+        : normalizeScalarFallback(field, '');
     }
     if ((!field.options || Object.hasOwn(field.options, candidate)) && !disabledOptions(field).has(candidate)) {
       return candidate;

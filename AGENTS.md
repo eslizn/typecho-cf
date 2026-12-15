@@ -68,7 +68,7 @@
         ├─ 生成 CSRF token
         └─ 触发 request:begin hook
      → 路由匹配（.astro 页面 或 .ts API 端点）
-     → 布局渲染（Base.astro → Blog.astro 或 Admin.astro）
+     → 布局渲染（Base.astro → 主题组件 或 Admin.astro）
 ```
 
 ### 3.2 模块依赖图
@@ -283,7 +283,7 @@ WebDAV 插件的文件管理器是完整参考实现：`admin:page` 返回包含
 - Consumer 从请求 Hook extra 的 `capabilityRuntime` 取得上下文，通过 SDK `resolveCapability(runtime, { capability, minVersion?, ownerPluginId? })` 解析；未指定 owner 时多个实现返回 `ambiguous`，不得静默按注册顺序选择
 - Capability 默认仅用于 HTTP；注册时使用 `scope: 'any'` 可在 Cron 和消费等非 HTTP 上下文中解析。解析成功结果携带 `backgroundAvailable`（`scope: 'any'` 时为 true）；`resolveTaskQueue` 会拒绝只能在 HTTP 解析的 `tasks.queue` provider，避免入队成功但后台永远无法消费。任务 provider 使用此 scope，详见第 13 节。
 - Consumer 必须处理 `unavailable`、`ambiguous`、`version-mismatch`、`factory-failed` 和能力调用错误，并自行实现可选功能降级；Capability 不执行 Consumer 提供的工具/函数
-- 当前 AI 能力目录由 `typecho-plugin-ai` 提供：`ai.chat.generate` 负责对话生成，`ai.models.list` 发布模型清单——只发布设置了 `alias` 且已启用、支持文本对话的模型，按别名跨 Provider 合并去重（供其他插件的配置下拉与保存前校验使用，服务需实现 `listOptions()`）；Scribe 通过这两个能力消费 AI 插件，不再自带 endpoint / apiKey。`ai.image.generate`、`ai.audio.speech.generate`、`ai.audio.transcribe`、`ai.embeddings.create` 是预留 ID，不代表已有实现
+- 当前 AI 能力目录由 `typecho-plugin-ai` 提供：`ai.chat.generate` 负责对话生成，`ai.models.list` 发布模型清单——包含所有已启用、支持文本对话的模型，配置了 `alias` 时使用别名、未配置 `alias` 时使用上游原名，按逻辑名跨 Provider 合并去重（供其他插件的配置下拉与保存前校验使用，服务需实现 `listOptions()`）；Scribe 通过这两个能力消费 AI 插件，不再自带 endpoint / apiKey。`ai.image.generate`、`ai.audio.speech.generate`、`ai.audio.transcribe`、`ai.embeddings.create` 是预留 ID，不代表已有实现
 
 ### 6.6 Hook 触发点
 
@@ -580,7 +580,8 @@ src/
 │   └── url.ts                       # URL 规范化与校验
 ├── integrations/
 │   ├── plugin-loader.ts             # 构建时插件发现
-│   └── theme-loader.ts              # 构建时主题发现
+│   ├── theme-loader.ts              # 构建时主题发现
+│   └── client-loader.ts             # 构建时客户端脚本打包
 ├── pages/
 │   ├── contents/                  # 内容统一渲染入口 contents/[cid].astro（文章/页面/草稿，permalink 重写目标）
 │   ├── admin/                       # 管理后台页面
@@ -597,8 +598,9 @@ src/
 │   ├── typecho-plugin-antispam/     # 反垃圾评论（参考基础插件）
 │   ├── typecho-plugin-webdav/       # WebDAV 协议 + 文件管理器（参考高级插件）
 │   ├── typecho-plugin-turnstile/    # Cloudflare Turnstile 人机验证
+│   ├── typecho-plugin-ai/           # AI 模型网关与 ai.chat.generate / ai.models.list 能力提供方
 │   ├── typecho-plugin-scribe/       # AI 写作辅助
-│   ├── typecho-plugin-queue/ # 任务 Queue provider + 观测
+│   ├── typecho-plugin-queue/        # 任务 Queue provider + 观测
 │   └── typecho-plugin-wechat-publisher/ # WechatPublisher
 └── themes/                          # 内置主题（工作区包）
     └── README.md                    # 主题开发完整规范
@@ -607,9 +609,10 @@ tests/
 ├── helpers.ts                       # 测试工具函数 (createTestDb, seedAdmin, makeAuthCookie)
 ├── __mocks__/cloudflare-workers.ts  # cloudflare:workers stub + caches mock
 ├── unit/                            # 单元测试
-└── integration/                     # 集成测试
+├── integration/                     # 集成测试
+└── astro/                           # Astro Container 模板渲染测试
 scripts/
-├── ops.mjs                          # 运营工具分发入口（db/user/extensions/queues）
+├── ops.mjs                          # 运营工具分发入口（db/user）
 ├── migrate.ts                       # PHP Typecho 数据迁移
 └── reset-password.ts                # 密码重置工具
 ```

@@ -58,6 +58,11 @@ export async function loadCommon(ctx: RequestContext, requestUrl: string, withSi
           options.cacheVersion,
           getRequestBundleName(ctx),
           options.timezone,
+          {
+            postsListSize: options.postsListSize,
+            commentsListSize: options.commentsListSize,
+            commentsShowCommentOnly: !!options.commentsShowCommentOnly,
+          },
         )
       : Promise.resolve(EMPTY_SIDEBAR),
     loadNavPages(db, urls.siteUrl, options.pagePattern as string | undefined, options.cacheVersion, getRequestI18n(ctx), getRequestBundleName(ctx), options.timezone),

@@ -190,4 +190,22 @@ describe('GET /usr/uploads/[...path]', () => {
     expect(await response.text()).toBe('uncached image');
     putSpy.mockRestore();
   });
+
+  it('returns 304 with security headers for weak and list-formatted If-None-Match ETags', async () => {
+    mockBucketHead.mockResolvedValue({ httpEtag: '"current-etag"' });
+
+    const res = await GET({
+      params: { path: 'logo.png' },
+      locals: {},
+      request: new Request('https://example.com/usr/uploads/logo.png', {
+        headers: { 'If-None-Match': '"other", W/"current-etag"' },
+      }),
+    } as any);
+
+    expect(res.status).toBe(304);
+    expect(res.headers.get('ETag')).toBe('"current-etag"');
+    expect(res.headers.get('Content-Security-Policy') || '').toContain("default-src 'none'");
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(mockBucketGet).not.toHaveBeenCalled();
+  });
 });

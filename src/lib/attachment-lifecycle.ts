@@ -31,6 +31,8 @@ interface ParsedTarget {
   path: string | null;
 }
 
+const D1_IN_CHUNK_SIZE = 80;
+
 export async function deleteAttachments(
   context: AttachmentLifecycleContext,
   cids: readonly number[],
@@ -39,9 +41,14 @@ export async function deleteAttachments(
   const result: AttachmentDeletionResult = { deleted: [], forbidden: [], missing: [], orphanRisk: [] };
   if (requested.length === 0) return result;
 
-  const idList = sql.join(requested.map(id => sql`${id}`), sql`, `);
-  const rows = await context.db.select().from(schema.contents)
-    .where(sql`${schema.contents.cid} IN (${idList})`);
+  const rows: Array<typeof schema.contents.$inferSelect> = [];
+  for (let offset = 0; offset < requested.length; offset += D1_IN_CHUNK_SIZE) {
+    const chunk = requested.slice(offset, offset + D1_IN_CHUNK_SIZE);
+    const idList = sql.join(chunk.map(id => sql`${id}`), sql`, `);
+    const chunkRows = await context.db.select().from(schema.contents)
+      .where(sql`${schema.contents.cid} IN (${idList})`);
+    rows.push(...chunkRows);
+  }
   const byId = new Map(rows.map(row => [row.cid, row]));
   const isAdmin = hasPermission(context.actor.group || 'visitor', 'administrator');
   const targets: ParsedTarget[] = [];
@@ -62,6 +69,27 @@ export async function deleteAttachments(
     targets.push({ cid, meta, path });
   }
 
+  if (targets.length > 0) {
+    const targetIds = targets.map(target => target.cid);
+    const deleteStatements = [];
+    for (let offset = 0; offset < targetIds.length; offset += D1_IN_CHUNK_SIZE) {
+      const chunk = targetIds.slice(offset, offset + D1_IN_CHUNK_SIZE);
+      const deleteList = sql.join(chunk.map(id => sql`${id}`), sql`, `);
+      deleteStatements.push(
+        context.db.delete(schema.contents)
+          .where(sql`${schema.contents.cid} IN (${deleteList})`),
+      );
+    }
+    if (deleteStatements.length === 1) {
+      await deleteStatements[0];
+    } else {
+      await context.db.batch(deleteStatements as [any, ...any[]]);
+    }
+    result.deleted.push(...targetIds);
+  }
+
+  // External side effects (R2 object removal and plugin hooks) run only after
+  // the D1 delete commits, so a failed DB write never leaves dangling pointers.
   const storageResults = await Promise.allSettled(targets.map(async target => {
     if (!target.path) return;
     if (!context.bucket) throw new Error('R2 binding unavailable');
@@ -85,13 +113,6 @@ export async function deleteAttachments(
     });
   }
 
-  if (targets.length > 0) {
-    const targetIds = targets.map(target => target.cid);
-    const deleteList = sql.join(targetIds.map(id => sql`${id}`), sql`, `);
-    await context.db.delete(schema.contents)
-      .where(sql`${schema.contents.cid} IN (${deleteList})`);
-    result.deleted.push(...targetIds);
-  }
   return result;
 }
 

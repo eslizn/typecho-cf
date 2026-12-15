@@ -97,6 +97,22 @@ export async function preparePostData(
   const passwordVerified = hasPassword
     && !!suppliedPassword
     && timeSafeEqual(suppliedPassword, contentRow.password as string);
+  const isPasswordLocked = hasPassword && !passwordVerified;
+  const emptyCommentPage = {
+    rows: [],
+    pagination: {
+      enabled: false,
+      currentPage: 1,
+      totalPages: 1,
+      totalComments: 0,
+      pageSize: Number(options.commentsPageSize) || 20,
+      pages: [1],
+      pageUrls: {},
+      prevUrl: null,
+      nextUrl: null,
+    },
+    replyLinks: undefined,
+  };
 
   // Keep all content-specific reads in one D1 round trip while the common
   // chrome data loads independently.
@@ -140,7 +156,9 @@ export async function preparePostData(
         .orderBy(asc(schema.contents.created))
         .limit(1),
     ]),
-    loadCommentPage(db, cidNum, options, requestUrl, contentRow.commentsNum ?? null, options.cacheVersion),
+    isPasswordLocked
+      ? Promise.resolve(emptyCommentPage)
+      : loadCommentPage(db, cidNum, options, requestUrl, contentRow.commentsNum ?? null, options.cacheVersion),
   ]);
   const author = authorRows[0] ?? null;
   const allComments = commentPage.rows;
@@ -157,8 +175,10 @@ export async function preparePostData(
     permalink: buildTagLink(m.slug || '', urls.siteUrl),
   }));
 
-  const commentTree = await buildCommentTree(ctx, allComments, options, commentPage.replyLinks);
-  const gravatarMap = options.commentsAvatar
+  const commentTree = isPasswordLocked
+    ? []
+    : await buildCommentTree(ctx, allComments, options, commentPage.replyLinks);
+  const gravatarMap = !isPasswordLocked && options.commentsAvatar
     ? await buildGravatarMap(allComments, options.commentsAvatarRating || 'G')
     : {};
 
@@ -269,15 +289,35 @@ export async function preparePageData(
   const passwordVerified = hasPassword
     && !!suppliedPassword
     && timeSafeEqual(suppliedPassword, pageRow.password as string);
+  const isPasswordLocked = hasPassword && !passwordVerified;
+  const emptyCommentPage = {
+    rows: [],
+    pagination: {
+      enabled: false,
+      currentPage: 1,
+      totalPages: 1,
+      totalComments: 0,
+      pageSize: Number(options.commentsPageSize) || 20,
+      pages: [1],
+      pageUrls: {},
+      prevUrl: null,
+      nextUrl: null,
+    },
+    replyLinks: undefined,
+  };
 
   const [commentPage, common] = await Promise.all([
-    loadCommentPage(db, pageRow.cid, options, requestUrl, pageRow.commentsNum ?? null, options.cacheVersion),
+    isPasswordLocked
+      ? Promise.resolve(emptyCommentPage)
+      : loadCommentPage(db, pageRow.cid, options, requestUrl, pageRow.commentsNum ?? null, options.cacheVersion),
     loadCommon(ctx, requestUrl),
   ]);
   const allComments = commentPage.rows;
 
-  const commentTree = await buildCommentTree(ctx, allComments, options, commentPage.replyLinks);
-  const gravatarMap = options.commentsAvatar
+  const commentTree = isPasswordLocked
+    ? []
+    : await buildCommentTree(ctx, allComments, options, commentPage.replyLinks);
+  const gravatarMap = !isPasswordLocked && options.commentsAvatar
     ? await buildGravatarMap(allComments, options.commentsAvatarRating || 'G')
     : {};
   const allowComment = pageRow.allowComment === '1';

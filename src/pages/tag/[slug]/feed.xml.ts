@@ -37,12 +37,13 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
     );
   }
 
+  const encodedSlug = encodeURIComponent(slug);
   const config = {
     title: i18n.t('feed.tag.title', { siteTitle: options.title, tag: tag.name || '' }, `${options.title} - Tag: ${tag.name || ''}`),
-    link: `${urls.siteUrl}/tag/${slug}/`,
+    link: `${urls.siteUrl}/tag/${encodedSlug}/`,
     description: '',
     // Self-referencing <atom:link rel="self"> must point at this feed, not the site root.
-    feedUrl: `${urls.siteUrl}/tag/${slug}/feed.xml`,
+    feedUrl: `${urls.siteUrl}/tag/${encodedSlug}/feed.xml`,
     i18n,
     lastBuildDate: items[0]?.date || new Date(),
   };

@@ -1,12 +1,14 @@
 import type { APIRoute } from 'astro';
+import { eq } from 'drizzle-orm';
 import { schema } from '@/db';
+import { canManageResource, hasPermission } from '@/lib/auth';
 import { isAdminActionResponse, jsonAdminActionError, requireAdminAction } from '@/lib/admin-auth';
 import { uploadToR2, UploadError } from '@/lib/upload';
 import { deleteAttachments } from '@/lib/attachment-lifecycle';
 import { applyFilter, doHook } from '@/lib/plugin';
 import { trackSlidingWindow } from '@/lib/login-rate-limit';
 import { REQUEST_BODY_LIMITS, UPLOAD_RATE_LIMIT } from '@/lib/constants';
-import { InputError, inputErrorMessage, readBoundedFormData } from '@/lib/input';
+import { InputError, inputErrorMessage, parsePositiveInteger, readBoundedFormData } from '@/lib/input';
 import { jsonError, jsonOk } from '@/lib/http';
 import { i18nMessage } from '@/lib/i18n';
 import { env } from 'cloudflare:workers';
@@ -31,6 +33,8 @@ function isImageType(mime: string): boolean {
   return mime.startsWith('image/');
 }
 
+const ATTACHABLE_PARENT_TYPES = new Set(['post', 'post_draft', 'page', 'page_draft']);
+
 export const POST: APIRoute = async ({ request }) => {
   const ctx = await requireAdminAction(request, 'contributor', { maxBodyBytes: REQUEST_BODY_LIMITS.uploadEnvelope });
   if (isAdminActionResponse(ctx)) return jsonAdminActionError(request, ctx);
@@ -52,6 +56,29 @@ export const POST: APIRoute = async ({ request }) => {
       return jsonError(400, i18nMessage('admin.upload.fileRequired', 'No file was uploaded.'), undefined, ctx.i18n);
     }
 
+    const rawParent = formData.get('cid')?.toString()?.trim() || '';
+    let parentCid = 0;
+    if (rawParent && rawParent !== '0') {
+      const parsedParent = parsePositiveInteger(rawParent);
+      if (!parsedParent) {
+        return jsonError(400, i18nMessage('core.error.badRequest', 'Bad Request'), undefined, ctx.i18n);
+      }
+      const parentRow = await db.query.contents.findFirst({
+        where: eq(schema.contents.cid, parsedParent),
+      });
+      if (!parentRow || !ATTACHABLE_PARENT_TYPES.has(parentRow.type || '')) {
+        return jsonError(404, i18nMessage('core.error.notFound', 'Not Found'), undefined, ctx.i18n);
+      }
+      const isPageParent = parentRow.type === 'page' || parentRow.type === 'page_draft';
+      if (
+        !canManageResource(ctx.user, parentRow)
+        || (isPageParent && !hasPermission(ctx.user.group || 'visitor', 'editor'))
+      ) {
+        return jsonError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, ctx.i18n);
+      }
+      parentCid = parsedParent;
+    }
+
     // upload:before — plugins can reject the upload by
     // returning { rejected: 'reason' } in the filter result.
     const beforeResult = await applyFilter(pluginCtx, 'upload:before', { rejected: null as string | null }, {
@@ -65,25 +92,31 @@ export const POST: APIRoute = async ({ request }) => {
     const bucket = env.BUCKET;
     const result = await uploadToR2(bucket, file, options.siteUrl, options.attachmentTypes);
 
-    // Create attachment content record
+    // Create attachment content record; roll back the R2 object if D1 fails.
     const now = Math.floor(Date.now() / 1000);
-    const inserted = await db.insert(schema.contents).values({
-      title: result.name,
-      slug: `attachment-${crypto.randomUUID()}`,
-      created: now,
-      modified: now,
-      text: JSON.stringify({
-        name: result.name,
-        path: result.path,
-        size: result.size,
-        type: result.type,
-        url: result.url,
-      }),
-      authorId: ctx.uid,
-      type: 'attachment',
-      status: 'publish',
-      parent: parseInt(formData.get('cid')?.toString() || '0', 10),
-    }).returning({ cid: schema.contents.cid });
+    let inserted: Array<{ cid: number }>;
+    try {
+      inserted = await db.insert(schema.contents).values({
+        title: result.name,
+        slug: `attachment-${crypto.randomUUID()}`,
+        created: now,
+        modified: now,
+        text: JSON.stringify({
+          name: result.name,
+          path: result.path,
+          size: result.size,
+          type: result.type,
+          url: result.url,
+        }),
+        authorId: ctx.uid,
+        type: 'attachment',
+        status: 'publish',
+        parent: parentCid,
+      }).returning({ cid: schema.contents.cid });
+    } catch (insertError) {
+      await bucket.delete(result.path).catch(() => undefined);
+      throw insertError;
+    }
 
     // Return format compatible with Typecho's file-upload-js.php
     // [url, {cid, title, url, bytes, isImage}]

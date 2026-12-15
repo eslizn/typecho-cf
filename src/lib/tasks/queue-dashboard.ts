@@ -54,12 +54,25 @@ export type TaskQueueDashboardState =
     snapshot: null;
   };
 
+const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
+
+function isQueueResourceSnapshot(value: unknown): value is QueueResourceSnapshot {
+  if (value === null || typeof value !== 'object') return false;
+  const item = value as { key?: unknown; name?: unknown; consumers?: unknown };
+  return typeof item.key === 'string'
+    && typeof item.name === 'string'
+    && Array.isArray(item.consumers);
+}
+
 function isQueueDashboardSnapshot(value: unknown): value is QueueDashboardSnapshot {
   if (value === null || typeof value !== 'object') return false;
   const candidate = value as { queues?: unknown; api?: unknown; refreshedAt?: unknown };
   const api = candidate.api as { configured?: unknown; available?: unknown } | null;
   return Array.isArray(candidate.queues)
+    && candidate.queues.every(isQueueResourceSnapshot)
     && typeof candidate.refreshedAt === 'number'
+    && Number.isFinite(candidate.refreshedAt)
+    && Math.abs(candidate.refreshedAt) <= MAX_VALID_DATE_MS
     && api !== null
     && typeof api === 'object'
     && typeof api.configured === 'boolean'
@@ -78,7 +91,9 @@ export function isTaskQueueDashboardEnabled(
   if (defaultProvider.requested) return true;
   if (!runtime) return false;
   const resolved = resolveTaskQueue(runtime);
-  return resolved.ok || (resolved.candidates?.length ?? 0) > 0;
+  return resolved.ok
+    || resolved.reason === 'factory-failed'
+    || (resolved.candidates?.length ?? 0) > 0;
 }
 
 export async function readTaskQueueDashboard(

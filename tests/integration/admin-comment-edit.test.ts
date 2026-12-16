@@ -66,14 +66,20 @@ describe('POST /api/admin/comment', () => {
     expect(await res.text()).toContain(expected);
   });
 
-  it('rejects a non-owner editor and cross-origin requests', async () => {
+  it('rejects a non-owner contributor and cross-origin requests, while allowing editors to edit comments', async () => {
     const comment = await seedComment(3);
-    const [editor] = await db.insert(schema.users).values({ name: 'editor', password: 'hash', mail: 'editor@example.com', group: 'editor', authCode: 'editor-code' }).returning();
-    const cookie = await makeAuthCookie(db, editor.uid, 'editor-code', secret);
-    const forbidden = await POST({ request: await request({ coid: String(comment.coid), author: 'x', text: 'x' }, cookie), url: new URL('https://example.com/api/admin/comment') } as any);
+    const [contributor] = await db.insert(schema.users).values({ name: 'contrib', password: 'hash', mail: 'contrib@example.com', group: 'contributor', authCode: 'contrib-code' }).returning();
+    const contribCookie = await makeAuthCookie(db, contributor.uid, 'contrib-code', secret);
+    const forbidden = await POST({ request: await request({ coid: String(comment.coid), author: 'x', text: 'x' }, contribCookie), url: new URL('https://example.com/api/admin/comment') } as any);
     expect(forbidden.status).toBe(403);
-    const crossOrigin = await POST({ request: await request({ coid: String(comment.coid), author: 'x', text: 'x' }, cookie, 'https://evil.example'), url: new URL('https://example.com/api/admin/comment') } as any);
+
+    const [editor] = await db.insert(schema.users).values({ name: 'editor', password: 'hash', mail: 'editor@example.com', group: 'editor', authCode: 'editor-code' }).returning();
+    const editorCookie = await makeAuthCookie(db, editor.uid, 'editor-code', secret);
+    const crossOrigin = await POST({ request: await request({ coid: String(comment.coid), author: 'x', text: 'x' }, editorCookie, 'https://evil.example'), url: new URL('https://example.com/api/admin/comment') } as any);
     expect(crossOrigin.status).toBe(403);
+
+    const allowed = await POST({ request: await request({ coid: String(comment.coid), author: 'EditedByEditor', text: 'Edited text' }, editorCookie), url: new URL('https://example.com/api/admin/comment') } as any);
+    expect(allowed.status).toBe(302);
   });
 
   it('does not allow a filter to change protected comment identity fields', async () => {

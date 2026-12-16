@@ -1,11 +1,15 @@
 import type { APIRoute } from 'astro';
 import { getDb, schema } from '@/db';
 import { loadOptions } from '@/lib/options';
-import { getAuthCookies, validateAuthToken, validateCommentToken, timeSafeEqual } from '@/lib/auth';
+import { getAuthCookies, hasPermission, validateAuthToken, validateCommentToken, timeSafeEqual } from '@/lib/auth';
 import { setActivatedPlugins, parseActivatedPlugins, applyFilter, doHook, type HookContext } from '@/lib/plugin';
 import { invalidateSiteCache } from '@/lib/cache';
 import { getClientIp, getRequestCoreContextFromLocals, getRequestI18n } from '@/lib/context';
 import { buildPermalink } from '@/lib/content';
+import { isCommentAutoClosed } from '@/lib/content-visibility';
+import { verifyContentPasswordCookie } from '@/lib/content-password';
+import { buildUnapprovedCommentCookieHeader } from '@/lib/pending-comment';
+import { decodePathnameForMatching } from '@/lib/permalink-pattern';
 import { normalizeHttpUrl } from '@/lib/url';
 import { isSameOriginRequest } from '@/lib/admin-auth';
 import { eq, and, getTableColumns, sql } from 'drizzle-orm';
@@ -59,6 +63,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
     }
     parent = Number.parseInt(rawParent, 10);
   }
+  if (parent > 0 && !options.commentsThreaded) {
+    return error(400, 'comment.parentNotFound', {}, 'The parent comment does not exist.');
+  }
   const text = formData.get('text')?.toString()?.trim() || '';
   let author = formData.get('author')?.toString()?.trim() || '';
   let mail = formData.get('mail')?.toString()?.trim() || '';
@@ -88,10 +95,30 @@ export const POST: APIRoute = async ({ request, locals }) => {
     return error(404, 'comment.contentNotFound', {}, 'The post does not exist.');
   }
 
+  let userId = 0;
+  const ownerId = content.authorId || 0;
+  let isPrivilegedCommenter = false;
+
+  if (authResult) {
+    userId = authResult.uid;
+    // Logged-in users always comment under their account identity without
+    // falling back to unvalidated form fields.
+    author = authResult.user.screenName || authResult.user.name || '';
+    mail = authResult.user.mail || '';
+    url = authResult.user.url || '';
+    isPrivilegedCommenter = hasPermission(authResult.user.group || 'visitor', 'editor')
+      || (userId > 0 && userId === ownerId);
+  }
+
+  const isOwnPrivatePost =
+    content.type === 'post' &&
+    content.status === 'private' &&
+    userId > 0 &&
+    userId === ownerId;
   const isPublicContent =
     (content.type === 'post' || content.type === 'page') &&
     (content.status === 'publish' || content.status === 'hidden');
-  if (!isPublicContent) {
+  if (!isPublicContent && !isOwnPrivatePost) {
     return error(403, 'comment.targetUnavailable', {}, 'Comments are not available for this content.');
   }
 
@@ -105,35 +132,35 @@ export const POST: APIRoute = async ({ request, locals }) => {
     return error(403, 'comment.closed', {}, 'Comments are closed.');
   }
 
-  // Encrypted-post gate: allow commenting only when the submitter has
-  // presented the correct password. The frontend post/page form injects
-  // a hidden `password` field on the comment form so the same value that
-  // decrypted the post authenticates the comment. Use a constant-time
-  // comparator so response latency doesn't leak the stored password.
-  if (content.password) {
+  // Encrypted-post gate: allow commenting for the post author/editors, or when
+  // the visitor unlocked the content via the signed HttpOnly cookie (or supplied
+  // the matching password directly for API compatibility).
+  if (content.password && !isPrivilegedCommenter) {
     const suppliedPassword = formData.get('password')?.toString() || '';
-    if (!timeSafeEqual(suppliedPassword, content.password)) {
+    const unlockedByForm = !!suppliedPassword && timeSafeEqual(suppliedPassword, content.password);
+    const unlockedByCookie = !unlockedByForm && !!options.secret
+      ? await verifyContentPasswordCookie(cookieHeader, String(options.secret), cid, content.password)
+      : false;
+    if (!unlockedByForm && !unlockedByCookie) {
       return error(403, 'comment.passwordRequired', {}, 'The correct post password is required to comment.');
     }
   }
 
   // Check if comments are auto-closed due to age
-  if (options.commentsAutoClose && options.commentsPostTimeout && content.created) {
-    const ageSeconds = Math.floor(Date.now() / 1000) - content.created;
-    if (ageSeconds > options.commentsPostTimeout) {
-      return error(403, 'comment.autoClosed', {}, 'Comments are closed because this post is too old.');
-    }
+  if (isCommentAutoClosed(content.created, options)) {
+    return error(403, 'comment.autoClosed', {}, 'Comments are closed because this post is too old.');
   }
 
-  let userId = 0;
-  const ownerId = content.authorId || 0;
-
-  if (authResult) {
-    userId = authResult.uid;
-    author = authResult.user.screenName || authResult.user.name || author;
-    mail = authResult.user.mail || mail;
-    url = authResult.user.url || url;
-  }
+  const contentUrl = buildPermalink(
+    content,
+    options.siteUrl || '',
+    options.permalinkPattern as string | undefined,
+    options.pagePattern as string | undefined,
+    options.timezone,
+  );
+  const contentPath = contentUrl.startsWith('http')
+    ? new URL(contentUrl).pathname
+    : contentUrl;
 
   // Validate for anonymous users
   if (!userId) {
@@ -150,6 +177,15 @@ export const POST: APIRoute = async ({ request, locals }) => {
     if (mail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) {
       return error(400, 'comment.emailInvalid', {}, 'The email address is invalid.');
     }
+    // Reject anonymous impersonation of any registered user's username or nickname.
+    const [impersonated] = await db
+      .select({ uid: schema.users.uid })
+      .from(schema.users)
+      .where(sql`LOWER(${schema.users.name}) = LOWER(${author}) OR LOWER(${schema.users.screenName}) = LOWER(${author})`)
+      .limit(1);
+    if (impersonated) {
+      return error(403, 'comment.authorReserved', {}, 'This name is reserved by a registered user. Please sign in or use a different name.');
+    }
   }
 
   if (url) {
@@ -160,9 +196,13 @@ export const POST: APIRoute = async ({ request, locals }) => {
     url = normalizedUrl;
   }
 
+  const isStaticFrontPage = content.type === 'page' && options.frontPage === `page:${cid}`;
   // Check referer URL matches the content's URL (anti-spam: ensure comment came from a real page view)
   if (options.commentsCheckReferer) {
-    if (!isTrustedCommentReferer(request.headers.get('referer'), options.siteUrl || '')) {
+    const referer = request.headers.get('referer');
+    const matchesContent = isMatchingCommentReferer(referer, options.siteUrl || '', contentPath);
+    const matchesFrontPage = isStaticFrontPage && isMatchingCommentReferer(referer, options.siteUrl || '', '/');
+    if (!matchesContent && !matchesFrontPage) {
       return error(403, 'comment.refererInvalid', {}, 'The comment source URL is invalid.');
     }
   }
@@ -173,7 +213,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
   // These moderation checks depend on normalized identity, but not on each
   // other. Execute only the enabled checks and share one latency wave.
   const [recentComment, approved, parentComment] = await Promise.all([
-    options.commentsPostIntervalEnable && !userId
+    options.commentsPostIntervalEnable && !isPrivilegedCommenter
       ? db
       .select({ created: schema.comments.created })
       .from(schema.comments)
@@ -184,9 +224,10 @@ export const POST: APIRoute = async ({ request, locals }) => {
       .orderBy(sql`${schema.comments.created} DESC`)
       .limit(1)
       : Promise.resolve([]),
-    options.commentsWhitelist && !userId && mail.length > 0
+    options.commentsWhitelist && !isPrivilegedCommenter && author.length > 0 && mail.length > 0
       ? db.query.comments.findFirst({
           where: and(
+            eq(schema.comments.author, author),
             eq(schema.comments.mail, mail),
             eq(schema.comments.status, 'approved')
           ),
@@ -196,26 +237,27 @@ export const POST: APIRoute = async ({ request, locals }) => {
       ? db.query.comments.findFirst({
           where: and(
             eq(schema.comments.coid, parent),
-            eq(schema.comments.cid, cid)
+            eq(schema.comments.cid, cid),
+            eq(schema.comments.status, 'approved')
           ),
         })
       : Promise.resolve(null),
   ]);
 
-  if (options.commentsPostIntervalEnable && !userId && recentComment[0]) {
-      const elapsed = Math.floor(Date.now() / 1000) - (recentComment[0].created || 0);
-      if (elapsed < (options.commentsPostInterval || 60)) {
-        return error(429, 'comment.rateLimited', { seconds: options.commentsPostInterval - elapsed }, 'Comments are being posted too quickly. Try again in {seconds} seconds.');
-      }
+  if (options.commentsPostIntervalEnable && !isPrivilegedCommenter && recentComment[0]) {
+    const elapsed = Math.floor(Date.now() / 1000) - (recentComment[0].created || 0);
+    if (elapsed < (options.commentsPostInterval || 60)) {
+      return error(429, 'comment.rateLimited', { seconds: (options.commentsPostInterval || 60) - elapsed }, 'Comments are being posted too quickly. Try again in {seconds} seconds.');
+    }
   }
 
-  // Determine comment status
+  // Determine comment status — editors/admins and the content author bypass
+  // moderation and whitelist gates, matching upstream Typecho.
   let status = 'approved';
-  if (options.commentsRequireModeration) {
-    status = 'waiting';
-  }
-  if (options.commentsWhitelist && !userId) {
-    if (!approved) {
+  if (!isPrivilegedCommenter) {
+    if (options.commentsRequireModeration) {
+      status = 'waiting';
+    } else if (options.commentsWhitelist && !approved) {
       status = 'waiting';
     }
   }
@@ -314,33 +356,70 @@ export const POST: APIRoute = async ({ request, locals }) => {
     });
   }
 
-  const contentUrl = buildPermalink(
-    content,
-    options.siteUrl || '',
-    options.permalinkPattern as string | undefined,
-    options.pagePattern as string | undefined,
-    options.timezone,
-  );
   if (finalStatus === 'approved') {
     await invalidateSiteCache(db);
   }
 
-  // Redirect back to the post. Fall back to the configured permalink (not the
-  // hard-coded default path, which may be deprecated); the referer is only
-  // used when it is a relative path or same-origin.
-  const contentPath = contentUrl.startsWith('http')
-    ? new URL(contentUrl).pathname
-    : contentUrl;
-  let redirectUrl = `${contentPath}#comments`;
-  const referer = requestReferer;
-  if (referer) {
-    redirectUrl = safeCommentRedirectUrl(referer, options.siteUrl || '', request.url, redirectUrl);
+  // Redirect back to the newly posted comment. Waiting comments also receive a
+  // signed HttpOnly cookie so the submitter sees their own pending comment
+  // immediately without polluting public edge cache.
+  const canShowPending = finalStatus === 'waiting' && !!options.secret;
+  const anchor = (finalStatus === 'approved' || canShowPending) ? `comment-${newCoid}` : 'comments';
+  let targetCommentPage: number | null | undefined;
+  if (finalStatus === 'approved' && options.commentsPageBreak && (!options.commentsThreaded || parent === 0)) {
+    const pageSize = Math.min(100, Math.max(1, Math.trunc(Number(options.commentsPageSize)) || 20));
+    const order = options.commentsOrder === 'DESC' ? 'DESC' : 'ASC';
+    const display = options.commentsPageDisplay === 'first' ? 'first' : 'last';
+    const showCommentOnly = !!options.commentsShowCommentOnly;
+    const baseConditions = [
+      eq(schema.comments.cid, cid),
+      eq(schema.comments.status, 'approved'),
+      ...(showCommentOnly ? [eq(schema.comments.type, 'comment')] : []),
+    ];
+    if (options.commentsThreaded) {
+      baseConditions.push(eq(schema.comments.parent, 0));
+    }
+    const [countRow] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(schema.comments)
+      .where(and(...baseConditions));
+    const totalPages = Math.max(1, Math.ceil(Number(countRow?.count ?? 1) / pageSize));
+    const defaultPage = display === 'last' ? totalPages : 1;
+    const landedPage = order === 'DESC' ? 1 : totalPages;
+    targetCommentPage = landedPage === defaultPage ? null : landedPage;
+  }
+
+  const basePath = `${contentPath}#${anchor}`;
+  const redirectUrl = buildCommentRedirectUrl(
+    requestReferer,
+    options.siteUrl || '',
+    request.url,
+    basePath,
+    anchor,
+    targetCommentPage,
+  );
+  const headers = new Headers({ Location: redirectUrl });
+  if (canShowPending) {
+    const pendingCookie = await buildUnapprovedCommentCookieHeader(
+      cookieHeader,
+      String(options.secret),
+      cid,
+      newCoid,
+      request,
+    );
+    headers.append('Set-Cookie', pendingCookie);
   }
   return new Response(null, {
     status: 302,
-    headers: { Location: redirectUrl },
+    headers,
   });
 };
+
+function normalizePathWithoutTrailingSlash(pathname: string): string {
+  const decoded = decodePathnameForMatching(pathname);
+  if (decoded === '/') return decoded;
+  return decoded.replace(/\/+$/, '');
+}
 
 function isTrustedCommentReferer(referer: string | null, siteUrl: string): boolean {
   if (!referer || !siteUrl) return false;
@@ -351,19 +430,47 @@ function isTrustedCommentReferer(referer: string | null, siteUrl: string): boole
   }
 }
 
-function safeCommentRedirectUrl(
-  referer: string,
+function isMatchingCommentReferer(referer: string | null, siteUrl: string, contentPath: string): boolean {
+  if (!isTrustedCommentReferer(referer, siteUrl)) return false;
+  try {
+    const refPath = normalizePathWithoutTrailingSlash(new URL(referer!).pathname);
+    const expectedPath = normalizePathWithoutTrailingSlash(contentPath);
+    if (refPath === expectedPath) return true;
+    const prefix = expectedPath === '/' ? '/comment-page-' : `${expectedPath}/comment-page-`;
+    return refPath.startsWith(prefix);
+  } catch {
+    return false;
+  }
+}
+
+function buildCommentRedirectUrl(
+  referer: string | null,
   siteUrl: string,
   requestUrl: string,
   fallback: string,
+  anchor: string,
+  targetCommentPage?: number | null,
 ): string {
+  let targetUrl: URL;
   try {
-    const refUrl = new URL(referer);
     const trustedOrigins = new Set([new URL(requestUrl).origin]);
     if (siteUrl) trustedOrigins.add(new URL(siteUrl).origin);
-    if (!trustedOrigins.has(refUrl.origin)) return fallback;
-    return `${refUrl.pathname}${refUrl.search}#comments`;
+    if (referer) {
+      const refUrl = new URL(referer);
+      targetUrl = trustedOrigins.has(refUrl.origin)
+        ? refUrl
+        : new URL(fallback, requestUrl);
+    } else {
+      targetUrl = new URL(fallback, requestUrl);
+    }
   } catch {
     return fallback;
   }
+
+  if (targetCommentPage === null) {
+    targetUrl.searchParams.delete('commentPage');
+  } else if (typeof targetCommentPage === 'number' && targetCommentPage > 0) {
+    targetUrl.searchParams.set('commentPage', String(targetCommentPage));
+  }
+  return `${targetUrl.pathname}${targetUrl.search}#${anchor}`;
 }

@@ -33,9 +33,12 @@ interface DiscoveredTheme {
   locales: Record<string, Record<string, string>>;
   /** Astro component files found in components/ directory */
   components: Record<string, string>; // e.g. { Index: '/abs/path/Index.astro' }
+  /** Optional custom page templates found in components/pages/*.astro */
+  pageTemplates: Record<string, string>; // e.g. { archives: '/abs/path/components/pages/archives.astro' }
 }
 
 const TEMPLATE_TYPES = ['Index', 'Post', 'Page', 'Archive', 'NotFound'] as const;
+const PAGE_TEMPLATE_FILE_PATTERN = /^([a-zA-Z0-9_-]+)\.astro$/;
 
 /**
  * Check if a package's keywords contain both "typecho" and "theme" (case-insensitive).
@@ -133,6 +136,7 @@ function buildTheme(
 
   // Scan for Astro template components
   const components = scanThemeComponents(packageDir);
+  const pageTemplates = scanThemePageTemplates(packageDir);
   const locales = scanThemeLocales(packageDir);
   const screenshotFile = findScreenshot(packageDir, manifest.screenshot);
   const nextManifest: Record<string, any> = { ...manifest, id };
@@ -140,6 +144,12 @@ function buildTheme(
     nextManifest.screenshot = screenshotFile;
   } else {
     delete nextManifest.screenshot;
+  }
+  const pageTemplateNames = Object.keys(pageTemplates);
+  if (pageTemplateNames.length > 0) {
+    nextManifest.pageTemplates = pageTemplateNames;
+  } else {
+    delete nextManifest.pageTemplates;
   }
 
   return {
@@ -151,6 +161,7 @@ function buildTheme(
     cssFile,
     screenshotFile,
     components,
+    pageTemplates,
     locales,
   };
 }
@@ -170,6 +181,28 @@ function scanThemeComponents(packageDir: string): Record<string, string> {
     if (existsSync(filePath)) {
       result[type] = filePath;
     }
+  }
+
+  return result;
+}
+
+/**
+ * Scan a theme's components/pages/ directory for custom page templates.
+ * Returns a deterministic sorted map like { archives: '/abs/path/components/pages/archives.astro' }.
+ */
+function scanThemePageTemplates(packageDir: string): Record<string, string> {
+  const pagesDir = join(packageDir, 'components', 'pages');
+  const result: Record<string, string> = {};
+
+  if (!existsSync(pagesDir) || !statSync(pagesDir).isDirectory()) return result;
+
+  const filenames = readdirSync(pagesDir).sort();
+  for (const filename of filenames) {
+    const match = filename.match(PAGE_TEMPLATE_FILE_PATTERN);
+    if (!match) continue;
+    const filePath = join(pagesDir, filename);
+    if (!statSync(filePath).isFile()) continue;
+    result[match[1]] = filePath;
   }
 
   return result;
@@ -241,6 +274,17 @@ function generateVirtualModule(discoveredThemes: DiscoveredTheme[]): string {
         imports.push(`import ${varName} from ${JSON.stringify(specifier)};`);
         compEntries.push(`${type}: ${varName}`);
       }
+    }
+    const pageTplEntries: string[] = [];
+    for (const templateName of Object.keys(theme.pageTemplates)) {
+      const safeTpl = templateName.replace(/[^a-zA-Z0-9_$]/g, '_');
+      const varName = `Theme_${index}_${safeId}_Page_${safeTpl}`;
+      const specifier = `${importRoot}/components/pages/${templateName}.astro`;
+      imports.push(`import ${varName} from ${JSON.stringify(specifier)};`);
+      pageTplEntries.push(`${JSON.stringify(templateName)}: ${varName}`);
+    }
+    if (pageTplEntries.length > 0) {
+      compEntries.push(`pageTemplates: { ${pageTplEntries.join(', ')} }`);
     }
     if (compEntries.length > 0) {
       entries.push(`  ${JSON.stringify(theme.id)}: { ${compEntries.join(', ')} }`);

@@ -294,6 +294,7 @@ const RESERVED_PLUGIN_ADMIN_PATHS = new Set([
   '/admin',
   '/api/admin',
   '/admin/login',
+  '/admin/register',
   '/admin/reset-password',
   '/api/users/login',
   '/api/users/logout',

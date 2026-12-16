@@ -1,25 +1,27 @@
 ---
 import Admin from '@/layouts/Admin.astro';
-import { createContext, requireAuth } from '@/lib/context';
+import { createContext, requirePermission } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
 import { eq, and, lte, sql, desc } from 'drizzle-orm';
 import { schema } from '@/db';
 import { buildPermalink, formatDate } from '@/lib/content';
 import { nowSeconds } from '@/lib/content-visibility';
 import { permalinkCategorySql } from '@/lib/permalink-category';
+import { escapeHtml } from '@/lib/escape';
 
 const ctx = await createContext(Astro.locals, Astro.request);
-const authCheck = requireAuth(ctx);
+const authCheck = requirePermission(ctx, 'subscriber');
 if (authCheck) return authCheck;
 
 const { db, options, urls, user } = ctx;
 const uid = user!.uid;
 const now = nowSeconds();
 const isAdmin = hasPermission(user!.group || 'visitor', 'administrator');
+const isEditor = hasPermission(user!.group || 'visitor', 'editor');
 const ownedCommentCondition = eq(schema.contents.authorId, uid);
 const visibleCommentCondition = (status: string) => and(
   eq(schema.comments.status, status),
-  ...(!isAdmin ? [ownedCommentCondition] : []),
+  ...(!isEditor ? [ownedCommentCondition] : []),
 );
 
 // All dashboard cards are independent; one D1 batch avoids seven
@@ -37,7 +39,7 @@ const [
     .where(and(eq(schema.contents.type, 'post'), eq(schema.contents.status, 'publish'), eq(schema.contents.authorId, uid))),
   db.select({ count: sql<number>`count(*)` }).from(schema.comments)
     .innerJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
-    .where(ownedCommentCondition),
+    .where(and(ownedCommentCondition, eq(schema.comments.status, 'approved'))),
   db.select({ count: sql<number>`count(*)` }).from(schema.metas)
     .where(eq(schema.metas.type, 'category')),
   db.select({ count: sql<number>`count(*)` }).from(schema.comments)
@@ -80,26 +82,30 @@ const [
 ]);
 
 const isContributor = hasPermission(user!.group || 'visitor', 'contributor');
+const welcomeHtml = escapeHtml(ctx.i18n.t('admin.dashboard.welcome', {
+  posts: '__TYPECHO_STAT_POSTS__',
+  comments: '__TYPECHO_STAT_COMMENTS__',
+  categories: '__TYPECHO_STAT_CATEGORIES__',
+}, 'You have {posts} posts and {comments} comments in {categories} categories.'))
+  .replace('__TYPECHO_STAT_POSTS__', `<em>${Number(postCount[0]?.count || 0)}</em>`)
+  .replace('__TYPECHO_STAT_COMMENTS__', `<em>${Number(commentCount[0]?.count || 0)}</em>`)
+  .replace('__TYPECHO_STAT_CATEGORIES__', `<em>${Number(catCount[0]?.count || 0)}</em>`);
 ---
 <Admin title={ctx.i18n.t('admin.page.dashboard', {}, 'Dashboard')} options={options} urls={urls} user={user} activeMenu="dashboard" bodyClass="typecho-dashboard" pluginCtx={ctx}>
-  <div class="col-mb-12 welcome-board" role="main">
+  <div class="col-mb-12 welcome-board">
     <p>
-      {ctx.i18n.t('admin.dashboard.welcome', {
-        posts: postCount[0]?.count || 0,
-        comments: commentCount[0]?.count || 0,
-        categories: catCount[0]?.count || 0,
-      }, 'You have {posts} posts and {comments} comments in {categories} categories.')}
+      <Fragment set:html={welcomeHtml} />
       <br />{ctx.i18n.t('admin.dashboard.quickStart', {}, 'Get started with one of these links:')}
     </p>
     <ul id="start-link" class="clearfix">
       {isContributor && <li><a href="/admin/write-post">{ctx.i18n.t('admin.dashboard.writePost', {}, 'Write a new post')}</a></li>}
-      {(waitingComments[0]?.count || 0) > 0 && (
+      {isContributor && (waitingComments[0]?.count || 0) > 0 && (
         <li>
           <a href="/admin/manage-comments?status=waiting">{ctx.i18n.t('admin.dashboard.waitingComments', {}, 'Pending comments')}</a>
           <span class="balloon">{waitingComments[0]?.count}</span>
         </li>
       )}
-      {(spamComments[0]?.count || 0) > 0 && (
+      {isContributor && (spamComments[0]?.count || 0) > 0 && (
         <li>
           <a href="/admin/manage-comments?status=spam">{ctx.i18n.t('admin.dashboard.spamComments', {}, 'Spam comments')}</a>
           <span class="balloon">{spamComments[0]?.count}</span>
@@ -107,6 +113,8 @@ const isContributor = hasPermission(user!.group || 'visitor', 'contributor');
       )}
       {isAdmin && (
         <>
+          <li><a href="/admin/themes">{ctx.i18n.t('admin.dashboard.changeTheme', {}, 'Change appearance')}</a></li>
+          <li><a href="/admin/plugins">{ctx.i18n.t('admin.dashboard.managePlugins', {}, 'Manage plugins')}</a></li>
           <li><a href="/admin/options-general">{ctx.i18n.t('admin.dashboard.systemSettings', {}, 'System settings')}</a></li>
         </>
       )}
@@ -140,21 +148,25 @@ const isContributor = hasPermission(user!.group || 'visitor', 'contributor');
         {recentComments.length === 0 ? (
           <li>{ctx.i18n.t('admin.dashboard.noComments', {}, 'No replies yet')}</li>
         ) : (
-          recentComments.map((comment) => (
-            <li>
-              <span>{formatDate(comment.created || 0, 'n.j', options.timezone, ctx.i18n.locale)}</span>
-              <a href={`${buildPermalink(
-                { cid: comment.cid, slug: comment.contentSlug, type: comment.contentType, created: comment.contentCreated, category: comment.category },
-                urls.siteUrl,
-                options.permalinkPattern as string | undefined,
-                options.pagePattern as string | undefined,
-                options.timezone,
-              )}#comment-${comment.coid}`} class="title">
-                {comment.author || ctx.i18n.t('core.comment.anonymous', {}, 'Anonymous')}
-              </a>:
-              {(comment.text || '').replace(/<[^>]+>/g, '').substring(0, 35)}...
-            </li>
-          ))
+          recentComments.map((comment) => {
+            const plainText = (comment.text || '').replace(/<[^>]+>/g, '');
+            const excerpt = plainText.length > 35 ? `${plainText.substring(0, 35)}...` : plainText;
+            return (
+              <li>
+                <span>{formatDate(comment.created || 0, 'n.j', options.timezone, ctx.i18n.locale)}</span>
+                <a href={`${buildPermalink(
+                  { cid: comment.cid, slug: comment.contentSlug, type: comment.contentType, created: comment.contentCreated, category: comment.category },
+                  urls.siteUrl,
+                  options.permalinkPattern as string | undefined,
+                  options.pagePattern as string | undefined,
+                  options.timezone,
+                )}#comment-${comment.coid}`} class="title">
+                  {comment.author || ctx.i18n.t('core.comment.anonymous', {}, 'Anonymous')}
+                </a>:
+                {' '}{excerpt}
+              </li>
+            );
+          })
         )}
       </ul>
     </section>

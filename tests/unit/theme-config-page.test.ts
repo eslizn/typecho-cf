@@ -8,8 +8,12 @@ const themeModule = readFileSync(join(process.cwd(), 'src/lib/theme.ts'), 'utf-8
 const defaultThemeManifest = JSON.parse(readFileSync(join(process.cwd(), 'src/themes/typecho-theme-minimal/theme.json'), 'utf-8')) as Record<string, unknown>;
 
 describe('theme config admin UI', () => {
-  it('does not expose configuration for the built-in default theme', () => {
-    expect(defaultThemeManifest.config).toBeUndefined();
+  it('exposes upstream-compatible logoUrl and sidebarBlock configuration on the built-in default theme', () => {
+    expect(defaultThemeManifest.config).toBeDefined();
+    expect(Object.keys(defaultThemeManifest.config as Record<string, unknown>)).toEqual([
+      'logoUrl',
+      'sidebarBlock',
+    ]);
   });
 
   it('shows a settings entry only for themes that declare config', () => {

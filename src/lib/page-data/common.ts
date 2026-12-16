@@ -6,6 +6,7 @@ import { buildPermalink, buildCategoryLink } from '@/lib/content';
 import { renderContentExcerpt } from '@/lib/markdown';
 import type { RequestContext } from '@/lib/context';
 import { applyFilterSafely } from '@/lib/plugin';
+import { hasPermission } from '@/lib/auth';
 import { escapeHtml } from '@/lib/escape';
 import { createI18n, type I18n } from '@/lib/i18n';
 import { coreCatalogs } from '@/i18n/catalogs';
@@ -65,7 +66,7 @@ export async function loadCommon(ctx: RequestContext, requestUrl: string, withSi
           },
         )
       : Promise.resolve(EMPTY_SIDEBAR),
-    loadNavPages(db, urls.siteUrl, options.pagePattern as string | undefined, options.cacheVersion, getRequestI18n(ctx), getRequestBundleName(ctx), options.timezone),
+    loadNavPages(db, urls.siteUrl, options.pagePattern as string | undefined, options.cacheVersion, getRequestI18n(ctx), getRequestBundleName(ctx), options.timezone, options.frontPage),
   ]);
   const currentPath = new URL(requestUrl).pathname;
   return {
@@ -161,6 +162,7 @@ export function mapPostCategories(
   rows: Array<{ cid: number; mid: number; name: string | null; slug: string | null }>,
   siteUrl: string,
   categoryPattern?: string | null,
+  directoryMap?: Map<number, string>,
 ): CategoryMap {
   const map: CategoryMap = new Map();
   for (const row of rows) {
@@ -168,7 +170,7 @@ export function mapPostCategories(
     map.get(row.cid)!.push({
       name: row.name || '',
       slug: row.slug || '',
-      permalink: buildCategoryLink(row.slug || '', siteUrl, categoryPattern, row.mid),
+      permalink: buildCategoryLink(row.slug || '', siteUrl, categoryPattern, row.mid, directoryMap?.get(row.mid)),
     });
   }
   return map;
@@ -181,26 +183,41 @@ export async function toPostListItem(
   categoryMap: CategoryMap,
   siteUrl: string,
   permalinkPattern?: string | null,
+  primaryDirectory?: string | null,
 ): Promise<PostListItem> {
   const displayPost = await filterContentRow(ctx, post, 'list');
   const author = authorMap.get(displayPost.authorId || 0);
   const categories = categoryMap.get(displayPost.cid) || [];
   const permalink = buildPermalink(
-    { cid: displayPost.cid, slug: displayPost.slug, type: displayPost.type, created: displayPost.created, category: categories.find(category => category.slug)?.slug },
+    {
+      cid: displayPost.cid,
+      slug: displayPost.slug,
+      type: displayPost.type,
+      created: displayPost.created,
+      category: categories.find(category => category.slug)?.slug,
+      directory: primaryDirectory,
+    },
     siteUrl,
     permalinkPattern,
     undefined,
     ctx.options.timezone,
   );
-  const title = await filterContentTitle(
-    ctx,
-    displayPost.title || getRequestI18n(ctx).t('core.content.untitled', {}, 'Untitled'),
-    displayPost,
+  const canBypassPassword = !!ctx.isLoggedIn && !!ctx.user && (
+    ctx.user.uid === displayPost.authorId
+    || hasPermission(ctx.user.group || 'visitor', 'editor')
   );
+  const isProtectedForViewer = !!displayPost.password && !canBypassPassword;
+  const title = isProtectedForViewer
+    ? getRequestI18n(ctx).t('core.content.passwordProtectedTitle', {}, 'This content is password protected')
+    : await filterContentTitle(
+        ctx,
+        displayPost.title || getRequestI18n(ctx).t('core.content.untitled', {}, 'Untitled'),
+        displayPost,
+      );
   // A password-protected body must never reach a list view: the excerpt is
   // embedded in public archive HTML and written to the public edge cache, so
   // render the same "password required" placeholder the detail page uses.
-  const excerpt = displayPost.password
+  const excerpt = isProtectedForViewer
     ? `<p>${escapeHtml(getRequestI18n(ctx).t('core.content.passwordProtected', {}, 'This content is password protected. Enter the password to view it.'))}</p>`
     : await filterContentExcerpt(
         ctx,

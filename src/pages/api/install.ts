@@ -144,6 +144,14 @@ export const POST: APIRoute = async ({ request }) => {
     return error(400, 'install.incomplete', {}, 'Please complete all required fields.');
   }
 
+  if (userName.length < 2 || userName.length > 32) {
+    return error(400, 'install.usernameLength', {}, 'Username must be between 2 and 32 characters.');
+  }
+
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(userMail)) {
+    return error(400, 'install.emailInvalid', {}, 'The email address is invalid.');
+  }
+
   if (userPassword.length < PASSWORD_MIN_LENGTH) {
     return error(400, 'install.passwordTooShort', { count: PASSWORD_MIN_LENGTH }, `The password must be at least ${PASSWORD_MIN_LENGTH} characters.`);
   }

@@ -16,18 +16,25 @@ const { options, urls, user, csrfToken } = ctx;
 // Convert commentsPostTimeout from seconds to days for display
 const commentsPostTimeoutDays = options.commentsPostTimeout
   ? Math.round(Number(options.commentsPostTimeout) / (24 * 3600))
-  : 14;
+  : 30;
 
-// Convert commentsPostInterval from seconds to minutes for display
-const commentsPostIntervalMinutes = options.commentsPostInterval
-  ? Math.round(Number(options.commentsPostInterval) / 60)
+// Convert commentsPostInterval from seconds to minutes for display (preserve 1 decimal place)
+const commentsPostIntervalMinutes = options.commentsPostInterval !== undefined && options.commentsPostInterval !== null
+  ? Math.round((Number(options.commentsPostInterval) / 60) * 10) / 10
   : 1;
 ---
 <Admin title={ctx.i18n.t('admin.page.discussionOptions', {}, 'Discussion settings')} options={options} urls={urls} user={user} activeMenu="options-discussion" pluginCtx={ctx}>
   <div class="col-mb-12 col-tb-8 col-tb-offset-2" role="form">
     <form method="post" action="/api/admin/options">
       <input type="hidden" name="_" value={csrfToken} />
+      <input type="hidden" name="_page" value="/admin/options-discussion" />
       <ul class="typecho-option">
+        <li>
+          <label for="commentDateFormat" class="typecho-label">{ctx.i18n.t('admin.field.commentDateFormat', {}, 'Comment date format')}</label>
+          <p><input type="text" id="commentDateFormat" name="commentDateFormat" class="text w-100 mono"
+            value={options.commentDateFormat || 'F jS, Y'} /></p>
+          <p class="description">{ctx.i18n.t('admin.description.commentDateFormat', {}, 'Format used for dates in comment lists.')}</p>
+        </li>
         <li>
           <label class="typecho-label" for="commentsListSize">{ctx.i18n.t('admin.field.commentsListSize', {}, 'Comment list size')}</label>
           <input type="text" id="commentsListSize" name="commentsListSize" class="w-20"
@@ -165,7 +172,7 @@ const commentsPostIntervalMinutes = options.commentsPostInterval
       <ul class="typecho-option">
         <li>
           <label for="commentsHTMLTagAllowed" class="typecho-label">{ctx.i18n.t('admin.field.htmlAllowed', {}, 'Allowed HTML tags and attributes')}</label>
-          <p><textarea id="commentsHTMLTagAllowed" name="commentsHTMLTagAllowed" class="w-100 mono" rows="3">{options.commentsHTMLTagAllowed ?? '<a href=""> <img src=""> <em> <strong> <cite> <blockquote> <code> <pre>'}</textarea></p>
+          <p><textarea id="commentsHTMLTagAllowed" name="commentsHTMLTagAllowed" class="w-100 mono" rows="3">{options.commentsHTMLTagAllowed ?? ''}</textarea></p>
           <p class="description">{ctx.i18n.t('admin.description.commentsHtml', {}, 'User comments do not allow HTML by default. List allowed tags and attributes here.')}</p>
         </li>
       </ul>

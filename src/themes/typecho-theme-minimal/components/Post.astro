@@ -6,8 +6,11 @@
  * Equivalent to the original archives/[cid].astro template section.
  */
 import Base from '@/layouts/Base.astro';
+import MinimalHeader from './MinimalHeader.astro';
+import MinimalSidebar from './MinimalSidebar.astro';
 import CommentList from './CommentList.astro';
 import CommentPagination from '@/components/CommentPagination.astro';
+import CommentFormEnhancements from '@/components/CommentFormEnhancements.astro';
 import type { ThemePostProps } from '@/lib/theme-props';
 import { formatDate, buildAuthorLink } from '@/lib/content';
 
@@ -15,18 +18,23 @@ type Props = ThemePostProps;
 
 const {
   options, urls, user, isLoggedIn, pages, sidebarData, currentPath, pluginCtx,
+  themeConfig,
   i18n,
   post, author, categories, tags, comments, commentOptions,
   commentPagination, prevPost, nextPost, gravatarMap,
 } = Astro.props;
 
 const t = i18n.t.bind(i18n);
-const isIndex = currentPath === '/';
 
 const totalComments = commentPagination.totalComments;
 ---
 <Base
   title={post.title}
+  description={post.description}
+  keywords={post.keywords}
+  canonicalUrl={post.permalink}
+  allowPing={post.allowPing}
+  allowFeed={post.allowFeed}
   options={options}
   urls={urls}
   user={user}
@@ -35,31 +43,7 @@ const totalComments = commentPagination.totalComments;
   i18n={i18n}
   pageContext={{ hasComments: commentOptions.allowComment, pageType: 'post' }}
 >
-  <header id="header" class="clearfix">
-    <div class="container">
-      <div class="row">
-        <div class="site-name col-mb-12 col-9">
-          <a id="logo" href={urls.siteUrl + '/'}>{options.title}</a>
-          <p class="description">{options.description}</p>
-        </div>
-        <div class="site-search col-3 kit-hidden-tb">
-          <form id="search" method="post" action={urls.siteUrl + '/'} role="search">
-            <label for="s" class="sr-only">{t('theme.search.label', {}, 'Search keywords')}</label>
-            <input type="text" id="s" name="s" class="text" placeholder={t('theme.search.placeholder', {}, 'Search keywords')} />
-            <button type="submit" class="submit">{t('theme.search.submit', {}, 'Search')}</button>
-          </form>
-        </div>
-        <div class="col-mb-12">
-          <nav id="nav-menu" class="clearfix" role="navigation">
-            <a class:list={[{ current: isIndex }]} href={urls.siteUrl + '/'}>{t('theme.nav.home', {}, 'Home')}</a>
-            {pages.map((p) => (
-              <a href={p.permalink} title={p.title}>{p.title}</a>
-            ))}
-          </nav>
-        </div>
-      </div>
-    </div>
-  </header>
+  <MinimalHeader options={options} urls={urls} pages={pages} currentPath={currentPath} themeConfig={themeConfig} i18n={i18n} />
 
   <div id="body">
     <div class="container">
@@ -95,9 +79,14 @@ const totalComments = commentPagination.totalComments;
 
             {post.hasPassword && !post.passwordVerified ? (
               <div class="post-content">
-                <form method="get" action={post.permalink}>
+                <form class="protected" method="post" action="/api/content-password">
+                  <input type="hidden" name="cid" value={String(post.cid)} />
+                  <input type="hidden" name="redirect" value={post.permalink} />
                   <p>{t('theme.content.password', {}, 'Please enter the password to access this content:')}</p>
-                  <p><input type="password" name="password" class="text" /></p>
+                  {post.passwordError && (
+                    <p class="message error">{t('theme.content.passwordError', {}, 'Incorrect password. Please try again.')}</p>
+                  )}
+                  <p><input type="password" name="password" class="text" required /></p>
                   <p><button type="submit" class="submit">{t('theme.action.submit', {}, 'Submit')}</button></p>
                 </form>
               </div>
@@ -117,11 +106,13 @@ const totalComments = commentPagination.totalComments;
           {/* Comments Section */}
           {(!post.hasPassword || post.passwordVerified) && (
             <div id="comments">
-              {totalComments > 0 && (
+              {(totalComments > 0 || comments.length > 0) && (
                 <>
-                  <h3>
-                    {i18n.tPlural('theme.comments.count', totalComments, {}, '{count} comments')}
-                  </h3>
+                  {totalComments > 0 && (
+                    <h3>
+                      {i18n.tPlural('theme.comments.count', totalComments, {}, '{count} comments')}
+                    </h3>
+                  )}
                   <ol class="comment-list">
                     <CommentList
                       comments={comments}
@@ -131,14 +122,14 @@ const totalComments = commentPagination.totalComments;
                       i18n={i18n}
                     />
                   </ol>
-                  <CommentPagination pagination={commentPagination} i18n={i18n} />
+                  {totalComments > 0 && <CommentPagination pagination={commentPagination} i18n={i18n} />}
                 </>
               )}
 
               {commentOptions.allowComment ? (
                 <div id="respond" class="respond">
                   <div class="cancel-comment-reply">
-                    <a id="cancel-comment-reply-link" href="javascript:void(0)" style="display:none"
+                    <a id="cancel-comment-reply-link" href={`${post.permalink}#respond`} rel="nofollow" style="display:none"
                       onclick="return TypechoComment.cancelReply()">{t('theme.comments.cancelReply', {}, 'Cancel reply')}</a>
                   </div>
                   <h3 id="response">{t('theme.comments.add', {}, 'Add a new comment')}</h3>
@@ -151,12 +142,6 @@ const totalComments = commentPagination.totalComments;
                   <form method="post" action="/api/comment" id="comment-form" role="form">
                     <input type="hidden" name="cid" value={String(post.cid)} />
                     <input type="hidden" name="parent" id="comment-parent" value="0" />
-                    {post.hasPassword && post.passwordVerified && (
-                      <input type="hidden" name="password" value={Astro.url.searchParams.get('password') || ''} />
-                    )}
-                    {commentOptions.securityToken && (
-                      <input type="hidden" name="_" value={commentOptions.securityToken} />
-                    )}
                     {!isLoggedIn && (
                       <>
                         <p>
@@ -181,18 +166,37 @@ const totalComments = commentPagination.totalComments;
                       <button type="submit" class="submit">{t('theme.comments.submit', {}, 'Submit comment')}</button>
                     </p>
                   </form>
+                  <CommentFormEnhancements securityToken={commentOptions.securityToken} isLoggedIn={isLoggedIn} />
                 </div>
                 <script is:inline>
                   var TypechoComment = {
                     dom: function (id) { return document.getElementById(id); },
-                    reply: function (commentId, coid) {
+                    getChild: function (root, node) {
+                      var current = node;
+                      while (current && current.parentNode !== root) {
+                        current = current.parentNode;
+                      }
+                      return current || null;
+                    },
+                    reply: function (commentId, coid, btn) {
                       var comment = this.dom(commentId);
                       var respond = this.dom('respond');
                       var cancelLink = this.dom('cancel-comment-reply-link');
                       var parentInput = this.dom('comment-parent');
                       if (!comment || !respond || !parentInput) return true;
                       parentInput.value = coid;
-                      comment.appendChild(respond);
+                      if (!this.dom('respond-holder') && respond.parentNode) {
+                        var holder = document.createElement('div');
+                        holder.id = 'respond-holder';
+                        respond.parentNode.insertBefore(holder, respond);
+                      }
+                      var targetChild = (btn && this.getChild(comment, btn))
+                        || comment.querySelector(':scope > .comment-reply');
+                      if (targetChild) {
+                        comment.insertBefore(respond, targetChild.nextSibling);
+                      } else {
+                        comment.appendChild(respond);
+                      }
                       if (cancelLink) cancelLink.style.display = '';
                       try { this.dom('textarea').focus(); } catch {}
                       return false;
@@ -201,11 +205,16 @@ const totalComments = commentPagination.totalComments;
                       var respond = this.dom('respond');
                       var cancelLink = this.dom('cancel-comment-reply-link');
                       var parentInput = this.dom('comment-parent');
+                      var holder = this.dom('respond-holder');
                       var comments = this.dom('comments');
-                      if (!respond || !comments || !parentInput) return false;
+                      if (!respond || !parentInput) return false;
                       parentInput.value = '0';
                       if (cancelLink) cancelLink.style.display = 'none';
-                      comments.appendChild(respond);
+                      if (holder && holder.parentNode) {
+                        holder.parentNode.insertBefore(respond, holder);
+                      } else if (comments) {
+                        comments.appendChild(respond);
+                      }
                       return false;
                     }
                   };
@@ -230,73 +239,13 @@ const totalComments = commentPagination.totalComments;
           </ul>
         </div>
 
-        {sidebarData && (
-          <div class="col-mb-12 col-offset-1 col-3 kit-hidden-tb" id="secondary" role="complementary">
-            {sidebarData.recentPosts && sidebarData.recentPosts.length > 0 && (
-              <section class="widget">
-                <h3 class="widget-title">{t('theme.sidebar.recentPosts', {}, 'Recent posts')}</h3>
-                <ul class="widget-list">
-                  {sidebarData.recentPosts.map((p) => (
-                    <li><a href={p.permalink}>{p.title}</a></li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {sidebarData.recentComments && sidebarData.recentComments.length > 0 && (
-              <section class="widget">
-                <h3 class="widget-title">{t('theme.sidebar.recentComments', {}, 'Recent comments')}</h3>
-                <ul class="widget-list">
-                  {sidebarData.recentComments.map((c) => (
-                    <li><a href={c.permalink}>{c.author}</a>: {c.excerpt}</li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {sidebarData.categories && sidebarData.categories.length > 0 && (
-              <section class="widget">
-                <h3 class="widget-title">{t('theme.sidebar.categories', {}, 'Categories')}</h3>
-                <ul class="widget-list">
-                  {sidebarData.categories.map((cat) => (
-                    <li><a href={cat.permalink}>{cat.name} ({cat.count})</a></li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            {sidebarData.archives && sidebarData.archives.length > 0 && (
-              <section class="widget">
-                <h3 class="widget-title">{t('theme.sidebar.archives', {}, 'Archives')}</h3>
-                <ul class="widget-list">
-                  {sidebarData.archives.map((archive) => (
-                    <li><a href={archive.permalink}>{archive.date}</a></li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            <section class="widget">
-              <h3 class="widget-title">{t('theme.sidebar.other', {}, 'Other')}</h3>
-              <ul class="widget-list">
-                {isLoggedIn ? (
-                  <>
-                    <li class="last">
-                      <a href={urls.adminUrl}>{t('theme.sidebar.admin', {}, 'Go to admin')} ({user?.screenName || user?.name})</a>
-                    </li>
-                    <li><form method="post" action={urls.logoutUrl} class="logout-form"><button type="submit">{t('theme.sidebar.logout', {}, 'Log out')}</button></form></li>
-                  </>
-                ) : (
-                  <li class="last"><a href={urls.loginUrl}>{t('theme.sidebar.login', {}, 'Log in')}</a></li>
-                )}
-                <li><a href={urls.feedUrl}>{t('theme.sidebar.postsRss', {}, 'Posts RSS')}</a></li>
-                <li><a href={urls.commentsFeedUrl}>{t('theme.sidebar.commentsRss', {}, 'Comments RSS')}</a></li>
-              </ul>
-            </section>
-          </div>
-        )}
+        <MinimalSidebar sidebarData={sidebarData} urls={urls} user={user} isLoggedIn={isLoggedIn} themeConfig={themeConfig} i18n={i18n} />
       </div>
     </div>
   </div>
 
   <footer id="footer" role="contentinfo">
-    &copy; {new Date().getFullYear()} <a href={urls.siteUrl}>{options.title}</a>.
+    &copy; {new Date().getFullYear()} <a href={urls.siteUrl + '/'}>{options.title}</a>.
     {t('theme.footer.poweredBy', {}, 'Powered by')} <a href="https://github.com/eslizn/typecho-cf">Typecho CF</a>{t('theme.footer.poweredBySuffix', {}, '')}.
   </footer>
 </Base>

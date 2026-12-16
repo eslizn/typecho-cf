@@ -15,7 +15,9 @@ type Props = ThemeArchiveProps;
 const {
   options, urls, user, isLoggedIn, pages, sidebarData, currentPath, pluginCtx,
   i18n,
-  archiveTitle, archiveType, posts, pagination,
+  archiveTitle, archiveType, archiveDescription, archiveKeywords,
+  archiveFeedUrl, archiveFeedRssUrl, archiveFeedAtomUrl,
+  posts, pagination,
 } = Astro.props;
 
 const t = i18n.t.bind(i18n);
@@ -23,6 +25,11 @@ const isIndex = currentPath === '/';
 ---
 <Base
   title={archiveTitle}
+  description={archiveDescription}
+  keywords={archiveKeywords}
+  feedUrl={archiveFeedUrl}
+  feedRssUrl={archiveFeedRssUrl}
+  feedAtomUrl={archiveFeedAtomUrl}
   options={options}
   urls={urls}
   user={user}

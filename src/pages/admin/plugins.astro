@@ -171,15 +171,15 @@ const pluginDescription = (plugin: typeof plugins[number]): string => ctx.i18n.t
 );
 ---
 <Admin title={ctx.i18n.t('admin.page.plugins', {}, 'Plugin management')} options={options} urls={urls} user={user} activeMenu="plugins" pluginCtx={ctx}>
-  <div class="col-mb-12" role="main">
+  <div class="col-mb-12">
     {message && (
-      <div class={`typecho-option-tabs notice typecho-dismissible admin-notice ${messageType === 'error' ? 'notice-error admin-notice--error' : 'notice-success admin-notice--success'}`}>
+      <div class={`notice typecho-dismissible admin-notice ${messageType === 'error' ? 'notice-error admin-notice--error' : 'notice-success admin-notice--success'}`}>
         <p>{message}</p>
         <button type="button" class="typecho-notice-close" aria-label={ctx.i18n.t('admin.action.closeNotice', {}, 'Close notice')}>&times;</button>
       </div>
     )}
     {Object.keys(initFailures).length > 0 && (
-      <div class="typecho-option-tabs notice notice-error typecho-dismissible admin-notice admin-notice--error">
+      <div class="notice notice-error typecho-dismissible admin-notice admin-notice--error">
         <p>{ctx.i18n.t('admin.plugin.initializationFailed', {}, 'The following active plugins failed to initialize (they will be retried):')}</p>
         <ul>
           {Object.entries(initFailures).map(([id, failure]) => (
@@ -208,14 +208,14 @@ const pluginDescription = (plugin: typeof plugins[number]): string => ctx.i18n.t
             <colgroup>
               <col width="30%" />
               <col width="35%" />
-              <col width="15%" />
+              <col width="15%" class="kit-hidden-mb" />
               <col width="20%" />
             </colgroup>
             <thead>
               <tr>
                 <th>{ctx.i18n.t('admin.plugin.table', {}, 'Plugin')}</th>
                 <th>{ctx.i18n.t('admin.field.description', {}, 'Description')}</th>
-                <th>{ctx.i18n.t('admin.field.version', {}, 'Version')}</th>
+                <th class="kit-hidden-mb">{ctx.i18n.t('admin.field.version', {}, 'Version')}</th>
                 <th>{ctx.i18n.t('admin.action.actions', {}, 'Actions')}</th>
               </tr>
             </thead>
@@ -285,7 +285,7 @@ const pluginDescription = (plugin: typeof plugins[number]): string => ctx.i18n.t
                       </div>
                     )}
                   </td>
-                  <td>
+                  <td class="kit-hidden-mb">
                     {plugin.manifest.version || '-'}
                   </td>
                   <td>

@@ -3,11 +3,14 @@ import { schema } from '@/db';
 import {
   clearAuthCookieHeaders,
   generateRandomString,
+  hasPermission,
   hashPassword,
   verifyPassword,
 } from '@/lib/auth';
+import { setUserOptionsBatch, USER_WRITING_OPTION_KEYS } from '@/lib/options';
 import { PASSWORD_MIN_LENGTH } from '@/lib/constants';
 import { isAdminActionResponse, requireAdminAction } from '@/lib/admin-auth';
+import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { readAdminFormOrError } from '@/lib/input';
 import { normalizeHttpUrl } from '@/lib/url';
 import { eq, and, ne } from 'drizzle-orm';
@@ -15,14 +18,34 @@ import { i18nMessage } from '@/lib/i18n';
 import { textError } from '@/lib/http';
 
 export const POST: APIRoute = async ({ request }) => {
-  const auth = await requireAdminAction(request, 'visitor');
+  const auth = await requireAdminAction(request, 'subscriber');
   if (isAdminActionResponse(auth)) return auth;
 
   const formData = await readAdminFormOrError(request, undefined, auth.i18n);
   if (formData instanceof Response) return formData;
   const error = (status: number, key: string, variables: Record<string, string | number> = {}, fallback = key) =>
     textError(status, i18nMessage(key, fallback, variables), undefined, auth.i18n);
-  const screenName = formData.get('screenName')?.toString()?.trim() || auth.user.name;
+
+  const action = formData.get('do')?.toString() || 'profile';
+  if (action === 'writing') {
+    if (!hasPermission(auth.user.group || 'visitor', 'contributor')) {
+      return error(403, 'core.error.forbidden', {}, 'Forbidden');
+    }
+    const entries: Record<string, string> = {};
+    for (const key of USER_WRITING_OPTION_KEYS) {
+      entries[key] = formData.get(key)?.toString() === '1' ? '1' : '0';
+    }
+    await setUserOptionsBatch(auth.db, auth.uid, entries);
+    return createAdminSuccessRedirect(
+      request,
+      auth.options,
+      auth.uid,
+      i18nMessage('admin.notice.saved', 'Saved successfully.'),
+      '/admin/profile',
+    );
+  }
+
+  const screenName = formData.get('screenName')?.toString()?.trim() || auth.user.name || '';
   const mail = formData.get('mail')?.toString()?.trim() || '';
   const url = formData.get('url')?.toString()?.trim() || '';
   const password = formData.get('password')?.toString() || '';
@@ -36,12 +59,18 @@ export const POST: APIRoute = async ({ request }) => {
     return error(400, 'admin.profile.emailInvalid', {}, 'The email address is invalid.');
   }
 
-  // Check email uniqueness (exclude current user)
-  const existingMail = await auth.db.query.users.findFirst({
-    where: and(eq(schema.users.mail, mail), ne(schema.users.uid, auth.uid)),
-  });
+  // Check email and nickname uniqueness (exclude current user)
+  const [[existingMail], [existingScreenName]] = await auth.db.batch([
+    auth.db.select({ uid: schema.users.uid }).from(schema.users)
+      .where(and(eq(schema.users.mail, mail), ne(schema.users.uid, auth.uid))).limit(1),
+    auth.db.select({ uid: schema.users.uid }).from(schema.users)
+      .where(and(eq(schema.users.screenName, screenName), ne(schema.users.uid, auth.uid))).limit(1),
+  ]);
   if (existingMail) {
     return error(409, 'admin.profile.emailTaken', {}, 'This email address is already used by another user.');
+  }
+  if (existingScreenName) {
+    return error(409, 'admin.profile.screenNameTaken', {}, 'This nickname is already used by another user.');
   }
 
   const updateData: Record<string, unknown> = {
@@ -86,5 +115,11 @@ export const POST: APIRoute = async ({ request }) => {
     return new Response(null, { status: 302, headers });
   }
 
-  return new Response(null, { status: 302, headers: { Location: '/admin/profile' } });
+  return createAdminSuccessRedirect(
+    request,
+    auth.options,
+    auth.uid,
+    i18nMessage('admin.notice.saved', 'Saved successfully.'),
+    '/admin/profile',
+  );
 };

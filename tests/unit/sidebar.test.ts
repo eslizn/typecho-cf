@@ -127,7 +127,7 @@ describe('loadSidebarData', () => {
     expect(data.categories[0].permalink).toContain('/category/life/');
   });
 
-  it('limits the monthly archives widget to the recent window', async () => {
+  it('includes full-history monthly archives sorted newest first', async () => {
     const now = Math.floor(Date.now() / 1000);
     const olderThanWindow = now - 14 * 30 * 24 * 3600;
     await testDb.insert(schema.contents).values({
@@ -138,7 +138,8 @@ describe('loadSidebarData', () => {
     });
 
     const data = await loadSidebarData(mockPluginCtx, testDb, siteUrl, undefined, undefined, undefined, 77);
-    expect(data.archives).toHaveLength(1);
+    expect(data.archives).toHaveLength(2);
+    expect(data.archives[0].permalink > data.archives[1].permalink).toBe(true);
   });
 
   it('reuses the versioned sidebar snapshot and refreshes after a version change', async () => {

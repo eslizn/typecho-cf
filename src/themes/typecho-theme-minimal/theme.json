@@ -5,9 +5,36 @@
   "author": "Typecho Team",
   "authorUrl": "https://typecho.org/",
   "version": "1.0.0",
+  "screenshot": "screenshot.png",
   "stylesheet": "style.css",
   "stylesheets": ["normalize.css", "grid.css"],
   "homepage": "https://github.com/eslizn/typecho-cf",
   "license": "GPL-2.0",
-  "tags": ["minimal", "classic", "typecho"]
+  "tags": ["minimal", "classic", "typecho"],
+  "config": {
+    "logoUrl": {
+      "type": "text",
+      "label": "Site Logo URL",
+      "description": "Enter an image URL to display a logo in the site header instead of plain text.",
+      "default": ""
+    },
+    "sidebarBlock": {
+      "type": "checkbox",
+      "label": "Sidebar Display",
+      "default": [
+        "ShowRecentPosts",
+        "ShowRecentComments",
+        "ShowCategory",
+        "ShowArchive",
+        "ShowOther"
+      ],
+      "options": {
+        "ShowRecentPosts": "Show recent posts",
+        "ShowRecentComments": "Show recent comments",
+        "ShowCategory": "Show categories",
+        "ShowArchive": "Show archives",
+        "ShowOther": "Show other links"
+      }
+    }
+  }
 }

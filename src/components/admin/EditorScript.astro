@@ -34,134 +34,148 @@ const { messagesJson } = Astro.props;
       }
 
       $(document).ready(function () {
-      var textarea = $('#text'),
-          toolbar = $('<div class="editor" id="wmd-button-bar" />').insertBefore(textarea.parent()),
-          preview = $('<div id="wmd-preview" class="wmd-hidetab" />').insertAfter('.editor');
-
-      var options = {};
-
-      options.strings = {
-        bold: editorMessages.bold,
-        boldexample: editorMessages.boldexample,
-        italic: editorMessages.italic,
-        italicexample: editorMessages.italicexample,
-        link: editorMessages.link,
-        linkdescription: editorMessages.linkdescription,
-        quote: editorMessages.quote,
-        quoteexample: editorMessages.quoteexample,
-        code: editorMessages.code,
-        codeexample: editorMessages.codeexample,
-        image: editorMessages.image,
-        imagedescription: editorMessages.imagedescription,
-        olist: editorMessages.olist,
-        ulist: editorMessages.ulist,
-        litem: editorMessages.litem,
-        heading: editorMessages.heading,
-        headingexample: editorMessages.headingexample,
-        hr: editorMessages.hr,
-        more: editorMessages.more,
-        undo: editorMessages.undo,
-        redo: editorMessages.redo,
-        redomac: editorMessages.redomac,
-        fullscreen: editorMessages.fullscreen,
-        exitFullscreen: editorMessages.exitFullscreen,
-        fullscreenUnsupport: editorMessages.fullscreenUnsupport,
-        imagedialog: editorMessages.imagedialog,
-        linkdialog: editorMessages.linkdialog,
-        ok: editorMessages.ok,
-        cancel: editorMessages.cancel,
-        help: editorMessages.help
-      };
-
-      var converter = new HyperDown(),
-          editor = new Markdown.Editor(converter, '', options);
-
-      converter.enableHtml(true);
-      converter.enableLine(true);
-      reloadScroll = scrollableEditor(textarea, preview);
-
-      converter.hook('makeHtml', function (html) {
-        html = html.replace('<p><!--more--></p>', '<!--more-->');
-        if (html.indexOf('<!--more-->') > 0) {
-          var parts = html.split(/\s*<\!\-\-more\-\->\s*/),
-              summary = parts.shift(),
-              details = parts.join('');
-          html = '<div class="summary">' + summary + '</div>'
-              + '<div class="details">' + details + '</div>';
-        }
-        html = html.replace(/<(iframe|embed)\s+([^>]*)>/ig, function (all, tag, src) {
-          if (src[src.length - 1] === '/') { src = src.substring(0, src.length - 1); }
-          return '<div class="embed"><strong>' + tag + '</strong> : ' + $.trim(src) + '</div>';
+      var textarea = $('#text');
+      var isMarkdownEditor = $('input[name="markdown"]').length > 0;
+      var uploadBtn = $('<button type="button" id="btn-fullscreen-upload" class="btn btn-link"><i class="i-upload"></i></button>')
+        .prependTo('.submit .right')
+        .click(function () {
+          $('a', $('#edit-secondary .typecho-option-tabs li').not('.active')).trigger('click');
+          return false;
         });
-        return DOMPurify.sanitize(html, {USE_PROFILES: {html: true}});
-      });
+      uploadBtn.find('i').text(editorMessages.attachments || 'Attachments');
 
-      editor.hooks.chain('onPreviewRefresh', function () {
-        var images = $('img', preview), count = images.length;
-        if (count === 0) { reloadScroll(true); }
-        else {
-          images.bind('load error', function () {
-            count--;
-            if (count === 0) { reloadScroll(true); }
+      if (isMarkdownEditor) {
+        var toolbar = $('<div class="editor" id="wmd-button-bar" />').insertBefore(textarea.parent()),
+            preview = $('<div id="wmd-preview" class="wmd-hidetab" />').insertAfter('.editor');
+
+        var options = {};
+
+        options.strings = {
+          bold: editorMessages.bold,
+          boldexample: editorMessages.boldexample,
+          italic: editorMessages.italic,
+          italicexample: editorMessages.italicexample,
+          link: editorMessages.link,
+          linkdescription: editorMessages.linkdescription,
+          quote: editorMessages.quote,
+          quoteexample: editorMessages.quoteexample,
+          code: editorMessages.code,
+          codeexample: editorMessages.codeexample,
+          image: editorMessages.image,
+          imagedescription: editorMessages.imagedescription,
+          olist: editorMessages.olist,
+          ulist: editorMessages.ulist,
+          litem: editorMessages.litem,
+          heading: editorMessages.heading,
+          headingexample: editorMessages.headingexample,
+          hr: editorMessages.hr,
+          more: editorMessages.more,
+          undo: editorMessages.undo,
+          redo: editorMessages.redo,
+          redomac: editorMessages.redomac,
+          fullscreen: editorMessages.fullscreen,
+          exitFullscreen: editorMessages.exitFullscreen,
+          fullscreenUnsupport: editorMessages.fullscreenUnsupport,
+          imagedialog: editorMessages.imagedialog,
+          linkdialog: editorMessages.linkdialog,
+          ok: editorMessages.ok,
+          cancel: editorMessages.cancel,
+          help: editorMessages.help
+        };
+
+        var converter = new HyperDown(),
+            editor = new Markdown.Editor(converter, '', options);
+
+        converter.enableHtml(true);
+        converter.enableLine(true);
+        var reloadScroll = scrollableEditor(textarea, preview);
+
+        converter.hook('makeHtml', function (html) {
+          html = html.replace('<p><!--more--></p>', '<!--more-->');
+          if (html.indexOf('<!--more-->') > 0) {
+            var parts = html.split(/\s*<\!\-\-more\-\->\s*/),
+                summary = parts.shift(),
+                details = parts.join('');
+            html = '<div class="summary">' + summary + '</div>'
+                + '<div class="details">' + details + '</div>';
+          }
+          html = html.replace(/<(iframe|embed)\s+([^>]*)>/ig, function (all, tag, src) {
+            if (src[src.length - 1] === '/') { src = src.substring(0, src.length - 1); }
+            return '<div class="embed"><strong>' + tag + '</strong> : ' + $.trim(src) + '</div>';
           });
-        }
-      });
+          return DOMPurify.sanitize(html, {USE_PROFILES: {html: true}});
+        });
 
-      var th = textarea.height(), ph = preview.height();
+        editor.hooks.chain('onPreviewRefresh', function () {
+          var images = $('img', preview), count = images.length;
+          if (count === 0) { reloadScroll(true); }
+          else {
+            images.bind('load error', function () {
+              count--;
+              if (count === 0) { reloadScroll(true); }
+            });
+          }
+        });
 
-      editor.hooks.chain('enterFakeFullScreen', function () {
-        th = textarea.height(); ph = preview.height();
-        $(document.body).addClass('fullscreen');
-        var h = $(window).height() - toolbar.outerHeight();
-        textarea.css('height', h); preview.css('height', h);
-      });
+        var th = textarea.height(), ph = preview.height();
 
-      editor.hooks.chain('enterFullScreen', function () {
-        $(document.body).addClass('fullscreen');
-        var h = window.screen.height - toolbar.outerHeight();
-        textarea.css('height', h); preview.css('height', h);
-      });
+        editor.hooks.chain('enterFakeFullScreen', function () {
+          th = textarea.height(); ph = preview.height();
+          $(document.body).addClass('fullscreen');
+          var h = $(window).height() - toolbar.outerHeight();
+          textarea.css('height', h); preview.css('height', h);
+        });
 
-      editor.hooks.chain('exitFullScreen', function () {
-        $(document.body).removeClass('fullscreen');
-        textarea.height(th); preview.height(ph);
-      });
+        editor.hooks.chain('enterFullScreen', function () {
+          $(document.body).addClass('fullscreen');
+          var h = window.screen.height - toolbar.outerHeight();
+          textarea.css('height', h); preview.css('height', h);
+        });
 
-      editor.hooks.chain('commandExecuted', function () {
-        textarea.trigger('input');
-      });
+        editor.hooks.chain('exitFullScreen', function () {
+          $(document.body).removeClass('fullscreen');
+          textarea.height(th); preview.height(ph);
+        });
 
-      editor.run();
+        editor.hooks.chain('commandExecuted', function () {
+          textarea.trigger('input');
+        });
 
-      // 编辑预览切换
-      var edittab = $('<div class="wmd-edittab"><a href="#wmd-editarea" class="active"></a><a href="#wmd-preview"></a></div>');
-      $(textarea.parent()).attr("id", "wmd-editarea");
-      edittab.find('a[href="#wmd-editarea"]').text(editorMessages.compose);
-      edittab.find('a[href="#wmd-preview"]').text(editorMessages.preview);
-      $('.editor').prepend(edittab);
+        editor.run();
 
-      $(".wmd-edittab a").click(function() {
-        $(".wmd-edittab a").removeClass('active');
-        $(this).addClass("active");
-        $("#wmd-editarea, #wmd-preview").addClass("wmd-hidetab");
-        var selectedTab = $(this).attr("href");
-        $(selectedTab).removeClass("wmd-hidetab");
-        if (selectedTab === "#wmd-preview") {
-          $("#wmd-button-row").addClass("wmd-visualhide");
-        } else {
-          $("#wmd-button-row").removeClass("wmd-visualhide");
-        }
-        $("#wmd-preview").outerHeight($("#wmd-editarea").innerHeight());
-        return false;
-      });
+        // 编辑预览切换
+        var edittab = $('<div class="wmd-edittab"><a href="#wmd-editarea" class="active"></a><a href="#wmd-preview"></a></div>');
+        $(textarea.parent()).attr("id", "wmd-editarea");
+        edittab.find('a[href="#wmd-editarea"]').text(editorMessages.compose);
+        edittab.find('a[href="#wmd-preview"]').text(editorMessages.preview);
+        $('.editor').prepend(edittab);
 
-      $('#btn-cancel-preview').click(function () {
-        $('.wmd-edittab a[href="#wmd-editarea"]').trigger('click');
-      });
+        $(".wmd-edittab a").click(function() {
+          $(".wmd-edittab a").removeClass('active');
+          $(this).addClass("active");
+          $("#wmd-editarea, #wmd-preview").addClass("wmd-hidetab");
+          var selectedTab = $(this).attr("href");
+          $(selectedTab).removeClass("wmd-hidetab");
+          if (selectedTab === "#wmd-preview") {
+            $("#wmd-button-row").addClass("wmd-visualhide");
+          } else {
+            $("#wmd-button-row").removeClass("wmd-visualhide");
+          }
+          $("#wmd-preview").outerHeight($("#wmd-editarea").innerHeight());
+          return false;
+        });
+      }
+
+      // Vertical resize handle matching Typecho's editorResize
+      if ($.fn.resizeable) {
+        textarea.resizeable({ minHeight: 100 });
+      }
 
       // 高级选项面板
       $('#advance-panel-btn').click(function () {
-        $('#advance-panel').toggle();
+        var panel = $('#advance-panel');
+        panel.toggle();
+        $(this).find('i').toggleClass('i-caret-down i-caret-up');
         return false;
       });
 
@@ -185,6 +199,116 @@ const { messagesJson } = Astro.props;
         }
       });
 
+      // 发布时间「现在」按钮（文章和页面共用）
+      $('#schedule-now').click(function () {
+        var input = document.getElementById('schedule-date');
+        if (!input) return;
+        var zone = input.getAttribute('data-site-timezone');
+        if (!zone) return;
+        try {
+          var parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: zone,
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            hourCycle: 'h23'
+          }).formatToParts(new Date());
+          var values = {};
+          parts.forEach(function (part) {
+            if (part.type !== 'literal') values[part.type] = part.value;
+          });
+          input.value = values.year + '-' + values.month + '-' + values.day + 'T' + values.hour + ':' + values.minute;
+          $(input).trigger('change');
+        } catch (error) {
+          console.warn('Unable to resolve the site-local time.', error);
+        }
+      });
+
+      // 离开页面未保存提醒、草稿自动保存 & 删除修订版确认
+      (function () {
+        var editorForm = $('form[name=write_post], form[name=write_page]');
+        var dirty = false;
+        var submitting = false;
+        var autoSaveTimer = null;
+        var autoSaving = false;
+
+        function runAutoSave() {
+          if (!editorMessages.autoSave || submitting || autoSaving || !dirty) return;
+          var titleVal = String($('#title').val() || '').trim();
+          var textVal = String($('#text').val() || '').trim();
+          if (!titleVal && !textVal) return;
+          var formEl = editorForm[0];
+          if (!formEl) return;
+          autoSaving = true;
+          var fd = new FormData(formEl);
+          fd.set('status', 'draft');
+          fd.set('autosave', '1');
+          fetch('/api/admin/content', {
+            method: 'POST',
+            body: fd,
+            credentials: 'same-origin',
+            headers: { Accept: 'application/json' },
+          })
+            .then(function (resp) { return resp.ok ? resp.json() : null; })
+            .then(function (data) {
+              if (!data || !data.autosaved || !data.cid) return;
+              var cidInput = editorForm.find('input[name="cid"]');
+              if (cidInput.length === 0) {
+                $('<input type="hidden" name="cid" />').val(String(data.cid)).appendTo(editorForm.find('.submit .right'));
+              } else {
+                cidInput.val(String(data.cid));
+              }
+              editorForm.find('input[name="do"]').val('update');
+              $('#upload-panel').data('cid', data.cid).attr('data-cid', String(data.cid));
+              dirty = false;
+              var now = new Date();
+              var hh = String(now.getHours()).padStart(2, '0');
+              var mm = String(now.getMinutes()).padStart(2, '0');
+              var ss = String(now.getSeconds()).padStart(2, '0');
+              var tpl = editorMessages.autoSavedAt || 'Saved at {time}';
+              $('#auto-save-message').text(tpl.replace('{time}', hh + ':' + mm + ':' + ss));
+            })
+            .catch(function () {})
+            .finally(function () { autoSaving = false; });
+        }
+
+        editorForm.on('input change', 'input, textarea, select', function () {
+          dirty = true;
+          if (editorMessages.autoSave) {
+            if (autoSaveTimer) clearTimeout(autoSaveTimer);
+            autoSaveTimer = setTimeout(runAutoSave, 5000);
+          }
+        });
+
+        $('#btn-delete-draft').click(function (e) {
+          if (!confirm(editorMessages.deleteDraftConfirm || 'Are you sure you want to delete this draft?')) {
+            e.preventDefault();
+            return false;
+          }
+          submitting = true;
+        });
+
+        editorForm.on('submit', function (e) {
+          var submitter = e.originalEvent && e.originalEvent.submitter;
+          if (submitter && submitter.id === 'btn-preview') {
+            return;
+          }
+          if (autoSaveTimer) clearTimeout(autoSaveTimer);
+          submitting = true;
+        });
+
+        $(window).on('beforeunload', function (e) {
+          if (dirty && !submitting) {
+            var msg = editorMessages.unsavedChanges || 'Your changes have not been saved. Are you sure you want to leave?';
+            e.preventDefault();
+            e.returnValue = msg;
+            return msg;
+          }
+        });
+      })();
+
       // ========== 自定义字段 ==========
       (function () {
         var fieldIdx = 0;
@@ -201,7 +325,12 @@ const { messagesJson } = Astro.props;
           var name = 'newfield_' + fieldIdx;
           var row = '<tr>'
             + '<td><input type="text" name="fieldNames[]" value="" class="text w-100" /></td>'
-            + '<td><select name="fieldTypes[' + name + ']" class="field-type-select"><option value="str">String</option><option value="int">Integer</option><option value="float">Decimal</option></select></td>'
+            + '<td><select name="fieldTypes[' + name + ']" class="field-type-select w-100">'
+            + '<option value="str">String</option>'
+            + '<option value="int">Integer</option>'
+            + '<option value="float">Decimal</option>'
+            + '<option value="json">JSON</option>'
+            + '</select></td>'
             + '<td><textarea name="fieldValues[' + name + ']" class="text w-100 mono" rows="2"></textarea></td>'
             + '<td><button type="button" class="btn btn-xs remove-field"></button></td>'
             + '</tr>';
@@ -210,6 +339,7 @@ const { messagesJson } = Astro.props;
           rowElement.find('select option[value="str"]').text(editorMessages.stringType);
           rowElement.find('select option[value="int"]').text(editorMessages.integerType);
           rowElement.find('select option[value="float"]').text(editorMessages.decimalType);
+          rowElement.find('select option[value="json"]').text(editorMessages.jsonType || 'JSON');
           rowElement.find('.remove-field').text(editorMessages.delete);
           $('#custom-fields-table tbody').append(rowElement);
           // 自动展开
@@ -220,22 +350,23 @@ const { messagesJson } = Astro.props;
           $(this).closest('tr').remove();
         });
 
-        // Sync field name changes to fieldTypes/fieldValues names
-        $(document).on('change', '#custom-fields-table input[name="fieldNames[]"]', function () {
-          var newName = $(this).val();
+        // Sync field name changes on both input and change events
+        $(document).on('input change', '#custom-fields-table input[name="fieldNames[]"]', function () {
+          var newName = String($(this).val() || '').trim();
           var row = $(this).closest('tr');
           row.find('.field-type-select').attr('name', 'fieldTypes[' + newName + ']');
           row.find('textarea').attr('name', 'fieldValues[' + newName + ']');
         });
       })();
 
-      // 选项/附件 Tab 切换
-      $('.typecho-option-tabs a').click(function () {
+      // 选项/附件 Tab 切换（限定在 #edit-secondary 内）
+      $('#edit-secondary .typecho-option-tabs a').click(function () {
         var target = $(this).attr('href');
-        $('.typecho-option-tabs li').removeClass('active');
-        $(this).parent().addClass('active');
-        $('.tab-content').addClass('hidden');
+        $('#edit-secondary .typecho-option-tabs li').removeClass('active');
+        var li = $(this).parent().addClass('active');
+        $('#edit-secondary .tab-content').addClass('hidden');
         $(target).removeClass('hidden');
+        uploadBtn.find('i').toggleClass('i-upload-active', $('#tab-files-btn', li).length > 0);
         return false;
       });
 
@@ -266,7 +397,7 @@ const { messagesJson } = Astro.props;
           $('<li></li>').attr('id', 'upload-' + id).addClass('loading').text(String(name || '')).appendTo(fileList);
         }
 
-        function fileUploadComplete(id, data) {
+        function fileUploadComplete(id, data, autoInsert) {
           var safeCid = String(Number(data.cid) || 0);
           var safeBytes = escapeClientHtml(String(data.bytes ?? ''));
           var li = $('#upload-' + id).removeClass('loading')
@@ -274,12 +405,17 @@ const { messagesJson } = Astro.props;
             .html('<input type="hidden" name="attachment[]" value="' + safeCid + '" />'
               + '<a class="insert" target="_blank" href="#" title="">' + escapeClientHtml(data.title || '') + '</a>'
               + '<div class="info">' + safeBytes
+              + ' <a class="file" target="_blank" href="/admin/media?cid=' + safeCid + '" title=""><i class="i-edit"></i></a>'
               + ' <a class="delete" href="#" title=""><i class="i-delete"></i></a></div>');
           li.find('.insert').attr('title', editorMessages.insertFile);
+          li.find('.file').attr('title', editorMessages.edit || 'Edit');
           li.find('.delete').attr('title', editorMessages.delete);
           attachInsertEvent(li);
           attachDeleteEvent(li);
           updateAttachmentNumber();
+          if (autoInsert && data.url) {
+            Typecho.insertFileToEditor(data.title || '', data.url, data.isImage);
+          }
         }
 
         function fileUploadError(id, msg) {
@@ -290,7 +426,8 @@ const { messagesJson } = Astro.props;
           }
         }
 
-        function doUpload(files) {
+        function doUpload(files, uploadOpts) {
+          var autoInsert = !!(uploadOpts && uploadOpts.autoInsert);
           for (var i = 0; i < files.length; i++) {
             (function (file, idx) {
               var uid = Date.now().toString(36) + idx;
@@ -310,7 +447,7 @@ const { messagesJson } = Astro.props;
                 headers: { 'X-CSRF-Token': csrf },
                 success: function (resp) {
                   if ($.isArray(resp) && resp[1]) {
-                    fileUploadComplete(uid, resp[1]);
+                    fileUploadComplete(uid, resp[1], autoInsert);
                   } else if (resp && resp.error) {
                     fileUploadError(uid, editorMessages.uploadFailedWithReason.replace('{name}', file.name).replace('{reason}', resp.error));
                   }
@@ -458,12 +595,12 @@ const { messagesJson } = Astro.props;
           textarea.trigger('input');
         };
 
-        // 剪贴板粘贴图片上传
+        // 剪贴板粘贴图片上传并自动插入正文
         if ($.fn.pastableTextarea) {
           $('#text').pastableTextarea().on('pasteImage', function (e, data) {
             if (data.blob) {
               var file = new File([data.blob], data.name || ('paste-' + Date.now() + '.png'), { type: 'image/png' });
-              doUpload([file]);
+              doUpload([file], { autoInsert: true });
             }
           });
         }

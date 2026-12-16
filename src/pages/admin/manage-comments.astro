@@ -1,6 +1,7 @@
 ---
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requirePermission } from '@/lib/context';
+import { hasPermission, shouldUseSecureCookie } from '@/lib/auth';
 import { buildGravatarUrl } from '@/lib/gravatar';
 import { eq, desc, sql } from 'drizzle-orm';
 import { schema } from '@/db';
@@ -18,31 +19,53 @@ const authCheck = requirePermission(ctx, 'contributor');
 if (authCheck) return authCheck;
 
 const { db, options, urls, user, csrfToken } = ctx;
+const isEditor = hasPermission(user!.group || 'visitor', 'editor');
 const avatarRating = options.commentsAvatarRating || 'G';
 
+const readScopeCookie = (name: string): string | null => {
+  const header = Astro.request.headers.get('cookie') || '';
+  for (const part of header.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === name) return rest.join('=');
+  }
+  return null;
+};
+
+let showAllComments = isEditor;
+if (isEditor) {
+  const scopeParam = Astro.url.searchParams.get('__typecho_all_comments');
+  if (scopeParam === 'on' || scopeParam === 'off') {
+    showAllComments = scopeParam === 'on';
+    const secure = shouldUseSecureCookie(Astro.request) ? '; Secure' : '';
+    Astro.response.headers.append(
+      'Set-Cookie',
+      `__typecho_all_comments=${scopeParam}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=2592000${secure}`,
+    );
+  } else {
+    showAllComments = readScopeCookie('__typecho_all_comments') !== 'off';
+  }
+}
+const mineOnly = isEditor && !showAllComments;
+
 const page = parsePageNumber(Astro.url.searchParams.get('page'));
-const status = Astro.url.searchParams.get('status') || 'approved';
+const rawStatus = Astro.url.searchParams.get('status') || 'approved';
+const status = rawStatus === 'approved' || rawStatus === 'waiting' || rawStatus === 'spam'
+  ? rawStatus
+  : 'approved';
 const keywords = (Astro.url.searchParams.get('keywords') || '').trim().slice(0, 50);
 const cid = Astro.url.searchParams.get('cid') || '';
 const cidFilter = parsePositiveInteger(cid);
 const pageSize = 20;
 
-// Moderation scope lives in one place: administrators see every comment,
-// everyone else only comments on content they authored (contents.authorId).
-//
-// Note: trackback/pingback rows live in the same table and are intentionally
-// NOT filtered out here (AGENTS.md §4.1) — they share the comment status column
-// and therefore this queue, exactly like PHP Typecho. `commentsRequireModeration`
-// decides whether an accepted (backlink-verified) pingback starts as `waiting`.
-const where = commentModerationScope(user!, { status, keywords, cid: cidFilter });
+// Moderation scope lives in one place: editors and administrators see every
+// comment unless toggled to Mine; contributors see only comments on content
+// they authored (contents.authorId).
+const where = commentModerationScope(user!, { status, keywords, cid: cidFilter, mineOnly });
 
-const [countResult, commentsList, statusCounts] = await db.batch([
+const [countResult, commentsList, statusCounts, filteredContentRows] = await db.batch([
   db.select({ count: sql<number>`count(*)` }).from(schema.comments)
     .leftJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
     .where(where),
-  // G4-4: only fetch a 500-char preview of comment.text — the table only
-  // renders the first 200 chars and full bodies make every page render
-  // pull megabytes of payload from D1 on busy sites.
   db.select({
     coid: schema.comments.coid,
     cid: schema.comments.cid,
@@ -60,7 +83,6 @@ const [countResult, commentsList, statusCounts] = await db.batch([
     created: schema.comments.created,
     contentTitle: schema.contents.title,
     contentSlug: schema.contents.slug,
-    // D1 batch rows use SQL column names as keys.
     contentType: sql<string | null>`${schema.contents.type}`.as('content_type'),
     contentCreated: sql<number | null>`${schema.contents.created}`.as('content_created'),
     category: permalinkCategorySql(options.permalinkPattern),
@@ -70,38 +92,57 @@ const [countResult, commentsList, statusCounts] = await db.batch([
     .orderBy(desc(schema.comments.created))
     .limit(pageSize)
     .offset((page - 1) * pageSize),
-  // One grouped scan instead of three per-status count(*) queries. The tab
-  // counts intentionally ignore the keyword/cid filters (matching the old
-  // behaviour) so the moderation queues always show real sizes.
   db.select({ status: schema.comments.status, count: sql<number>`count(*)` })
     .from(schema.comments)
     .leftJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
-    .where(commentModerationScope(user!))
+    .where(commentModerationScope(user!, { cid: cidFilter, mineOnly }))
     .groupBy(schema.comments.status),
+  cidFilter
+    ? db.select({ title: schema.contents.title }).from(schema.contents).where(eq(schema.contents.cid, cidFilter)).limit(1)
+    : db.select({ title: schema.contents.title }).from(schema.contents).where(sql`1 = 0`).limit(1),
 ]);
 const totalComments = Number(countResult?.[0]?.count ?? 0);
 const totalPages = Math.max(1, Math.ceil(totalComments / pageSize));
-// Keep the legacy row-array shape so the tab balloons render unchanged.
 const waitingCount = statusCounts.filter(row => row.status === 'waiting');
 const spamCount = statusCounts.filter(row => row.status === 'spam');
+const filteredPostTitle = filteredContentRows[0]?.title || null;
+const pageTitle = cidFilter && filteredPostTitle
+  ? ctx.i18n.t('admin.comment.filteringByPost', { title: filteredPostTitle }, 'Comments on "{title}"')
+  : ctx.i18n.t('admin.page.manageComments', {}, 'Manage comments');
+const deleteSpamAction = withQueryParams('/api/admin/comment-batch', { do: 'delete-spam', cid: cidFilter });
 
 const titleMap = new Map(commentsList.map(c => [c.cid, c.contentTitle]));
 
-// Pre-compute Gravatar URLs for all comments
+// Pre-compute Gravatar URLs only when avatars are enabled and row is a normal comment
+const showAvatars = !!options.commentsAvatar;
 const avatarMap = new Map<number, string>();
-const avatarEntries = await Promise.all(commentsList.map(async c => [
-  c.coid,
-  await buildGravatarUrl(c.mail, {
-    defaultImage: 'identicon',
-    size: 40,
-    rating: avatarRating,
-  }),
-] as const));
-for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
+if (showAvatars) {
+  const avatarEntries = await Promise.all(commentsList
+    .filter(c => !c.type || c.type === 'comment')
+    .map(async c => [
+      c.coid,
+      await buildGravatarUrl(c.mail, {
+        defaultImage: 'identicon',
+        size: 40,
+        rating: avatarRating,
+      }),
+    ] as const));
+  for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
+}
 ---
-<Admin title={ctx.i18n.t('admin.page.manageComments', {}, 'Manage comments')} options={options} urls={urls} user={user} activeMenu="manage-comments" pluginCtx={ctx}>
+<Admin title={pageTitle} options={options} urls={urls} user={user} activeMenu="manage-comments" pluginCtx={ctx}>
   <div class="col-mb-12 typecho-list">
     <div class="clearfix">
+      {isEditor && (
+        <ul class="typecho-option-tabs right">
+          <li class:list={[{ current: showAllComments }]}>
+            <a href={withQueryParams('/admin/manage-comments', { status: status !== 'approved' ? status : undefined, cid: cidFilter, __typecho_all_comments: 'on' })}>{ctx.i18n.t('admin.scope.all', {}, 'All')}</a>
+          </li>
+          <li class:list={[{ current: !showAllComments }]}>
+            <a href={withQueryParams('/admin/manage-comments', { status: status !== 'approved' ? status : undefined, cid: cidFilter, __typecho_all_comments: 'off' })}>{ctx.i18n.t('admin.scope.mine', {}, 'Mine')}</a>
+          </li>
+        </ul>
+      )}
       <ul class="typecho-option-tabs">
         <li class:list={[{ current: status === 'approved' }]}>
           <a href={withQueryParams('/admin/manage-comments', { cid: cidFilter })}>{ctx.i18n.t('admin.comment.approved', {}, 'Approved')}</a>
@@ -133,13 +174,16 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
             </ul>
             {status === 'spam' && (
               <button class="btn btn-s btn-warn btn-operate" type="submit"
-                formaction="/api/admin/comment-batch?do=delete-spam" formmethod="post"
+                formaction={deleteSpamAction} formmethod="post"
                 name="_" value={csrfToken}
                 onclick={`return confirm(${JSON.stringify(ctx.i18n.t('admin.notice.confirmDeleteSpam', {}, 'Are you sure you want to delete all spam comments?'))})`}>{ctx.i18n.t('admin.action.deleteAllSpam', {}, 'Delete all spam comments')}</button>
             )}
           </div>
         </div>
         <div class="search" role="search">
+          {cidFilter && (
+            <a href={withQueryParams('/admin/manage-comments', { status: status !== 'approved' ? status : undefined })}>&laquo; {ctx.i18n.t('admin.action.showAllComments', {}, 'Show all comments')}</a>
+          )}
           {keywords && (
             <a href={withQueryParams('/admin/manage-comments', { status: status !== 'approved' ? status : undefined, cid: cidFilter })}>&laquo; {ctx.i18n.t('admin.action.clearFilter', {}, 'Clear filter')}</a>
           )}
@@ -177,6 +221,16 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
             ) : (
               commentsList.map((comment) => {
                 const safeCommentUrl = comment.url ? normalizeHttpUrl(comment.url) : null;
+                const isCommentType = !comment.type || comment.type === 'comment';
+                const rowStatus = comment.status || 'approved';
+                const basePermalink = buildPermalink(
+                  { cid: comment.cid, slug: comment.contentSlug, type: comment.contentType, created: comment.contentCreated, category: comment.category },
+                  urls.siteUrl,
+                  options.permalinkPattern as string | undefined,
+                  options.pagePattern as string | undefined,
+                  options.timezone,
+                );
+                const commentPermalink = rowStatus === 'approved' ? `${basePermalink}#comment-${comment.coid}` : basePermalink;
                 return (
                 <tr id={`comment-${comment.coid}`}>
                   <td valign="top" class="typecho-select-cell">
@@ -184,7 +238,11 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
                   </td>
                   <td valign="top" class="kit-hidden-mb">
                     <div class="comment-avatar">
-                      <img src={avatarMap.get(comment.coid) || ''} alt="" width="40" height="40" class="comment-avatar-image" />
+                      {!isCommentType ? (
+                        <cite>{ctx.i18n.t('admin.comment.trackbackLabel', {}, 'Reference')}</cite>
+                      ) : showAvatars ? (
+                        <img src={avatarMap.get(comment.coid) || ''} alt="" width="40" height="40" class="comment-avatar-image" />
+                      ) : null}
                     </div>
                   </td>
                   <td valign="top" class="comment-head">
@@ -202,30 +260,29 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
                   <td valign="top" class="comment-body">
                     <div class="comment-date">
                       {formatDate(comment.created || 0, 'Y-m-d H:i', options.timezone, ctx.i18n.locale)} {ctx.i18n.t('admin.comment.dateAt', {}, 'at')}
-                      <a href={buildPermalink(
-                        { cid: comment.cid, slug: comment.contentSlug, type: comment.contentType, created: comment.contentCreated, category: comment.category },
-                        urls.siteUrl,
-                        options.permalinkPattern as string | undefined,
-                        options.pagePattern as string | undefined,
-                        options.timezone,
-                      )}>{titleMap.get(comment.cid) || ctx.i18n.t('admin.comment.post', { cid: comment.cid || 0 }, 'Post #{cid}')}</a>
+                      {' '}<a href={commentPermalink}>{titleMap.get(comment.cid) || ctx.i18n.t('admin.comment.post', { cid: comment.cid || 0 }, 'Post #{cid}')}</a>
                     </div>
                     <div class="comment-content">
                       {(comment.text || '').substring(0, 200)}
                     </div>
                     <div class="comment-action hidden-by-mouse">
                       <a href={`/admin/comment?coid=${comment.coid}`} class="operate-edit">{ctx.i18n.t('admin.action.edit', {}, 'Edit')}</a>
-                      {status === 'approved'
+                      {isCommentType && (
+                        <button type="button" class="operate-reply" data-reply-toggle={String(comment.coid)}>
+                          {ctx.i18n.t('admin.action.reply', {}, 'Reply')}
+                        </button>
+                      )}
+                      {rowStatus === 'approved'
                         ? <span class="weak">{ctx.i18n.t('admin.comment.approved', {}, 'Approved')}</span>
                         : <button type="submit" formaction={`/api/admin/comment-action?action=approve&coid=${comment.coid}`} formmethod="post" class="operate-approved">{ctx.i18n.t('admin.action.approve', {}, 'Approve')}</button>
                       }
 
-                      {status === 'waiting'
+                      {rowStatus === 'waiting'
                         ? <span class="weak">{ctx.i18n.t('admin.comment.waiting', {}, 'Pending')}</span>
                         : <button type="submit" formaction={`/api/admin/comment-action?action=waiting&coid=${comment.coid}`} formmethod="post" class="operate-waiting">{ctx.i18n.t('admin.comment.waiting', {}, 'Pending')}</button>
                       }
 
-                      {status === 'spam'
+                      {rowStatus === 'spam'
                         ? <span class="weak">{ctx.i18n.t('admin.comment.spam', {}, 'Spam')}</span>
                         : <button type="submit" formaction={`/api/admin/comment-action?action=spam&coid=${comment.coid}`} formmethod="post" class="operate-spam">{ctx.i18n.t('admin.action.markSpam', {}, 'Mark as spam')}</button>
                       }
@@ -234,6 +291,22 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
                         class="operate-delete"
                         onclick={`return confirm(${JSON.stringify(ctx.i18n.t('admin.notice.confirmDeleteCommentBy', { author: comment.author || ctx.i18n.t('core.comment.anonymous', {}, 'Anonymous') }, 'Are you sure you want to delete {author}\'s comment?'))})`}>{ctx.i18n.t('admin.action.delete', {}, 'Delete')}</button>
                     </div>
+                    {isCommentType && (
+                      <div class="comment-reply-box" data-reply-box={String(comment.coid)} hidden>
+                        <p>
+                          <textarea rows="3" class="w-100" data-reply-input={String(comment.coid)}
+                            placeholder={ctx.i18n.t('admin.comment.replyPlaceholder', {}, 'Write your reply...')}></textarea>
+                        </p>
+                        <p>
+                          <button type="button" class="btn btn-s primary" data-reply-submit={String(comment.coid)}>
+                            {ctx.i18n.t('admin.action.reply', {}, 'Reply')}
+                          </button>
+                          <button type="button" class="btn btn-s" data-reply-cancel={String(comment.coid)}>
+                            {ctx.i18n.t('admin.action.cancel', {}, 'Cancel')}
+                          </button>
+                        </p>
+                      </div>
+                    )}
                   </td>
                 </tr>
                 );
@@ -256,6 +329,13 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
               <li><a href="/api/admin/comment-batch?do=spam">{ctx.i18n.t('admin.action.markSpam', {}, 'Mark as spam')}</a></li>
               <li><a href="/api/admin/comment-batch?do=delete">{ctx.i18n.t('admin.action.delete', {}, 'Delete')}</a></li>
             </ul>
+            {status === 'spam' && (
+              <form method="post" action={deleteSpamAction} style="display:inline;">
+                <input type="hidden" name="_" value={csrfToken} />
+                <button class="btn btn-s btn-warn btn-operate" type="submit"
+                  onclick={`return confirm(${JSON.stringify(ctx.i18n.t('admin.notice.confirmDeleteSpam', {}, 'Are you sure you want to delete all spam comments?'))})`}>{ctx.i18n.t('admin.action.deleteAllSpam', {}, 'Delete all spam comments')}</button>
+              </form>
+            )}
           </div>
         </div>
 
@@ -269,4 +349,58 @@ for (const [coid, avatar] of avatarEntries) avatarMap.set(coid, avatar);
       </div>
     </div>
   </div>
+  <script is:inline>
+    (function () {
+      document.addEventListener('click', function (e) {
+        var toggle = e.target.closest('[data-reply-toggle]');
+        if (toggle) {
+          var coid = toggle.getAttribute('data-reply-toggle');
+          var box = document.querySelector('[data-reply-box="' + coid + '"]');
+          if (box) {
+            box.hidden = !box.hidden;
+            if (!box.hidden) {
+              var input = box.querySelector('textarea');
+              if (input) input.focus();
+            }
+          }
+          return;
+        }
+        var cancel = e.target.closest('[data-reply-cancel]');
+        if (cancel) {
+          var cancelId = cancel.getAttribute('data-reply-cancel');
+          var cancelBox = document.querySelector('[data-reply-box="' + cancelId + '"]');
+          if (cancelBox) cancelBox.hidden = true;
+          return;
+        }
+        var submit = e.target.closest('[data-reply-submit]');
+        if (submit) {
+          var replyId = submit.getAttribute('data-reply-submit');
+          var textarea = document.querySelector('[data-reply-input="' + replyId + '"]');
+          var text = textarea ? textarea.value.trim() : '';
+          if (!text) return;
+          var form = document.querySelector('form[name="manage_comments"]');
+          var csrf = form ? (form.querySelector('input[name="_"]')?.value || '') : '';
+          var fd = new FormData();
+          fd.append('_', csrf);
+          fd.append('action', 'reply');
+          fd.append('coid', replyId || '');
+          fd.append('text', text);
+          submit.disabled = true;
+          fetch('/api/admin/comment-action', {
+            method: 'POST',
+            headers: { Accept: 'application/json' },
+            body: fd,
+          }).then(function (res) {
+            if (res.ok) {
+              window.location.reload();
+            } else {
+              submit.disabled = false;
+            }
+          }).catch(function () {
+            submit.disabled = false;
+          });
+        }
+      });
+    })();
+  </script>
 </Admin>

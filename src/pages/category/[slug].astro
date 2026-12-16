@@ -28,6 +28,10 @@ if (result instanceof Response) {
   Astro.response.status = 404;
   result = await prepareNotFoundData(ctx, Astro.request.url);
   Component = templates.NotFound ?? defaultTemplates.NotFound!;
+} else if (result.outOfRange) {
+  Astro.response.status = 404;
+  result = await prepareNotFoundData(ctx, Astro.request.url);
+  Component = templates.NotFound ?? defaultTemplates.NotFound!;
 }
 ---
 <Component {...result} />

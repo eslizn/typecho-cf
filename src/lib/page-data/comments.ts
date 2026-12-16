@@ -38,6 +38,7 @@ export async function buildCommentTree(
   allComments: CommentRow[],
   options: SiteOptions,
   replyLinks?: Record<number, string>,
+  contentAuthorId?: number | null,
 ): Promise<CommentNode[]> {
   const displayComments = await Promise.all(allComments.map(comment => filterCommentRow(ctx, comment)));
   const map = new Map<number, CommentNode>();
@@ -54,6 +55,10 @@ export async function buildCommentTree(
   ));
 
   displayComments.forEach((c, index) => {
+    const commentAuthorId = typeof c.authorId === 'number' ? c.authorId : 0;
+    const ownerAuthorId = typeof contentAuthorId === 'number' && contentAuthorId > 0
+      ? contentAuthorId
+      : (typeof c.ownerId === 'number' ? c.ownerId : 0);
     map.set(c.coid, {
       coid: c.coid,
       author: c.author || getRequestI18n(ctx).t('core.comment.anonymous', {}, 'Anonymous'),
@@ -63,6 +68,10 @@ export async function buildCommentTree(
       created: c.created || 0,
       children: [],
       repliesUrl: replyLinks?.[c.coid],
+      type: c.type || 'comment',
+      status: c.status || 'approved',
+      isPostAuthor: commentAuthorId > 0 && ownerAuthorId > 0 && commentAuthorId === ownerAuthorId,
+      isRegisteredUser: commentAuthorId > 0,
     });
   });
 

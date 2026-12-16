@@ -44,10 +44,18 @@ const LOGIN_URL = '/admin/login';
 const DUMMY_PASSWORD_HASH =
   '$PBKDF2$100000$0123456789abcdef0123456789abcdef$0000000000000000000000000000000000000000000000000000000000000000';
 
-function redirectWithLoginError(message: string | I18nMessage, request?: Request): Response {
+function buildLoginRedirectLocation(referer?: string): string {
+  if (referer && referer !== '/admin/') {
+    return `${LOGIN_URL}?${new URLSearchParams({ redirect: referer }).toString()}`;
+  }
+  return LOGIN_URL;
+}
+
+function redirectWithLoginError(message: string | I18nMessage, request?: Request, referer?: string): Response {
+  const location = buildLoginRedirectLocation(referer);
   return new Response(null, {
     status: 302,
-    headers: createFlashRedirectHeaders(LOGIN_URL, LOGIN_ERROR_FLASH_COOKIE, message, LOGIN_URL, request),
+    headers: createFlashRedirectHeaders(location, LOGIN_ERROR_FLASH_COOKIE, message, LOGIN_URL, request),
   });
 }
 
@@ -102,7 +110,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
     if (error instanceof InputError) return textError(error.status, inputErrorMessage(error), undefined, i18n);
     throw error;
   }
-  const name = formData.get('name')?.toString() || '';
+  const name = formData.get('name')?.toString()?.trim() || '';
   const password = formData.get('password')?.toString() || '';
   const remember = formData.get('remember')?.toString() === '1';
 
@@ -118,11 +126,11 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
   if (!name) {
     await notifyLoginFailure(pluginCtx, request, 'missing_input');
-    return redirectWithLoginError(i18nMessage('auth.usernameRequired', 'Please enter your username.'), request);
+    return redirectWithLoginError(i18nMessage('auth.usernameRequired', 'Please enter your username.'), request, referer);
   }
   if (!password) {
     await notifyLoginFailure(pluginCtx, request, 'missing_input');
-    return redirectWithLoginError(i18nMessage('auth.passwordRequired', 'Please enter your password.'), request);
+    return redirectWithLoginError(i18nMessage('auth.passwordRequired', 'Please enter your password.'), request, referer);
   }
 
   // ── Brute-force throttle ────────────────────────────────────────────────
@@ -130,14 +138,24 @@ export const POST: APIRoute = async ({ request, locals }) => {
   const ip = getClientIp(request);
   // The lock row and user row are independent and security-critical: read
   // both from primary in parallel so rapid retries and post-reset logins do
-  // not observe a lagging read replica.
-  const [lockedUntil, user] = await Promise.all([
+  // not observe a lagging read replica. Match username first, then fall back
+  // to email (matching upstream Typecho's username-or-email sign-in).
+  const [lockedUntil, userByName] = await Promise.all([
     loginLockedUntil(primaryDb, ip, rateConfig),
     primaryDb.query.users.findFirst({ where: eq(schema.users.name, name) }),
   ]);
+  const user = userByName ?? (name.includes('@')
+    ? await primaryDb.query.users.findFirst({ where: eq(schema.users.mail, name) })
+    : undefined);
   if (lockedUntil > 0) {
     const remaining = Math.max(1, Math.ceil((lockedUntil - Date.now()) / 1000));
-    const headers = createFlashRedirectHeaders(LOGIN_URL, LOGIN_ERROR_FLASH_COOKIE, i18nMessage('auth.loginLocked', 'Too many failed login attempts. Try again in {seconds} seconds.', { seconds: remaining }), LOGIN_URL, request);
+    const headers = createFlashRedirectHeaders(
+      buildLoginRedirectLocation(referer),
+      LOGIN_ERROR_FLASH_COOKIE,
+      i18nMessage('auth.loginLocked', 'Too many failed login attempts. Try again in {seconds} seconds.', { seconds: remaining }),
+      LOGIN_URL,
+      request,
+    );
     headers.set('Retry-After', String(remaining));
     await notifyLoginFailure(pluginCtx, request, 'locked');
     return new Response(null, { status: 302, headers });
@@ -155,7 +173,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
     : undefined;
   if (rejectedReason) {
     await notifyLoginFailure(pluginCtx, request, 'rejected');
-    return redirectWithLoginError(String(rejectedReason), request);
+    return redirectWithLoginError(String(rejectedReason), request, referer);
   }
 
   if (!user) {
@@ -166,19 +184,19 @@ export const POST: APIRoute = async ({ request, locals }) => {
     await verifyPassword(password, DUMMY_PASSWORD_HASH);
     await recordLoginFailure(db, ip, rateConfig);
     await notifyLoginFailure(pluginCtx, request, 'invalid');
-    return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request);
+    return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request, referer);
   }
 
   const valid = await verifyPassword(password, user.password || '');
   if (valid === 'needs_reset') {
     await recordLoginFailure(db, ip, rateConfig);
     await notifyLoginFailure(pluginCtx, request, 'invalid');
-    return redirectWithLoginError(i18nMessage('auth.passwordNeedsReset', 'This password format must be upgraded. Use password reset to continue.'), request);
+    return redirectWithLoginError(i18nMessage('auth.passwordNeedsReset', 'This password format must be upgraded. Use password reset to continue.'), request, referer);
   }
   if (valid !== true) {
     await recordLoginFailure(db, ip, rateConfig);
     await notifyLoginFailure(pluginCtx, request, 'invalid');
-    return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request);
+    return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request, referer);
   }
 
   // Opportunistic password upgrade: if the stored hash uses fewer
@@ -214,7 +232,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
   if (!updated) {
     await recordLoginFailure(db, ip, rateConfig);
     await notifyLoginFailure(pluginCtx, request, 'invalid');
-    return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request);
+    return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request, referer);
   }
   await clearLoginFailures(db, ip);
 
@@ -222,8 +240,12 @@ export const POST: APIRoute = async ({ request, locals }) => {
   const token = hash.split(':')[1];
   const cookieHeaders = setAuthCookieHeaders(user.uid, token, remember ? 30 * 24 * 3600 : 0, request);
 
+  const targetLocation = user.group === 'subscriber' && referer === '/admin/'
+    ? '/admin/profile'
+    : referer;
+
   const headers = new Headers();
-  headers.set('Location', referer);
+  headers.set('Location', targetLocation);
   for (const cookie of cookieHeaders) {
     headers.append('Set-Cookie', cookie);
   }

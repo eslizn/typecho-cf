@@ -1,0 +1,50 @@
+---
+import { themeTemplates } from 'virtual:theme-templates';
+import { createContextAlongside } from '@/lib/context';
+import { prepareAttachmentData, prepareNotFoundData } from '@/lib/page-data';
+import { parsePositiveInteger } from '@/lib/input';
+import { eq } from 'drizzle-orm';
+import { schema } from '@/db';
+
+const { cid } = Astro.params;
+const cidNum = parsePositiveInteger(cid);
+
+const [ctx, attachmentRow] = await createContextAlongside(
+  Astro.locals,
+  Astro.request,
+  db => (cidNum ? db.query.contents.findFirst({ where: eq(schema.contents.cid, cidNum) }) : Promise.resolve(undefined)),
+);
+const { options } = ctx;
+
+const publicUrl = new URL(Astro.request.url);
+const commentPageFromPath = (Astro.locals as App.Locals & { _commentPage?: number })._commentPage;
+if (commentPageFromPath) {
+  publicUrl.pathname = publicUrl.pathname.replace(/\/comment-page-\d+\/?$/, '') || '/';
+  publicUrl.searchParams.set('commentPage', String(commentPageFromPath));
+}
+
+const activeTheme = options.theme || 'typecho-theme-minimal';
+const templates = themeTemplates[activeTheme] ?? {};
+const defaultTemplates = themeTemplates['typecho-theme-minimal']!;
+
+let result;
+let Component;
+if (!cidNum) {
+  Astro.response.status = 404;
+  result = await prepareNotFoundData(ctx, Astro.request.url);
+  Component = templates.NotFound ?? defaultTemplates.NotFound!;
+} else {
+  result = await prepareAttachmentData(ctx, cidNum, publicUrl.href, attachmentRow, {
+    cookieHeader: Astro.request.headers.get('cookie'),
+  });
+  if (result instanceof Response) {
+    if (result.status !== 404) return result;
+    Astro.response.status = 404;
+    result = await prepareNotFoundData(ctx, Astro.request.url);
+    Component = templates.NotFound ?? defaultTemplates.NotFound!;
+  } else {
+    Component = templates.Page ?? defaultTemplates.Page!;
+  }
+}
+---
+<Component {...result} />

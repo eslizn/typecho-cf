@@ -10,8 +10,16 @@ export const ADMIN_FLASH_COOKIE = '__typecho_admin_flash';
 const FLASH_TTL_SECONDS = 90;
 const MAX_MESSAGE_LENGTH = 500;
 
+export type AdminFlashKind = 'error' | 'success';
+
+export interface AdminFlashNotice {
+  kind: AdminFlashKind;
+  message: string;
+}
+
 interface AdminFlashPayload {
   uid: number;
+  kind?: AdminFlashKind;
   message: string | I18nMessage;
   expiresAt: number;
 }
@@ -74,6 +82,25 @@ export function adminFallbackForApiPath(path: string): string {
   return '/admin';
 }
 
+export async function buildAdminFlashCookie(
+  request: Request,
+  options: Pick<SiteOptions, 'secret'> | null | undefined,
+  uid: number,
+  message: string | I18nMessage,
+  kind: AdminFlashKind = 'error',
+): Promise<string | null> {
+  if (!options?.secret) return null;
+  const payload: AdminFlashPayload = {
+    uid,
+    kind,
+    message: normalizeAdminFlashMessage(message),
+    expiresAt: Math.floor(Date.now() / 1000) + FLASH_TTL_SECONDS,
+  };
+  const encoded = encode(JSON.stringify(payload));
+  const signature = await digest(`${options.secret}|${encoded}`);
+  return setCookie(`${encoded}.${signature}`, request, FLASH_TTL_SECONDS);
+}
+
 export async function createAdminErrorRedirect(
   request: Request,
   options: SiteOptions,
@@ -82,31 +109,35 @@ export async function createAdminErrorRedirect(
   fallback: string,
   status = 303,
 ): Promise<Response> {
-  const payload: AdminFlashPayload = {
-    uid,
-    message: normalizeAdminFlashMessage(message),
-    expiresAt: Math.floor(Date.now() / 1000) + FLASH_TTL_SECONDS,
-  };
-  const encoded = encode(JSON.stringify(payload));
-  const signature = await digest(`${options.secret}|${encoded}`);
-  const target = safeAdminRedirectUrl(request.headers.get('referer'), options.siteUrl || '', fallback);
-  return new Response(null, {
-    status,
-    headers: {
-      Location: target,
-      'Set-Cookie': setCookie(`${encoded}.${signature}`, request, FLASH_TTL_SECONDS),
-    },
-  });
+  const target = safeAdminRedirectUrl(request.headers.get('referer'), options?.siteUrl || '', fallback);
+  const headers = new Headers({ Location: target });
+  const cookie = await buildAdminFlashCookie(request, options, uid, message, 'error');
+  if (cookie) headers.set('Set-Cookie', cookie);
+  return new Response(null, { status, headers });
 }
 
-export async function readAdminFlash(
+export async function createAdminSuccessRedirect(
+  request: Request,
+  options: Pick<SiteOptions, 'secret'> | null | undefined,
+  uid: number,
+  message: string | I18nMessage,
+  targetUrl: string,
+  status = 302,
+): Promise<Response> {
+  const headers = new Headers({ Location: targetUrl });
+  const cookie = await buildAdminFlashCookie(request, options, uid, message, 'success');
+  if (cookie) headers.set('Set-Cookie', cookie);
+  return new Response(null, { status, headers });
+}
+
+export async function readAdminFlashNotice(
   request: Request,
   options: SiteOptions,
   uid: number,
   i18n?: I18n,
-): Promise<string | null> {
+): Promise<AdminFlashNotice | null> {
   const value = cookieValue(request);
-  if (!value) return null;
+  if (!value || !options.secret) return null;
   const dot = value.lastIndexOf('.');
   if (dot <= 0) return null;
   const encoded = value.slice(0, dot);
@@ -118,12 +149,26 @@ export async function readAdminFlash(
   try {
     const payload = JSON.parse(raw) as AdminFlashPayload;
     if (payload.uid !== uid || payload.expiresAt < Math.floor(Date.now() / 1000)) return null;
-    if (typeof payload.message === 'string') return payload.message.slice(0, MAX_MESSAGE_LENGTH);
+    const kind: AdminFlashKind = payload.kind === 'success' ? 'success' : 'error';
+    if (typeof payload.message === 'string') {
+      return { kind, message: payload.message.slice(0, MAX_MESSAGE_LENGTH) };
+    }
     const descriptor = normalizeI18nMessage(payload.message);
-    return descriptor ? resolveI18nMessage(descriptor, i18n) : null;
+    const resolved = descriptor ? resolveI18nMessage(descriptor, i18n) : null;
+    return resolved ? { kind, message: resolved } : null;
   } catch {
     return null;
   }
+}
+
+export async function readAdminFlash(
+  request: Request,
+  options: SiteOptions,
+  uid: number,
+  i18n?: I18n,
+): Promise<string | null> {
+  const notice = await readAdminFlashNotice(request, options, uid, i18n);
+  return notice ? notice.message : null;
 }
 
 function normalizeAdminFlashMessage(message: string | I18nMessage): string | I18nMessage {

@@ -1,5 +1,8 @@
 import type { APIRoute } from 'astro';
+import { and, eq, isNull, or } from 'drizzle-orm';
+import { schema } from '@/db';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
+import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { deleteAttachments } from '@/lib/attachment-lifecycle';
 import { readAdminFormOrError } from '@/lib/input';
 import { env } from 'cloudflare:workers';
@@ -13,8 +16,42 @@ async function handler({ request, url }: { request: Request; url: URL }) {
   if (isAdminActionResponse(auth)) return auth;
 
   const action = url.searchParams.get('do') || '';
-  if (action !== 'delete') {
+  if (action !== 'delete' && action !== 'clear') {
     return textError(400, i18nMessage('admin.batch.invalidAction', 'Invalid action.'), undefined, auth.i18n);
+  }
+
+  const referer = safeAdminRedirectUrl(
+    request.headers.get('referer'),
+    auth.options.siteUrl || '',
+    '/admin/manage-medias',
+  );
+
+  if (action === 'clear') {
+    const unattached = await auth.db
+      .select({ cid: schema.contents.cid })
+      .from(schema.contents)
+      .where(and(
+        eq(schema.contents.type, 'attachment'),
+        or(eq(schema.contents.parent, 0), isNull(schema.contents.parent)),
+      ));
+    const unattachedCids = unattached.map((row) => row.cid);
+    if (unattachedCids.length > 0) {
+      await deleteAttachments({
+        db: auth.db,
+        bucket: env.BUCKET,
+        pluginCtx: auth.pluginCtx,
+        actor: { uid: auth.uid, group: auth.user.group, user: auth.user },
+        request,
+        options: auth.options,
+      }, unattachedCids);
+    }
+    return createAdminSuccessRedirect(
+      request,
+      auth.options,
+      auth.uid,
+      i18nMessage('admin.notice.cleared', 'Unattached files have been cleared.'),
+      referer,
+    );
   }
 
   // Get selected cids from form body
@@ -26,11 +63,6 @@ async function handler({ request, url }: { request: Request; url: URL }) {
   }
 
   if (cids.length === 0) {
-    const referer = safeAdminRedirectUrl(
-      request.headers.get('referer'),
-      auth.options.siteUrl || '',
-      '/admin/manage-medias',
-    );
     return new Response(null, { status: 302, headers: { Location: referer } });
   }
 
@@ -43,10 +75,11 @@ async function handler({ request, url }: { request: Request; url: URL }) {
     options: auth.options,
   }, cids);
 
-  const referer = safeAdminRedirectUrl(
-    request.headers.get('referer'),
-    auth.options.siteUrl || '',
-    '/admin/manage-medias',
+  return createAdminSuccessRedirect(
+    request,
+    auth.options,
+    auth.uid,
+    i18nMessage('admin.notice.deleted', 'Deleted successfully.'),
+    referer,
   );
-  return new Response(null, { status: 302, headers: { Location: referer } });
 }

@@ -15,7 +15,7 @@ import { schema, type Database } from '@/db';
 import { OPTIONS_CACHE_TTL_SECONDS } from '@/lib/constants';
 import { advanceOptionsSnapshotGeneration } from '@/lib/options-snapshot-generation';
 import { compilePermalinkPattern, decodePathnameForMatching, DEFAULT_PERMALINK_PATTERNS } from '@/lib/permalink-pattern';
-import { MONTH_ARCHIVE_PATH } from '@/lib/content-path';
+import { ATTACHMENT_PATH, BLOG_ARCHIVE_PATH, isDateArchivePath, isFrontArchiveEnabled } from '@/lib/content-path';
 
 /** Internal namespace used for Cache API keys that are not real URLs */
 const INTERNAL_ORIGIN = 'https://typecho-cf-internal';
@@ -164,6 +164,8 @@ export function isCacheablePublicPath(
     permalinkPattern?: string | null;
     pagePattern?: string | null;
     categoryPattern?: string | null;
+    frontPage?: string | null;
+    frontArchive?: number | string | null;
   },
 ): boolean {
   // Hard guard: admin/API/uploads are never cached.
@@ -171,6 +173,7 @@ export function isCacheablePublicPath(
 
   // Index (including /page/N/ which the middleware normalizes to '/').
   if (path === '/') return true;
+  if (BLOG_ARCHIVE_PATH.test(path) && isFrontArchiveEnabled(options)) return true;
 
   // Content URLs derived from the configured permalink patterns. Defaults
   // mirror options-input.ts so a fresh install behaves like the presets.
@@ -183,7 +186,7 @@ export function isCacheablePublicPath(
   if (postPattern?.test(matchPath) || pagePattern?.test(matchPath) || categoryPattern?.test(matchPath)) return true;
 
   // Fixed public archive surfaces.
-  if (MONTH_ARCHIVE_PATH.test(path)) return true;
+  if (isDateArchivePath(path) || ATTACHMENT_PATH.test(path)) return true;
   if (path.startsWith('/tag/') || path.startsWith('/author/') || path.startsWith('/search/')) return true;
   if (path.startsWith('/feed') || path.endsWith('/feed.xml')) return true;
   if (path === '/sitemap.xml' || path === '/robots.txt') return true;

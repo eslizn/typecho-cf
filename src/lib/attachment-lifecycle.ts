@@ -50,7 +50,7 @@ export async function deleteAttachments(
     rows.push(...chunkRows);
   }
   const byId = new Map(rows.map(row => [row.cid, row]));
-  const isAdmin = hasPermission(context.actor.group || 'visitor', 'administrator');
+  const isEditor = hasPermission(context.actor.group || 'visitor', 'editor');
   const targets: ParsedTarget[] = [];
 
   for (const cid of requested) {
@@ -59,7 +59,7 @@ export async function deleteAttachments(
       result.missing.push(cid);
       continue;
     }
-    if (!isAdmin && row.authorId !== context.actor.uid) {
+    if (!isEditor && row.authorId !== context.actor.uid) {
       result.forbidden.push(cid);
       continue;
     }

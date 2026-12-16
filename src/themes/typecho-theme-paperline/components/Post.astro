@@ -9,6 +9,7 @@ import Base from '@/layouts/Base.astro';
 import CodeHighlight from './CodeHighlight.astro';
 import CommentList from './CommentList.astro';
 import CommentPagination from '@/components/CommentPagination.astro';
+import CommentFormEnhancements from '@/components/CommentFormEnhancements.astro';
 import type { ThemePostProps } from '@/lib/theme-props';
 import { formatDate, buildAuthorLink } from '@/lib/content';
 
@@ -28,6 +29,11 @@ const totalComments = commentPagination.totalComments;
 ---
 <Base
   title={post.title}
+  description={post.description}
+  keywords={post.keywords}
+  canonicalUrl={post.permalink}
+  allowPing={post.allowPing}
+  allowFeed={post.allowFeed}
   options={options}
   urls={urls}
   user={user}
@@ -102,9 +108,14 @@ const totalComments = commentPagination.totalComments;
 
             {post.hasPassword && !post.passwordVerified ? (
               <div class="post-content">
-                <form method="get" action={post.permalink}>
+                <form class="protected" method="post" action="/api/content-password">
+                  <input type="hidden" name="cid" value={String(post.cid)} />
+                  <input type="hidden" name="redirect" value={post.permalink} />
                   <p>{t('theme.content.password', {}, 'Please enter the password to access this content:')}</p>
-                  <p><input type="password" name="password" class="text" /></p>
+                  {post.passwordError && (
+                    <p class="message error">{t('theme.content.passwordError', {}, 'Incorrect password. Please try again.')}</p>
+                  )}
+                  <p><input type="password" name="password" class="text" required /></p>
                   <p><button type="submit" class="submit">{t('theme.action.submit', {}, 'Submit')}</button></p>
                 </form>
               </div>
@@ -124,11 +135,13 @@ const totalComments = commentPagination.totalComments;
           {/* Comments Section */}
           {(!post.hasPassword || post.passwordVerified) && (
             <div id="comments">
-              {totalComments > 0 && (
+              {(totalComments > 0 || comments.length > 0) && (
                 <>
-                  <h3>
-                    {i18n.tPlural('theme.comments.count', totalComments, {}, '{count} comments')}
-                  </h3>
+                  {totalComments > 0 && (
+                    <h3>
+                      {i18n.tPlural('theme.comments.count', totalComments, {}, '{count} comments')}
+                    </h3>
+                  )}
                   <ol class="comment-list">
                     <CommentList
                       comments={comments}
@@ -138,7 +151,7 @@ const totalComments = commentPagination.totalComments;
                       i18n={i18n}
                     />
                   </ol>
-                  <CommentPagination pagination={commentPagination} i18n={i18n} />
+                  {totalComments > 0 && <CommentPagination pagination={commentPagination} i18n={i18n} />}
                 </>
               )}
 
@@ -158,12 +171,6 @@ const totalComments = commentPagination.totalComments;
                   <form method="post" action="/api/comment" id="comment-form" role="form">
                     <input type="hidden" name="cid" value={String(post.cid)} />
                     <input type="hidden" name="parent" id="comment-parent" value="0" />
-                    {post.hasPassword && post.passwordVerified && (
-                      <input type="hidden" name="password" value={Astro.url.searchParams.get('password') || ''} />
-                    )}
-                    {commentOptions.securityToken && (
-                      <input type="hidden" name="_" value={commentOptions.securityToken} />
-                    )}
                     {!isLoggedIn && (
                       <>
                         <p>
@@ -188,6 +195,7 @@ const totalComments = commentPagination.totalComments;
                       <button type="submit" class="submit">{t('theme.comments.submit', {}, 'Submit comment')}</button>
                     </p>
                   </form>
+                  <CommentFormEnhancements securityToken={commentOptions.securityToken} isLoggedIn={isLoggedIn} />
                 </div>
                 <script is:inline>
                   var TypechoComment = {

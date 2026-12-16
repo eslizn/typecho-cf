@@ -33,8 +33,14 @@ describe('resolveContentWritePolicy', () => {
       .toEqual({ status: 'publish', password: null });
   });
 
-  it('keeps editor drafts in the draft workflow', () => {
+  it('preserves editor visibility choices on drafts and revisions', () => {
     expect(resolveContentWritePolicy({ ...base, isDraft: true, visibility: 'publish', password: 'secret' }))
+      .toEqual({ status: 'publish', password: null });
+    expect(resolveContentWritePolicy({ ...base, isDraft: true, visibility: 'private', password: 'secret' }))
+      .toEqual({ status: 'private', password: null });
+    expect(resolveContentWritePolicy({ ...base, isDraft: true, visibility: 'password', password: 'secret' }))
+      .toEqual({ status: 'publish', password: 'secret' });
+    expect(resolveContentWritePolicy({ ...base, isDraft: true, visibility: 'draft', password: 'secret' }))
       .toEqual({ status: 'draft', password: 'secret' });
   });
 

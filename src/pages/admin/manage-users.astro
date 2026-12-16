@@ -4,7 +4,7 @@ import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
 import { sql, desc } from 'drizzle-orm';
 import { schema } from '@/db';
-import { parsePageNumber, withQueryParams } from '@/lib/input';
+import { escapeLikePattern, parsePageNumber, withQueryParams } from '@/lib/input';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -21,12 +21,13 @@ const pageSize = 20;
 
 const conditions: any[] = [];
 if (keywords) {
-  conditions.push(sql`(${schema.users.name} LIKE ${'%' + keywords + '%'} OR ${schema.users.screenName} LIKE ${'%' + keywords + '%'} OR ${schema.users.mail} LIKE ${'%' + keywords + '%'})`);
+  const escaped = '%' + escapeLikePattern(keywords) + '%';
+  conditions.push(sql`(${schema.users.name} LIKE ${escaped} ESCAPE '\\' OR ${schema.users.screenName} LIKE ${escaped} ESCAPE '\\' OR ${schema.users.mail} LIKE ${escaped} ESCAPE '\\')`);
 }
 
 const where = conditions.length > 0 ? sql.join(conditions, sql` AND `) : undefined;
 
-const [countResult, userRows] = await db.batch([
+const [countResult, userRows, masterResult] = await db.batch([
   db.select({ count: sql<number>`count(*)` }).from(schema.users).where(where),
   db.select({
     user: schema.users,
@@ -34,14 +35,17 @@ const [countResult, userRows] = await db.batch([
       SELECT count(*) FROM ${schema.contents}
       WHERE ${schema.contents.authorId} = ${schema.users.uid}
         AND ${schema.contents.type} = 'post'
+        AND ${schema.contents.status} = 'publish'
     )`,
   }).from(schema.users)
     .where(where)
     .orderBy(desc(schema.users.uid))
     .limit(pageSize)
     .offset((page - 1) * pageSize),
+  db.select({ minUid: sql<number | null>`MIN(${schema.users.uid})` }).from(schema.users),
 ]);
 const users = userRows.map(row => row.user);
+const masterUid = masterResult[0]?.minUid ?? null;
 const totalUsers = countResult[0]?.count || 0;
 const totalPages = Math.max(1, Math.ceil(totalUsers / pageSize));
 const postCountMap = new Map(userRows.map(row => [row.user.uid, row.postCount]));
@@ -113,6 +117,13 @@ const groupNames: Record<string, string> = {
                         disabled
                         aria-label={ctx.i18n.t('admin.user.selfSelect', {}, 'You cannot select your own account')}
                         title={ctx.i18n.t('admin.user.selfSelect', {}, 'You cannot select your own account')}
+                      />
+                    ) : masterUid !== null && u.uid === masterUid ? (
+                      <input
+                        type="checkbox"
+                        disabled
+                        aria-label={ctx.i18n.t('admin.user.masterSelect', {}, 'The primary administrator cannot be deleted.')}
+                        title={ctx.i18n.t('admin.user.masterSelect', {}, 'The primary administrator cannot be deleted.')}
                       />
                     ) : (
                       <input type="checkbox" value={String(u.uid)} name="uid[]" />

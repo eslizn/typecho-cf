@@ -3,13 +3,16 @@ import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
 import { canUseContentEditor } from '@/lib/admin-auth';
-import { desc, eq, and, getTableColumns } from 'drizzle-orm';
+import { desc, eq, and, getTableColumns, isNull, or } from 'drizzle-orm';
 import { schema } from '@/db';
-import { buildPermalink } from '@/lib/content';
+import { loadUserWritingOptions } from '@/lib/options';
+import { buildPermalink, formatDate } from '@/lib/content';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 import { applyFilterSafely } from '@/lib/plugin';
 import { escapeHtml, safeJsonForScript } from '@/lib/escape';
 import { formatDateTimeLocal } from '@/lib/timezone';
+import { isImageAttachmentMeta } from '@/lib/upload';
+import { flattenCategoryTree } from '@/lib/category-tree';
 import EditorScript from '@/components/admin/EditorScript.astro';
 
 const ctx = await createContext(Astro.locals, Astro.request);
@@ -28,6 +31,8 @@ if (!canUseContentEditor(user!, null)) {
   return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
 }
 
+const writingOptions = await loadUserWritingOptions(db, user!.uid, options);
+
 // Check if editing existing post
 const cid = Astro.url.searchParams.get('cid');
 type ContentRow = typeof schema.contents.$inferSelect;
@@ -36,11 +41,25 @@ interface PostAttachmentItem { cid: number; title: string | null; url: string; s
 let post: ContentRow | null = null;
 let permalinkCategory: string | null = null;
 let isEdit = false;
+let revisionModified: number | null = null;
 let postCategories: number[] = [];
 let postTags: string[] = [];
 let customFields: { name: string; type: string; value: string }[] = [];
 let categories: MetaRow[] = [];
 let attachments: PostAttachmentItem[] = [];
+
+const mapAttachments = (rows: ContentRow[]): PostAttachmentItem[] => rows.map(row => {
+  let meta: Record<string, unknown> = {};
+  try { meta = JSON.parse(row.text || '{}'); } catch {}
+  const rawUrl = (meta.url as string) || (meta.path ? '/' + String(meta.path).replace(/^\//, '') : '');
+  return {
+    cid: row.cid,
+    title: row.title,
+    url: rawUrl,
+    size: Number(meta.size) || 0,
+    isImage: isImageAttachmentMeta(meta),
+  };
+});
 
 const cidNum = cid ? parseInt(cid, 10) : 0;
 if (cidNum > 0) {
@@ -93,6 +112,7 @@ if (cidNum > 0) {
       orderBy: [desc(schema.contents.modified), desc(schema.contents.cid)],
     });
     if (revision) {
+      revisionModified = revision.modified || revision.created || 0;
       post = { ...post, ...revision, cid: post.cid, type: 'revision' };
       [rels, tagRows, fieldRows] = await Promise.all([
         db.select({ mid: schema.relationships.mid }).from(schema.relationships).where(eq(schema.relationships.cid, revision.cid)),
@@ -115,25 +135,29 @@ if (cidNum > 0) {
              : f.type === 'float' ? String(f.float_value || 0)
              : (f.str_value || ''),
       }));
-    attachments = attachmentRows.map(row => {
-      let meta: Record<string, unknown> = {};
-      try { meta = JSON.parse(row.text || '{}'); } catch {}
-      return {
-        cid: row.cid,
-        title: row.title,
-        url: (meta.url as string) || '',
-        size: (meta.size as number) || 0,
-        isImage: ((meta.type as string) || '').startsWith('image/'),
-      };
-    });
+    attachments = mapAttachments(attachmentRows);
   }
 } else {
-  categories = await db.select().from(schema.metas)
-    .where(eq(schema.metas.type, 'category'))
-    .orderBy(schema.metas.order);
+  const [categoryRows, unattachedRows] = await db.batch([
+    db.select().from(schema.metas)
+      .where(eq(schema.metas.type, 'category'))
+      .orderBy(schema.metas.order),
+    db.select().from(schema.contents)
+      .where(and(
+        eq(schema.contents.type, 'attachment'),
+        eq(schema.contents.authorId, user!.uid),
+        or(eq(schema.contents.parent, 0), isNull(schema.contents.parent)),
+      ))
+      .orderBy(schema.contents.created),
+  ]);
+  categories = categoryRows;
+  attachments = mapAttachments(unattachedRows);
 }
 
-const isMarkdown = !post || (post.text && post.text.indexOf('<!--markdown-->') >= 0);
+const isMarkdown = post
+  ? !!(post.text && post.text.startsWith('<!--markdown-->'))
+  : !!writingOptions.markdown;
+const canAutoSave = !!writingOptions.autoSave && (!post || post.type === 'post_draft');
 
 // Build preview URL using permalink pattern
 const previewUrl = isEdit && post
@@ -186,7 +210,14 @@ const editorMessagesJson = safeJsonForScript({
   stringType: t('admin.option.character', {}, 'String'),
   integerType: t('admin.option.integer', {}, 'Integer'),
   decimalType: t('admin.option.decimal', {}, 'Decimal'),
+  jsonType: t('admin.option.json', {}, 'JSON'),
+  attachments: t('admin.field.attachments', {}, 'Attachments'),
+  edit: t('admin.action.edit', {}, 'Edit'),
   delete: t('admin.action.delete', {}, 'Delete'),
+  deleteDraftConfirm: t('editor.deleteDraftConfirm', {}, 'Are you sure you want to delete this draft?'),
+  unsavedChanges: t('editor.unsavedChanges', {}, 'Your changes have not been saved. Are you sure you want to leave?'),
+  autoSave: canAutoSave,
+  autoSavedAt: t('editor.autoSavedAt', { time: '{time}' }, 'Saved at {time}'),
   insertFile: t('editor.insertFile', {}, 'Click to insert file'),
   uploadDrop: t('editor.uploadDrop', {}, 'Drop files here'),
   chooseFileUpload: t('editor.chooseFileUpload', {}, 'or choose a file to upload'),
@@ -207,8 +238,13 @@ const editorMessagesJson = safeJsonForScript({
 >
   <form action="/api/admin/content" method="post" name="write_post">
     <input type="hidden" name="_" value={csrfToken} />
-    <div class="col-mb-12 col-tb-9" role="main">
-      {isEdit && (post.type === 'post_draft' || post.type === 'revision') && (
+    <div class="col-mb-12 col-tb-9">
+      {isEdit && revisionModified !== null ? (
+        <cite class="edit-draft-notice">
+          {t('admin.notice.editingRevision', { time: formatDate(revisionModified, 'Y-m-d H:i', options.timezone, ctx.i18n.locale) }, 'You are editing a revision saved at {time}.')}
+          {' '}<button type="submit" formaction="/api/admin/content?do=deleteDraft" formnovalidate id="btn-delete-draft" class="btn-link">{t('admin.action.deleteDraft', {}, 'Delete it')}</button>
+        </cite>
+      ) : isEdit && post?.type === 'post_draft' && (
         <cite class="edit-draft-notice">{t('admin.notice.editingDraft', {}, 'You are editing an unpublished draft.')}</cite>
       )}
 
@@ -236,7 +272,7 @@ const editorMessagesJson = safeJsonForScript({
 
       <p class="submit clearfix">
         <span class="left">
-          <button type="button" id="btn-cancel-preview" class="btn">{t('admin.action.cancel', {}, 'Cancel')}</button>
+          <span id="auto-save-message"></span>
         </span>
         <span class="right">
           <input type="hidden" name="do" value={isEdit ? 'update' : 'create'} />
@@ -261,8 +297,8 @@ const editorMessagesJson = safeJsonForScript({
         <section class="typecho-post-option category-option">
            <label class="typecho-label">{t('admin.field.category', {}, 'Category')}</label>
           <ul>
-            {categories.map((cat) => (
-              <li>
+            {flattenCategoryTree(categories).map(({ item: cat, depth }) => (
+              <li style={depth > 0 ? `padding-left: ${depth * 1.25}em;` : undefined}>
                 <input type="checkbox" id={`category-${cat.mid}`}
                   value={String(cat.mid)} name="category[]"
                   checked={postCategories.includes(cat.mid)} />
@@ -276,9 +312,9 @@ const editorMessagesJson = safeJsonForScript({
 
         <section class="typecho-post-option">
            <label class="typecho-label">{t('admin.field.tags', {}, 'Tags')}</label>
-          <p><div data-tags-input data-tags-api="/api/admin/tags-suggest">
+          <div data-tags-input data-tags-api="/api/admin/tags-suggest" data-placeholder={t('editor.tagsPlaceholder', {}, 'Enter tags...')}>
             <input type="hidden" name="tags" value={postTags.join(',')} />
-          </div></p>
+          </div>
         </section>
 
         <section class="typecho-post-option">
@@ -318,17 +354,17 @@ const editorMessagesJson = safeJsonForScript({
             <ul>
               <li>
                 <input id="allowComment" name="allowComment" type="checkbox" value="1"
-                  checked={post ? post.allowComment === '1' : !!options.defaultAllowComment} />
+                  checked={post ? post.allowComment === '1' : !!writingOptions.defaultAllowComment} />
                 <label for="allowComment">{t('admin.field.allowComment', {}, 'Allow comments')}</label>
               </li>
               <li>
                 <input id="allowPing" name="allowPing" type="checkbox" value="1"
-                  checked={post ? post.allowPing === '1' : !!options.defaultAllowPing} />
+                  checked={post ? post.allowPing === '1' : !!writingOptions.defaultAllowPing} />
                 <label for="allowPing">{t('admin.field.allowPing', {}, 'Allow pings')}</label>
               </li>
               <li>
                 <input id="allowFeed" name="allowFeed" type="checkbox" value="1"
-                  checked={post ? post.allowFeed === '1' : !!options.defaultAllowFeed} />
+                  checked={post ? post.allowFeed === '1' : !!writingOptions.defaultAllowFeed} />
                 <label for="allowFeed">{t('admin.field.allowFeed', {}, 'Include in feeds')}</label>
               </li>
             </ul>
@@ -337,7 +373,7 @@ const editorMessagesJson = safeJsonForScript({
           {writePostAdvanceOptionHtml && <Fragment set:html={writePostAdvanceOptionHtml} />}
         </div>
 
-        <div id="custom-field" class:list={[{ fold: customFields.length === 0 }]}>
+        <div id="custom-field" class:list={['typecho-post-option', { fold: customFields.length === 0 }]}>
           <label class="typecho-label">
             <a href="#custom-field-toggle" id="custom-field-toggle">{t('admin.field.customFields', {}, 'Custom fields')}</a>
           </label>
@@ -359,6 +395,7 @@ const editorMessagesJson = safeJsonForScript({
                       <option value="str" selected={f.type === 'str'}>{t('admin.option.character', {}, 'String')}</option>
                       <option value="int" selected={f.type === 'int'}>{t('admin.option.integer', {}, 'Integer')}</option>
                       <option value="float" selected={f.type === 'float'}>{t('admin.option.decimal', {}, 'Decimal')}</option>
+                      <option value="json" selected={f.type === 'json'}>{t('admin.option.json', {}, 'JSON')}</option>
                     </select>
                   </td>
                   <td><textarea name={`fieldValues[${f.name}]`} class="text w-100 mono" rows="2">{f.value}</textarea></td>
@@ -376,7 +413,7 @@ const editorMessagesJson = safeJsonForScript({
       <div id="tab-files" class="tab-content hidden">
         <div id="upload-panel" class="p" data-cid={isEdit ? String(post.cid) : '0'} data-csrf={csrfToken}>
           <div class="upload-area" draggable="true">
-            <p>{t('editor.uploadDrop', {}, 'Drop files here')}<br />{t('editor.chooseFileUpload', {}, 'or choose a file to upload')}</p>
+            <p>{t('editor.uploadDrop', {}, 'Drop files here')}<br /><a href="#" class="upload-file">{t('editor.chooseFileUpload', {}, 'or choose a file to upload')}</a></p>
             <input type="file" id="file-input" multiple class="hidden" />
           </div>
           <ul id="file-list">
@@ -386,6 +423,7 @@ const editorMessagesJson = safeJsonForScript({
                 <a class="insert" title={t('editor.insertFile', {}, 'Click to insert file')} href="#">{att.title || t('admin.form.noName', {}, 'Unnamed')}</a>
                 <div class="info">
                   {formatAttachmentSize(att.size)}
+                  {' '}<a class="file" target="_blank" href={`/admin/media?cid=${att.cid}`} title={t('admin.action.edit', {}, 'Edit')}><i class="i-edit"></i></a>
                   {' '}<a class="delete" href="#" title={t('admin.action.delete', {}, 'Delete')}><i class="i-delete"></i></a>
                 </div>
               </li>
@@ -398,34 +436,5 @@ const editorMessagesJson = safeJsonForScript({
 
   <Fragment slot="footer">
     <EditorScript messagesJson={editorMessagesJson} />
-    <script is:inline>
-      (function () {
-        var button = document.getElementById('schedule-now');
-        var input = document.getElementById('schedule-date');
-        if (!button || !input) return;
-        button.addEventListener('click', function () {
-          var zone = input.getAttribute('data-site-timezone');
-          if (!zone) return;
-          try {
-            var parts = new Intl.DateTimeFormat('en-US', {
-              timeZone: zone,
-              year: 'numeric',
-              month: '2-digit',
-              day: '2-digit',
-              hour: '2-digit',
-              minute: '2-digit',
-              hourCycle: 'h23'
-            }).formatToParts(new Date());
-            var values = {};
-            parts.forEach(function (part) {
-              if (part.type !== 'literal') values[part.type] = part.value;
-            });
-            input.value = values.year + '-' + values.month + '-' + values.day + 'T' + values.hour + ':' + values.minute;
-          } catch (error) {
-            console.warn('Unable to resolve the site-local time.', error);
-          }
-        });
-      })();
-    </script>
-    </Fragment>
+  </Fragment>
 </Admin>

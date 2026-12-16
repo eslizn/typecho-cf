@@ -45,52 +45,67 @@ async function seedComment(cid: number, ownerId: number, status: 'approved' | 'w
 }
 
 describe('canModerateComment (G7-4)', () => {
-  it('admins can moderate any comment', async () => {
+  it('admins and editors can moderate any comment', async () => {
     const admin = await seedUser('admin', 'administrator');
     const editor = await seedUser('editor', 'editor');
-    const post = await seedPost(editor.uid);
-    const comment = await seedComment(post.cid, editor.uid);
+    const contributor = await seedUser('contrib', 'contributor');
+    const post = await seedPost(contributor.uid);
+    const comment = await seedComment(post.cid, contributor.uid);
 
     expect(await canModerateComment(testDb as any, admin, comment)).toBe(true);
+    expect(await canModerateComment(testDb as any, editor, comment)).toBe(true);
   });
 
-  it('current owner of the post can moderate even if comment.ownerId is stale', async () => {
-    // Post starts with editorOld, comment.ownerId records editorOld.
-    const editorOld = await seedUser('old', 'editor');
-    const editorNew = await seedUser('new', 'editor');
-    const post = await seedPost(editorOld.uid);
-    const comment = await seedComment(post.cid, editorOld.uid);
+  it('current contributor owner of the post can moderate even if comment.ownerId is stale', async () => {
+    // Post starts with contribOld, comment.ownerId records contribOld.
+    const contribOld = await seedUser('old', 'contributor');
+    const contribNew = await seedUser('new', 'contributor');
+    const post = await seedPost(contribOld.uid);
+    const comment = await seedComment(post.cid, contribOld.uid);
 
-    // Reassign post to editorNew — comment.ownerId is unchanged.
-    await testDb.update(schema.contents).set({ authorId: editorNew.uid })
+    // Reassign post to contribNew — comment.ownerId is unchanged.
+    await testDb.update(schema.contents).set({ authorId: contribNew.uid })
       .where(eq(schema.contents.cid, post.cid));
 
-    // editorNew should now be allowed (was not authorId of the post originally).
-    expect(await canModerateComment(testDb as any, editorNew, comment)).toBe(true);
-    // editorOld should NOT — ownerId on the comment is no longer the source of truth.
-    expect(await canModerateComment(testDb as any, editorOld, comment)).toBe(false);
+    // contribNew should now be allowed (was not authorId of the post originally).
+    expect(await canModerateComment(testDb as any, contribNew, comment)).toBe(true);
+    // contribOld should NOT — ownerId on the comment is no longer the source of truth.
+    expect(await canModerateComment(testDb as any, contribOld, comment)).toBe(false);
   });
 
-  it('rejects comments with no cid', async () => {
-    const editor = await seedUser('editor', 'editor');
-    expect(await canModerateComment(testDb as any, editor, { cid: 0, status: 'approved' } as any)).toBe(false);
+  it('rejects comments with no cid for contributors', async () => {
+    const contributor = await seedUser('contributor', 'contributor');
+    expect(await canModerateComment(testDb as any, contributor, { cid: 0, status: 'approved' } as any)).toBe(false);
   });
 });
 
 describe('deleteSpamCommentsForUser (G7-4)', () => {
-  it('non-admin only deletes spam attached to posts they currently own', async () => {
-    const editorA = await seedUser('a', 'editor');
-    const editorB = await seedUser('b', 'editor');
-    const postA = await seedPost(editorA.uid);
-    const postB = await seedPost(editorB.uid);
-    await seedComment(postA.cid, editorA.uid, 'spam');
-    await seedComment(postB.cid, editorB.uid, 'spam');
+  it('contributor only deletes spam attached to posts they currently own', async () => {
+    const contribA = await seedUser('a', 'contributor');
+    const contribB = await seedUser('b', 'contributor');
+    const postA = await seedPost(contribA.uid);
+    const postB = await seedPost(contribB.uid);
+    await seedComment(postA.cid, contribA.uid, 'spam');
+    await seedComment(postB.cid, contribB.uid, 'spam');
 
-    const removed = await deleteSpamCommentsForUser(testDb as any, editorA);
+    const removed = await deleteSpamCommentsForUser(testDb as any, contribA);
     expect(removed).toBe(1);
     const remaining = await testDb.select().from(schema.comments);
     expect(remaining).toHaveLength(1);
     expect(remaining[0].cid).toBe(postB.cid);
+  });
+
+  it('editor sweeps all spam regardless of ownership', async () => {
+    const editor = await seedUser('editor', 'editor');
+    const contributor = await seedUser('c', 'contributor');
+    const post = await seedPost(contributor.uid);
+    await seedComment(post.cid, contributor.uid, 'spam');
+    await seedComment(post.cid, contributor.uid, 'spam');
+
+    const removed = await deleteSpamCommentsForUser(testDb as any, editor);
+    expect(removed).toBe(2);
+    const remaining = await testDb.select().from(schema.comments);
+    expect(remaining).toHaveLength(0);
   });
 
   it('admin sweeps all spam regardless of ownership', async () => {
@@ -106,9 +121,9 @@ describe('deleteSpamCommentsForUser (G7-4)', () => {
     expect(remaining).toHaveLength(0);
   });
 
-  it('returns 0 when the non-admin owns no posts', async () => {
-    const stranger = await seedUser('s', 'editor');
-    const owner = await seedUser('o', 'editor');
+  it('returns 0 when the contributor owns no posts', async () => {
+    const stranger = await seedUser('s', 'contributor');
+    const owner = await seedUser('o', 'contributor');
     const post = await seedPost(owner.uid);
     await seedComment(post.cid, owner.uid, 'spam');
 

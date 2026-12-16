@@ -1,0 +1,38 @@
+---
+import { themeTemplates } from 'virtual:theme-templates';
+import { createContext } from '@/lib/context';
+import { prepareBlogArchiveData, prepareNotFoundData } from '@/lib/page-data';
+import { isFrontArchiveEnabled } from '@/lib/content-path';
+
+const ctx = await createContext(Astro.locals, Astro.request);
+const { options } = ctx;
+
+const activeTheme = options.theme || 'typecho-theme-minimal';
+const templates = themeTemplates[activeTheme] ?? {};
+const defaultTemplates = themeTemplates['typecho-theme-minimal']!;
+
+const enabled = isFrontArchiveEnabled(options);
+let indexData = null;
+let notFoundData = null;
+
+if (enabled) {
+  const prepared = await prepareBlogArchiveData(ctx, Astro.request.url, Astro.locals, Astro.url);
+  if (prepared.outOfRange) {
+    Astro.response.status = 404;
+    notFoundData = await prepareNotFoundData(ctx, Astro.request.url);
+  } else {
+    indexData = prepared;
+  }
+} else {
+  Astro.response.status = 404;
+  notFoundData = await prepareNotFoundData(ctx, Astro.request.url);
+}
+
+const IndexComponent = templates.Index ?? defaultTemplates.Index!;
+const NotFoundComponent = templates.NotFound ?? defaultTemplates.NotFound!;
+---
+{indexData ? (
+  <IndexComponent {...indexData} />
+) : (
+  <NotFoundComponent {...notFoundData!} />
+)}

@@ -51,7 +51,7 @@ const CHECKBOXES_BY_PAGE: Record<string, readonly string[]> = {
     'commentsRequireModeration', 'commentsWhitelist', 'commentsAutoClose',
     'commentsThreaded', 'commentsPageBreak', 'commentsPostIntervalEnable',
   ],
-  '/admin/options-reading': ['feedFullText', 'markdown'],
+  '/admin/options-reading': ['feedFullText', 'markdown', 'frontArchive'],
 };
 
 const INTEGER_RANGES: Record<string, readonly [number, number]> = {
@@ -102,9 +102,32 @@ function normalizeSiteUrl(raw: string): string {
   return url.origin;
 }
 
+const RESERVED_PERMALINK_ROOTS = new Set([
+  'admin',
+  'api',
+  'feed',
+  'usr',
+  'install',
+  'contents',
+]);
+
+function parseDecimal(field: string, raw: string, min: number, max: number): number {
+  const trimmed = raw.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) invalid(field, `expected a number from ${min} to ${max}`);
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < min || value > max) {
+    invalid(field, `expected a number from ${min} to ${max}`);
+  }
+  return value;
+}
+
 function normalizePattern(field: string, raw: string, kind: PermalinkPatternKind, fallback: string): string {
   const pattern = raw.trim() || fallback;
   if (!compilePermalinkPattern(pattern, kind)) invalid(field, `invalid ${kind} pattern`);
+  const firstSegment = pattern.slice(1).split('/', 1)[0]?.toLowerCase() || '';
+  if (firstSegment && !firstSegment.includes('{') && RESERVED_PERMALINK_ROOTS.has(firstSegment)) {
+    invalid(field, `reserved path prefix /${firstSegment} is not allowed`);
+  }
   return pattern;
 }
 
@@ -130,6 +153,28 @@ export function parseSiteOptionsInput({ formData, sourcePath }: ParseSiteOptions
     }
   }
 
+  const frontPageMode = formData.get('frontPageMode');
+  if (typeof frontPageMode === 'string') {
+    const trimmedMode = frontPageMode.trim();
+    if (trimmedMode === 'recent') {
+      entries.frontPage = 'recent';
+      entries.frontArchive = '0';
+    } else if (trimmedMode === 'page') {
+      const cidRaw = String(formData.get('frontPageCid') ?? '').trim();
+      const cid = parseInteger('frontPage', cidRaw, 1, 2_147_483_647);
+      entries.frontPage = `page:${cid}`;
+    } else {
+      invalid('frontPage', 'expected recent or page');
+    }
+  }
+  if (entries.frontPage !== undefined) {
+    const normalizedFrontPage = entries.frontPage.trim();
+    if (normalizedFrontPage !== 'recent' && !/^page:[1-9]\d*$/.test(normalizedFrontPage)) {
+      invalid('frontPage', 'expected recent or page:<cid>');
+    }
+    entries.frontPage = normalizedFrontPage;
+  }
+
   const permalinkValue = formData.get('permalinkPattern');
   if (typeof permalinkValue === 'string') {
     const raw = permalinkValue === 'custom'
@@ -153,10 +198,15 @@ export function parseSiteOptionsInput({ formData, sourcePath }: ParseSiteOptions
   }
   const intervalMinutes = formData.get('commentsPostInterval');
   if (typeof intervalMinutes === 'string') {
-    const minutes = Number(parseInteger('commentsPostInterval', intervalMinutes, 1, 1_440));
-    entries.commentsPostInterval = String(minutes * 60);
+    const minutes = parseDecimal('commentsPostInterval', intervalMinutes, 0, 1_440);
+    entries.commentsPostInterval = String(Math.round(minutes * 60));
   }
 
+  if (entries.title !== undefined) {
+    const trimmedTitle = entries.title.trim();
+    if (!trimmedTitle) invalid('title', 'site title is required');
+    entries.title = trimmedTitle;
+  }
   if (entries.siteUrl !== undefined) entries.siteUrl = normalizeSiteUrl(entries.siteUrl);
   if (entries.lang !== undefined && normalizeLocale(entries.lang) === null) {
     invalid('lang', 'expected an empty value or a valid locale tag');

@@ -240,4 +240,25 @@ describe('description vs content:encoded (G7-6)', () => {
     expect(xml).toContain('<description>Just excerpt</description>');
     expect(xml).not.toContain('<content:encoded>');
   });
+
+  it('RSS 2.0 emits xmlns:slash, <comments>, and <slash:comments> when comment metadata is present', () => {
+    const xml = generateRss2(baseConfig, [makeItem({
+      commentsNum: 7,
+      commentsUrl: 'https://example.com/archives/1/#comments',
+    })]);
+    expect(xml).toContain('xmlns:slash="http://purl.org/rss/1.0/modules/slash/"');
+    expect(xml).toContain('<comments>https://example.com/archives/1/#comments</comments>');
+    expect(xml).toContain('<slash:comments>7</slash:comments>');
+  });
+
+  it('Atom 1.0 emits <subtitle>, rel="alternate", and <id> referencing feedUrl', () => {
+    const xml = generateAtom(
+      { ...baseConfig, feedUrl: 'https://example.com/feed/atom' },
+      [makeItem()],
+    );
+    expect(xml).toContain('<feed xmlns="http://www.w3.org/2005/Atom">');
+    expect(xml).toContain('<subtitle>A test blog</subtitle>');
+    expect(xml).toContain('<link href="https://example.com" rel="alternate" type="text/html"/>');
+    expect(xml).toContain('<id>https://example.com/feed/atom</id>');
+  });
 });

@@ -2,6 +2,8 @@
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
+import { schema } from '@/db';
+import { and, asc, eq } from 'drizzle-orm';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -11,12 +13,27 @@ if (!hasPermission(ctx.user!.group || 'visitor', 'administrator')) {
   return new Response(ctx.i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
 }
 
-const { options, urls, user, csrfToken } = ctx;
+const { db, options, urls, user, csrfToken } = ctx;
+const publishedPages = await db
+  .select({
+    cid: schema.contents.cid,
+    title: schema.contents.title,
+    slug: schema.contents.slug,
+  })
+  .from(schema.contents)
+  .where(and(eq(schema.contents.type, 'page'), eq(schema.contents.status, 'publish')))
+  .orderBy(asc(schema.contents.order), asc(schema.contents.cid));
+
+const frontPageValue = typeof options.frontPage === 'string' ? options.frontPage : 'recent';
+const frontPageMatch = /^page:([1-9]\d*)$/.exec(frontPageValue);
+const selectedFrontPageCid = frontPageMatch ? Number(frontPageMatch[1]) : 0;
+const isStaticFrontPage = selectedFrontPageCid > 0 && publishedPages.some((p) => p.cid === selectedFrontPageCid);
 ---
 <Admin title={ctx.i18n.t('admin.page.readingOptions', {}, 'Reading settings')} options={options} urls={urls} user={user} activeMenu="options-reading" pluginCtx={ctx}>
   <div class="col-mb-12 col-tb-8 col-tb-offset-2" role="form">
     <form method="post" action="/api/admin/options">
       <input type="hidden" name="_" value={csrfToken} />
+      <input type="hidden" name="_page" value="/admin/options-reading" />
       <ul class="typecho-option">
         <li>
           <label for="postDateFormat" class="typecho-label">{ctx.i18n.t('admin.field.postDateFormat', {}, 'Post date format')}</label>
@@ -24,23 +41,60 @@ const { options, urls, user, csrfToken } = ctx;
             value={options.postDateFormat || 'Y-m-d'} /></p>
           <p class="description">{ctx.i18n.t('admin.description.postDateFormat', {}, 'Format used for dates in post lists. Uses PHP date syntax.')}</p>
         </li>
+      </ul>
+
+      <ul class="typecho-option">
         <li>
-          <label for="commentDateFormat" class="typecho-label">{ctx.i18n.t('admin.field.commentDateFormat', {}, 'Comment date format')}</label>
-          <p><input type="text" id="commentDateFormat" name="commentDateFormat" class="text w-100 mono"
-            value={options.commentDateFormat || 'F jS, Y'} /></p>
-          <p class="description">{ctx.i18n.t('admin.description.commentDateFormat', {}, 'Format used for dates in comment lists.')}</p>
+          <label class="typecho-label">{ctx.i18n.t('admin.field.frontPage', {}, 'Front page display')}</label>
+          <ul>
+            <li>
+              <input type="radio" id="frontPage-recent" name="frontPageMode" value="recent"
+                checked={!isStaticFrontPage} />
+              <label for="frontPage-recent">{ctx.i18n.t('admin.option.frontPageRecent', {}, 'Show recent posts')}</label>
+            </li>
+            {publishedPages.length > 0 && (
+              <li>
+                <input type="radio" id="frontPage-page" name="frontPageMode" value="page"
+                  checked={isStaticFrontPage} />
+                <label for="frontPage-page">{ctx.i18n.t('admin.option.frontPageStatic', {}, 'Use a standalone page as front page')}</label>
+                <select name="frontPageCid" id="frontPageCid">
+                  {publishedPages.map((p) => (
+                    <option value={String(p.cid)} selected={p.cid === selectedFrontPageCid}>
+                      {p.title || p.slug || `#${p.cid}`}
+                    </option>
+                  ))}
+                </select>
+              </li>
+            )}
+          </ul>
+          {publishedPages.length > 0 && (
+            <p>
+              <input type="checkbox" id="frontArchive" name="frontArchive" value="1"
+                checked={!!options.frontArchive && isStaticFrontPage} />
+              <label for="frontArchive">{ctx.i18n.t('admin.description.frontArchive', {}, 'Enable /blog/ post list page when using a static front page.')}</label>
+            </p>
+          )}
         </li>
       </ul>
 
       <ul class="typecho-option">
         <li>
-          <label class="typecho-label">{ctx.i18n.t('admin.field.articleList', {}, 'Post list')}</label>
+          <label for="pageSize" class="typecho-label">{ctx.i18n.t('admin.field.articleList', {}, 'Post list')}</label>
           <p>
             {ctx.i18n.t('admin.description.pageSize', {}, 'Number of posts shown on each page.')}
             <input type="text" id="pageSize" name="pageSize" class="text-s mono admin-width-40"
               value={options.pageSize || '5'} />
             {ctx.i18n.t('admin.unit.articles', {}, 'posts')}
           </p>
+        </li>
+        <li>
+          <label for="postsListSize" class="typecho-label">{ctx.i18n.t('admin.field.postsListSize', {}, 'Recent posts list size')}</label>
+          <p>
+            <input type="text" id="postsListSize" name="postsListSize" class="text-s mono admin-width-40"
+              value={options.postsListSize || '10'} />
+            {ctx.i18n.t('admin.unit.articles', {}, 'posts')}
+          </p>
+          <p class="description">{ctx.i18n.t('admin.description.postsListSize', {}, 'Number of recent posts shown in the sidebar.')}</p>
         </li>
       </ul>
 

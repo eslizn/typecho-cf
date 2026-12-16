@@ -5,6 +5,7 @@
  * Renders the 404 error page with a search form.
  */
 import Base from '@/layouts/Base.astro';
+import MinimalHeader from './MinimalHeader.astro';
 import type { ThemeNotFoundProps } from '@/lib/theme-props';
 
 type Props = ThemeNotFoundProps;
@@ -17,12 +18,12 @@ const {
   pages,
   currentPath,
   pluginCtx,
+  themeConfig,
   i18n,
   errorTitle,
 } = Astro.props;
 
 const t = i18n.t.bind(i18n);
-const isIndex = currentPath === '/';
 ---
 <Base
   title={errorTitle}
@@ -33,31 +34,7 @@ const isIndex = currentPath === '/';
   pluginCtx={pluginCtx}
   i18n={i18n}
 >
-  <header id="header" class="clearfix">
-    <div class="container">
-      <div class="row">
-        <div class="site-name col-mb-12 col-9">
-          <a id="logo" href={urls.siteUrl + '/'}>{options.title}</a>
-          <p class="description">{options.description}</p>
-        </div>
-        <div class="site-search col-3 kit-hidden-tb">
-          <form id="search" method="post" action={urls.siteUrl + '/'} role="search">
-            <label for="s" class="sr-only">{t('theme.search.label', {}, 'Search keywords')}</label>
-            <input type="text" id="s" name="s" class="text" placeholder={t('theme.search.placeholder', {}, 'Search keywords')} />
-            <button type="submit" class="submit">{t('theme.search.submit', {}, 'Search')}</button>
-          </form>
-        </div>
-        <div class="col-mb-12">
-          <nav id="nav-menu" class="clearfix" role="navigation">
-            <a class:list={[{ current: isIndex }]} href={urls.siteUrl + '/'}>{t('theme.nav.home', {}, 'Home')}</a>
-            {pages.map((page) => (
-              <a href={page.permalink} title={page.title}>{page.title}</a>
-            ))}
-          </nav>
-        </div>
-      </div>
-    </div>
-  </header>
+  <MinimalHeader options={options} urls={urls} pages={pages} currentPath={currentPath} themeConfig={themeConfig} i18n={i18n} />
 
   <div id="body">
     <div class="container">
@@ -77,7 +54,7 @@ const isIndex = currentPath === '/';
   </div>
 
   <footer id="footer" role="contentinfo">
-    &copy; {new Date().getFullYear()} <a href={urls.siteUrl}>{options.title}</a>.
+    &copy; {new Date().getFullYear()} <a href={urls.siteUrl + '/'}>{options.title}</a>.
     {t('theme.footer.poweredBy', {}, 'Powered by')} <a href="https://github.com/eslizn/typecho-cf">Typecho CF</a>{t('theme.footer.poweredBySuffix', {}, '')}.
   </footer>
 </Base>

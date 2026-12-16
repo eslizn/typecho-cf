@@ -3,31 +3,36 @@
  * Aggregates recent posts, comments, categories, and archives
  * Uses db.batch() to execute all queries in a single D1 round-trip.
  */
-import { eq, desc, and, gt, gte, lt, lte, or, isNull, sql } from 'drizzle-orm';
+import { eq, desc, and, lte, or, isNull, sql } from 'drizzle-orm';
 import type { Database } from '@/db';
 import { schema } from '@/db';
 import { buildPermalink, buildCategoryLink, buildDateLink } from '@/lib/content';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 import { applyFilterSafely, type HookContext } from '@/lib/plugin';
 import { publishedPostCondition, nowSeconds } from '@/lib/content-visibility';
-import { getMonthBounds, getTimezoneDateParts, type TimezoneSetting } from '@/lib/timezone';
+import { getTimezoneDateParts, type TimezoneSetting } from '@/lib/timezone';
+import { renderCommentText, stripHtmlTags } from '@/lib/markdown';
+import { flattenCategoryTree } from '@/lib/category-tree';
 
 type SidebarDatabase = Pick<Database, 'batch' | 'select'>;
 // Snapshots are version-keyed, so content/options writes invalidate them by
 // changing the key. A longer TTL mainly protects logged-in/cache-bypassed page
 // views from repeatedly rebuilding identical global chrome data.
 const SIDEBAR_SNAPSHOT_TTL_MS = 300_000;
-
-// The monthly archives widget only scans this many seconds of history. Old
-// months drop out of the sidebar widget (the posts themselves stay online),
-// which bounds the GROUP BY scan on large sites.
-const SIDEBAR_ARCHIVE_WINDOW_SECONDS = 13 * 30 * 24 * 3600;
-const SIDEBAR_LIST_SIZE_MAX = 50;
+const SIDEBAR_LIST_SIZE_MAX = 100;
 
 export interface SidebarData {
   recentPosts: Array<{ title: string; permalink: string }>;
   recentComments: Array<{ author: string; excerpt: string; permalink: string }>;
-  categories: Array<{ name: string; slug: string; count: number; permalink: string }>;
+  categories: Array<{
+    mid?: number;
+    parent?: number;
+    depth?: number;
+    name: string;
+    slug: string;
+    count: number;
+    permalink: string;
+  }>;
   archives: Array<{ date: string; permalink: string }>;
 }
 
@@ -95,28 +100,6 @@ export async function loadSidebarData(
   }
 
   const now = nowSeconds();
-  const oldest = now - SIDEBAR_ARCHIVE_WINDOW_SECONDS;
-  const { parts } = getTimezoneDateParts(now, timezone);
-  const archiveQueries = [];
-  let { year, month } = parts;
-  // One indexed existence check per local month, in the same round trip.
-  for (;;) {
-    const { start, end } = getMonthBounds(year, month, timezone);
-    if (start === null || end === null || end <= oldest) break;
-    archiveQueries.push(db.select({ year: sql<number>`${year}`.as('year'), month: sql<number>`${month}`.as('month') })
-      .from(schema.contents)
-      .where(and(
-        publishedPostCondition(now),
-        gte(schema.contents.created, start),
-        lt(schema.contents.created, end),
-        gt(schema.contents.created, oldest),
-      ))
-      .limit(1));
-    if (--month === 0) {
-      month = 12;
-      year--;
-    }
-  }
   const commentConditions = [
     eq(schema.comments.status, 'approved'),
     // Never leak comments from password-protected posts/pages into the global sidebar.
@@ -134,7 +117,7 @@ export async function loadSidebarData(
     commentConditions.push(eq(schema.comments.type, 'comment'));
   }
 
-  const [recentPostRows, recentCommentRows, categoryRows, ...archiveRows] = await db.batch([
+  const [recentPostRows, recentCommentRows, categoryRows, archiveCreatedRows] = await db.batch([
     // Recent posts
     db
       .select({
@@ -146,7 +129,7 @@ export async function loadSidebarData(
         category: permalinkCategorySql(permalinkPattern),
       })
       .from(schema.contents)
-      .where(publishedPostCondition())
+      .where(publishedPostCondition(now))
       .orderBy(desc(schema.contents.created))
       .limit(postsListSize),
 
@@ -181,12 +164,19 @@ export async function loadSidebarData(
         slug: schema.metas.slug,
         count: schema.metas.count,
         order: schema.metas.order,
+        parent: schema.metas.parent,
       })
       .from(schema.metas)
       .where(eq(schema.metas.type, 'category'))
       .orderBy(schema.metas.order),
 
-    ...archiveQueries,
+    // Monthly archives: index-only scan over (type, status, created) folded into
+    // unique local year/month buckets so full blog history is available in one query.
+    db
+      .select({ created: schema.contents.created })
+      .from(schema.contents)
+      .where(publishedPostCondition(now))
+      .orderBy(desc(schema.contents.created)),
   ] as const);
 
   const recentPosts = recentPostRows.map((p) => ({
@@ -200,29 +190,44 @@ export async function loadSidebarData(
     ),
   }));
 
-  const recentComments = recentCommentRows.map((c) => ({
-    author: c.author || ctx.i18n?.t('core.comment.anonymous', {}, 'Anonymous') || 'Anonymous',
-    excerpt: (c.text || '').replace(/<[^>]+>/g, '').substring(0, 35) + (c.text && c.text.length > 35 ? '...' : ''),
-    permalink: `${buildPermalink(
-      { cid: c.cid ?? 0, slug: c.contentSlug, type: c.contentType, created: c.contentCreated, category: c.category },
-      siteUrl,
-      permalinkPattern,
-      pagePattern,
-      timezone,
-    )}#comment-${c.coid}`,
-  }));
+  const recentComments = recentCommentRows.map((c) => {
+    const plain = stripHtmlTags(renderCommentText(c.text || '', { markdown: true })).replace(/\s+/g, ' ').trim();
+    return {
+      author: c.author || ctx.i18n?.t('core.comment.anonymous', {}, 'Anonymous') || 'Anonymous',
+      excerpt: plain.length > 35 ? `${plain.substring(0, 35)}...` : plain,
+      permalink: `${buildPermalink(
+        { cid: c.cid ?? 0, slug: c.contentSlug, type: c.contentType, created: c.contentCreated, category: c.category },
+        siteUrl,
+        permalinkPattern,
+        pagePattern,
+        timezone,
+      )}#comment-${c.coid}`,
+    };
+  });
 
-  const categories = categoryRows.map((c) => ({
+  const categories = flattenCategoryTree(categoryRows).map(({ item: c, depth, directory }) => ({
+    mid: c.mid,
+    parent: c.parent ?? 0,
+    depth,
     name: c.name || '',
     slug: c.slug || '',
     count: c.count || 0,
-    permalink: buildCategoryLink(c.slug || '', siteUrl, categoryPattern, c.mid),
+    permalink: buildCategoryLink(c.slug || '', siteUrl, categoryPattern, c.mid, directory),
   }));
 
-  const archives = archiveRows.flat().map((a) => ({
-    date: formatArchiveMonth(a.year, a.month, ctx.i18n?.locale || 'en'),
-    permalink: buildDateLink(a.year, a.month, undefined, siteUrl),
-  }));
+  const seenMonths = new Set<string>();
+  const archives: Array<{ date: string; permalink: string }> = [];
+  for (const row of archiveCreatedRows) {
+    if (typeof row.created !== 'number' || !Number.isFinite(row.created)) continue;
+    const { parts } = getTimezoneDateParts(row.created, timezone);
+    const key = `${parts.year}-${parts.month}`;
+    if (seenMonths.has(key)) continue;
+    seenMonths.add(key);
+    archives.push({
+      date: formatArchiveMonth(parts.year, parts.month, ctx.i18n?.locale || 'en'),
+      permalink: buildDateLink(parts.year, parts.month, undefined, siteUrl),
+    });
+  }
 
   const sidebarData = { recentPosts, recentComments, categories, archives };
   sidebarSnapshot = {
@@ -253,12 +258,17 @@ export async function loadNavPages(
   i18n?: HookContext['i18n'],
   bundleName = '',
   timezone?: TimezoneSetting,
+  frontPage?: string | null,
 ): Promise<NavPage[]> {
-  const cacheKey = `${cacheVersion}\0${bundleName}\0${siteUrl}\0${pagePattern || ''}\0${timezone || 'UTC'}`;
+  const frontPageKey = frontPage || 'recent';
+  const cacheKey = `${cacheVersion}\0${bundleName}\0${siteUrl}\0${pagePattern || ''}\0${timezone || 'UTC'}\0${frontPageKey}`;
   const cached = navSnapshot;
   if (cached && cached.key === cacheKey && cached.expiresAt > Date.now()) {
     return cached.data.map(item => ({ ...item }));
   }
+
+  const frontPageMatch = /^page:([1-9]\d*)$/.exec(frontPageKey);
+  const frontPageCid = frontPageMatch ? Number(frontPageMatch[1]) : 0;
 
   const rows = await db
     .select({
@@ -279,7 +289,8 @@ export async function loadNavPages(
     )
     .orderBy(schema.contents.order);
 
-  const pages = rows.map((p) => ({
+  const visibleRows = frontPageCid > 0 ? rows.filter((p) => p.cid !== frontPageCid) : rows;
+  const pages = visibleRows.map((p) => ({
     title: p.title || i18n?.t('core.content.untitled', {}, 'Untitled') || 'Untitled',
     slug: p.slug || '',
     permalink: buildPermalink(
@@ -298,6 +309,16 @@ export async function loadNavPages(
   return pages.map(item => ({ ...item }));
 }
 
+export function formatArchiveYear(year: number, locale: string): string {
+  const date = new Date(0);
+  date.setUTCFullYear(year, 0, 1);
+  try {
+    return new Intl.DateTimeFormat(locale, { year: 'numeric', timeZone: 'UTC' }).format(date);
+  } catch {
+    return String(year);
+  }
+}
+
 export function formatArchiveMonth(year: number, month: number, locale: string): string {
   const date = new Date(0);
   date.setUTCFullYear(year, month - 1, 1);
@@ -306,6 +327,18 @@ export function formatArchiveMonth(year: number, month: number, locale: string):
       .format(date);
   } catch {
     return new Intl.DateTimeFormat('en', { year: 'numeric', month: 'long', timeZone: 'UTC' })
+      .format(date);
+  }
+}
+
+export function formatArchiveDay(year: number, month: number, day: number, locale: string): string {
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  try {
+    return new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' })
+      .format(date);
+  } catch {
+    return new Intl.DateTimeFormat('en', { year: 'numeric', month: 'long', day: 'numeric', timeZone: 'UTC' })
       .format(date);
   }
 }

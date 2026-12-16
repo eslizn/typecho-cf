@@ -1,0 +1,29 @@
+---
+import { themeTemplates } from 'virtual:theme-templates';
+import { createContext } from '@/lib/context';
+import { DAY_ARCHIVE_PATH } from '@/lib/content-path';
+import { prepareDayData, prepareNotFoundData } from '@/lib/page-data';
+
+const ctx = await createContext(Astro.locals, Astro.request);
+const templates = themeTemplates[ctx.options.theme] ?? {};
+const defaults = themeTemplates['typecho-theme-minimal']!;
+const result = DAY_ARCHIVE_PATH.test(Astro.url.pathname)
+  ? await prepareDayData(
+      ctx,
+      Number(Astro.params.year),
+      Number(Astro.params.month),
+      Number(Astro.params.day),
+      Astro.request.url,
+      Astro.locals,
+      Astro.url,
+    )
+  : new Response(null, { status: 404 });
+
+const isNotFound = result instanceof Response || result.outOfRange;
+if (isNotFound) Astro.response.status = result instanceof Response ? result.status : 404;
+const Component = isNotFound
+  ? templates.NotFound ?? defaults.NotFound!
+  : templates.Archive ?? defaults.Archive!;
+const data = isNotFound ? await prepareNotFoundData(ctx, Astro.request.url) : result;
+---
+<Component {...data} />

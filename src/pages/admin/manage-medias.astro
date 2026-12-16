@@ -5,7 +5,8 @@ import { hasPermission } from '@/lib/auth';
 import { eq, and, desc, sql } from 'drizzle-orm';
 import { schema } from '@/db';
 import { formatDate } from '@/lib/content';
-import { parsePageNumber, withQueryParams } from '@/lib/input';
+import { escapeLikePattern, parsePageNumber, withQueryParams } from '@/lib/input';
+import { getMimeIconClass, isImageAttachmentMeta } from '@/lib/upload';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -16,7 +17,6 @@ if (!hasPermission(ctx.user!.group || 'visitor', 'editor')) {
 }
 
 const { db, options, urls, user, csrfToken } = ctx;
-const isAdmin = hasPermission(user!.group || 'visitor', 'administrator');
 
 const page = parsePageNumber(Astro.url.searchParams.get('page'));
 const keywords = (Astro.url.searchParams.get('keywords') || '').trim().slice(0, 50);
@@ -24,11 +24,8 @@ const pageSize = 20;
 
 // Build conditions
 const conditions: any[] = [eq(schema.contents.type, 'attachment')];
-if (!isAdmin) {
-  conditions.push(eq(schema.contents.authorId, user!.uid));
-}
 if (keywords) {
-  conditions.push(sql`${schema.contents.title} LIKE ${'%' + keywords + '%'}`);
+  conditions.push(sql`${schema.contents.title} LIKE ${'%' + escapeLikePattern(keywords) + '%'} ESCAPE '\\'`);
 }
 
 const where = and(...conditions);
@@ -41,6 +38,11 @@ const [countResult, attachmentRows] = await db.batch([
     authorScreenName: schema.users.screenName,
     parentTitle: sql<string | null>`(
       SELECT parent.title FROM ${schema.contents} AS parent
+      WHERE parent.cid = ${schema.contents.parent}
+      LIMIT 1
+    )`,
+    parentType: sql<string | null>`(
+      SELECT parent.type FROM ${schema.contents} AS parent
       WHERE parent.cid = ${schema.contents.parent}
       LIMIT 1
     )`,
@@ -57,22 +59,13 @@ const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
 const relatedByCid = new Map(attachmentRows.map(row => [row.attachment.cid, row]));
 
 // Parse attachment meta
-function parseMeta(text: string) {
+function parseMeta(text: string): Record<string, unknown> {
   try { return JSON.parse(text || '{}'); } catch { return {}; }
 }
 
-const imageExtensions = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'avif'];
-
-function isImageFile(meta: any): boolean {
-  const mimeType = meta.type || '';
-  return mimeType.startsWith('image/')
-    || imageExtensions.includes(mimeType.toLowerCase())
-    || imageExtensions.some(ext => (meta.name || '').toLowerCase().endsWith('.' + ext));
-}
-
-function resolveFileUrl(meta: any): string {
-  if (meta.url) return meta.url;
-  if (meta.path) return '/' + meta.path.replace(/^\//, '');
+function resolveFileUrl(meta: Record<string, unknown>): string {
+  if (typeof meta.url === 'string' && meta.url) return meta.url;
+  if (typeof meta.path === 'string' && meta.path) return '/' + meta.path.replace(/^\//, '');
   return '';
 }
 
@@ -94,6 +87,12 @@ function formatBytes(bytes: number): string {
               <li><a href="/api/admin/media-batch?do=delete">{ctx.i18n.t('admin.action.delete', {}, 'Delete')}</a></li>
             </ul>
           </div>
+          <button class="btn btn-s btn-warn btn-operate" type="submit"
+            formaction="/api/admin/media-batch?do=clear" formmethod="post"
+            name="_" value={csrfToken}
+            onclick={`return confirm(${JSON.stringify(ctx.i18n.t('admin.notice.confirmClearUnattached', {}, 'Are you sure you want to delete all unattached files?'))})`}>
+            {ctx.i18n.t('admin.action.clearUnattached', {}, 'Clear unattached files')}
+          </button>
         </div>
         <div class="search" role="search">
           {keywords && <a href="/admin/manage-medias">&laquo; {ctx.i18n.t('admin.action.clearFilter', {}, 'Clear filter')}</a>}
@@ -134,12 +133,17 @@ function formatBytes(bytes: number): string {
                 const related = relatedByCid.get(att.cid);
                 const authorName = related?.authorScreenName || related?.authorName;
                 const parentTitle = related?.parentTitle;
-                const isImage = isImageFile(meta);
+                const parentWritePath = (related?.parentType === 'page' || related?.parentType === 'page_draft')
+                  ? 'write-page'
+                  : 'write-post';
+                const isImage = isImageAttachmentMeta(meta);
+                const mimeIconClass = getMimeIconClass(meta);
                 const fileUrl = resolveFileUrl(meta);
                 return (
                   <tr>
                     <td class="typecho-select-cell"><input type="checkbox" value={String(att.cid)} name="cid[]" /></td>
                     <td>
+                      <i class={mimeIconClass}></i>{' '}
                       <a href={`/admin/media?cid=${att.cid}`}>{att.title || ctx.i18n.t('admin.form.noName', {}, 'Unnamed')}</a>
                       <a href={`/admin/media?cid=${att.cid}`} title={`${ctx.i18n.t('admin.action.edit', {}, 'Edit')} ${att.title || ctx.i18n.t('admin.form.noName', {}, 'Unnamed')}`}><i class="i-edit"></i></a>
                       {fileUrl && (
@@ -151,7 +155,7 @@ function formatBytes(bytes: number): string {
                     <td class="kit-hidden-mb">{authorName || ctx.i18n.t('admin.status.unknown', {}, 'Unknown')}</td>
                     <td class="kit-hidden-mb">
                       {att.parent && parentTitle ? (
-                        <a href={`/admin/write-post?cid=${att.parent}`}>{parentTitle}</a>
+                        <a href={`/admin/${parentWritePath}?cid=${att.parent}`}>{parentTitle}</a>
                       ) : (
                         <span class="description">{ctx.i18n.t('admin.status.unarchived', {}, 'Unarchived')}</span>
                       )}

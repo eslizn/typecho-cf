@@ -7,6 +7,7 @@ import { buildPermalink } from '@/lib/content';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 import { invalidateSiteCache } from '@/lib/cache';
 import { verifyFeedbackSource } from '@/lib/feedback-verification';
+import { isCommentAutoClosed } from '@/lib/content-visibility';
 
 /**
  * Clamp a (possibly plugin-filtered) feedback status to the values the comment
@@ -41,7 +42,9 @@ export async function saveIncomingFeedback(
     return new Response('not-found', { status: 404 });
   }
   if (content.password) return new Response('password-protected', { status: 403 });
-  if (content.allowPing !== '1') return new Response('pinging-not-allowed', { status: 403 });
+  if (content.allowPing !== '1' || isCommentAutoClosed(content.created, options)) {
+    return new Response('pinging-not-allowed', { status: 403 });
+  }
   const sourceUrl = normalizeHttpUrl(input.url);
   if (!sourceUrl || !input.author.trim() || !input.text.trim()) return new Response('invalid-feedback', { status: 400 });
   // Confirm the source page actually links back to the target. Feedback that

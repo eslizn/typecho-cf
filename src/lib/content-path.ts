@@ -17,12 +17,32 @@ import {
   DEFAULT_PERMALINK_PATTERNS,
 } from '@/lib/permalink-pattern';
 
+export const YEAR_ARCHIVE_PATH = /^\/\d{4}\/?$/;
 export const MONTH_ARCHIVE_PATH = /^\/\d{4}\/(?:0[1-9]|1[0-2])\/?$/;
+export const DAY_ARCHIVE_PATH = /^\/\d{4}\/(?:0[1-9]|1[0-2])\/(?:0[1-9]|[12]\d|3[01])\/?$/;
+export const ATTACHMENT_PATH = /^\/attachment\/[1-9]\d*\/?$/;
+export const BLOG_ARCHIVE_PATH = /^\/blog\/?$/;
+
+export function isDateArchivePath(path: string): boolean {
+  return YEAR_ARCHIVE_PATH.test(path) || MONTH_ARCHIVE_PATH.test(path) || DAY_ARCHIVE_PATH.test(path);
+}
 
 export interface ContentPathOptions {
   permalinkPattern?: string | null;
   pagePattern?: string | null;
   categoryPattern?: string | null;
+  frontPage?: string | null;
+  frontArchive?: number | string | null;
+}
+
+export function isFrontArchiveEnabled(options: {
+  frontPage?: string | null;
+  frontArchive?: number | string | null;
+}): boolean {
+  return Number(options.frontArchive) === 1
+    && typeof options.frontPage === 'string'
+    && options.frontPage !== ''
+    && options.frontPage !== 'recent';
 }
 
 // Content-shaped routes: the default URL forms (archives/[cid]/, /{slug},
@@ -46,7 +66,7 @@ export const CONTENT_ROUTE_PATHS = [
 // pattern would 404 them. Plugin front-end routes (e.g. WebDAV) are NOT
 // listed here: middleware exempts them via the plugin route table
 // (isPluginRoute) instead, keeping plugin paths dynamic.
-const FIXED_SINGLE_SEGMENT = /^\/(?:admin|install|feed|search|usr|sitemap\.xml|robots\.txt)(?:\/|$)/;
+const FIXED_SINGLE_SEGMENT = /^\/(?:admin|install|feed|search|usr|attachment|sitemap\.xml|robots\.txt)(?:\/|$)/;
 
 function isContentShaped(path: string): boolean {
   if (FIXED_SINGLE_SEGMENT.test(path)) return false;
@@ -63,6 +83,8 @@ export function isContentPathAllowed(
   path: string,
   options: ContentPathOptions,
 ): boolean {
+  if (isDateArchivePath(path) || ATTACHMENT_PATH.test(path)) return true;
+  if (BLOG_ARCHIVE_PATH.test(path) && isFrontArchiveEnabled(options)) return true;
   if (!isContentShaped(path)) return true;
 
   const matchPath = decodePathnameForMatching(path);

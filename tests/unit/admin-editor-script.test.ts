@@ -54,7 +54,7 @@ describe('admin editor bootstrap', () => {
   it('does not keep the old local-preview button handler', () => {
     const component = source('src/components/admin/EditorScript.astro');
     expect(component).not.toContain("$('#btn-preview').click");
-    expect(component).toContain("$('#btn-cancel-preview').click");
+    expect(component).not.toContain("$('#btn-cancel-preview').click");
   });
 
   it('keeps the unsaved preview permalink on the preview document', () => {

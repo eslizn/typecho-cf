@@ -12,6 +12,35 @@ export interface PaginationInfo {
   prevUrl: string | null;
   nextUrl: string | null;
   pages: number[];
+  pageUrls: Record<number, string>;
+}
+
+/**
+ * Build Typecho Box-style numbered pagination sequence with ellipsis markers.
+ */
+export function buildPageNavigatorItems(
+  currentPage: number,
+  totalPages: number,
+  splitPage = 3,
+): Array<number | 'ellipsis'> {
+  if (totalPages <= 1) return totalPages === 1 ? [1] : [];
+  const safeCurrent = Math.min(Math.max(1, currentPage), totalPages);
+  const from = Math.max(1, safeCurrent - splitPage);
+  const to = Math.min(totalPages, safeCurrent + splitPage);
+
+  const items: Array<number | 'ellipsis'> = [];
+  if (from > 1) {
+    items.push(1);
+    if (from > 2) items.push('ellipsis');
+  }
+  for (let i = from; i <= to; i++) {
+    items.push(i);
+  }
+  if (to < totalPages) {
+    if (to < totalPages - 1) items.push('ellipsis');
+    items.push(totalPages);
+  }
+  return items;
 }
 
 /**
@@ -44,6 +73,16 @@ export function paginate(
     return `${baseUrl}${separator}page/${p}/`;
   };
 
+  const pageUrls: Record<number, string> = {};
+  for (const p of pages) {
+    pageUrls[p] = buildPageUrl(p);
+  }
+  for (const item of buildPageNavigatorItems(page, totalPages)) {
+    if (typeof item === 'number' && !pageUrls[item]) {
+      pageUrls[item] = buildPageUrl(item);
+    }
+  }
+
   return {
     currentPage: page,
     totalPages,
@@ -54,5 +93,6 @@ export function paginate(
     prevUrl: page > 1 ? buildPageUrl(page - 1) : null,
     nextUrl: page < totalPages ? buildPageUrl(page + 1) : null,
     pages,
+    pageUrls,
   };
 }

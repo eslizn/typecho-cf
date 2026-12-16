@@ -889,4 +889,17 @@ describe('Middleware: content path whitelist (default URLs rejected once custom 
     });
     advanceOptionsSnapshotGeneration();
   });
+
+  it('redirects public GET ?s= search queries to /search/{encoded}/ while leaving admin queries untouched', async () => {
+    const publicNext = vi.fn(async () => new Response('ok', { status: 200 }));
+    const res = await onRequest(makeCtx('/category/tech/?s=hello+world'), publicNext) as Response;
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/search/hello%20world/');
+    expect(publicNext).not.toHaveBeenCalled();
+
+    const adminNext = vi.fn(async () => new Response('admin-ok', { status: 200 }));
+    const adminRes = await onRequest(makeCtx('/admin/manage-posts?s=hello'), adminNext) as Response;
+    expect(adminRes.status).toBe(200);
+    expect(adminNext).toHaveBeenCalledOnce();
+  });
 });

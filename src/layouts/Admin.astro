@@ -5,7 +5,7 @@ import { hasPermission } from '@/lib/auth';
 import { DEFAULT_QUEUE_PROVIDER_ID } from '@/lib/default-queue-provider';
 import { applyFilterSafely, doHook, parseActivatedPlugins, type HookContext } from '@/lib/plugin';
 import { isTaskQueueDashboardEnabled } from '@/lib/tasks/queue-dashboard';
-import { clearAdminFlash, readAdminFlash } from '@/lib/admin-flash';
+import { clearAdminFlash, readAdminFlashNotice } from '@/lib/admin-flash';
 import type { I18n } from '@/lib/i18n';
 import { safeJsonForScript } from '@/lib/escape';
 
@@ -52,9 +52,9 @@ interface AdminMenuGroup {
 const menuGroups: AdminMenuGroup[] = [
   {
     label: t('admin.menu.dashboard', {}, 'Dashboard'),
-    show: isContributor,
+    show: true,
     children: [
-      { label: t('admin.menu.overview', {}, 'Overview'), href: '/admin/', active: activeMenu === 'dashboard', show: isContributor },
+      { label: t('admin.menu.overview', {}, 'Overview'), href: '/admin/', active: activeMenu === 'dashboard', show: true },
       { label: t('admin.menu.profile', {}, 'Profile'), href: '/admin/profile', active: activeMenu === 'profile', show: true },
       { label: t('admin.menu.plugins', {}, 'Plugins'), href: '/admin/plugins', active: activeMenu === 'plugins', show: isAdmin },
       { label: t('admin.menu.themes', {}, 'Appearance'), href: '/admin/themes', active: activeMenu === 'themes', show: isAdmin },
@@ -163,8 +163,8 @@ const visibleGroups = safeMenuGroups.filter(g => g.show);
 const focusGroupIdx = visibleGroups.findIndex(g => g.children.some(c => c.active));
 const adminHeadHtml = await applyFilterSafely(_pluginCtx, 'admin:head', '', adminHookContext);
 const adminFooterHtml = await applyFilterSafely(_pluginCtx, 'admin:footer', '', { ...adminHookContext, activeMenu, title });
-const flashError = user ? await readAdminFlash(Astro.request, options, user.uid, pageI18n) : null;
-if (flashError) Astro.response.headers.append('Set-Cookie', clearAdminFlash(Astro.request));
+const flashNotice = user ? await readAdminFlashNotice(Astro.request, options, user.uid, pageI18n) : null;
+if (flashNotice) Astro.response.headers.append('Set-Cookie', clearAdminFlash(Astro.request));
 await doHook(_pluginCtx, 'admin:end', { ...adminHookContext, menuGroups: safeMenuGroups });
 const adminClientMessageJson = safeJsonForScript({
   selectFirst: t('admin.action.selectFirst', {}, 'Select an item first'),
@@ -224,9 +224,17 @@ const adminClientMessageJson = safeJsonForScript({
         <h2>{title}</h2>
       </div>
       <div class:list={['row', 'typecho-page-main', bodyClass]} role="main">
-        {flashError && (
-          <div class="col-mb-12 admin-notice admin-notice--error typecho-dismissible" role="alert">
-            <p>{flashError}</p>
+        {flashNotice && (
+          <div
+            class:list={[
+              'col-mb-12',
+              'admin-notice',
+              flashNotice.kind === 'success' ? 'admin-notice--success' : 'admin-notice--error',
+              'typecho-dismissible',
+            ]}
+            role={flashNotice.kind === 'success' ? 'status' : 'alert'}
+          >
+            <p>{flashNotice.message}</p>
             <button type="button" class="typecho-notice-close" aria-label={t('admin.action.closeNotice', {}, 'Close notice')}>&times;</button>
           </div>
         )}
@@ -358,7 +366,7 @@ const adminClientMessageJson = safeJsonForScript({
             trigger.attr('aria-expanded', open ? 'true' : 'false');
           }
 
-          ul.on('click touchend', '.parent a', function (e) {
+          ul.on('click touchend', '.parent > a', function (e) {
             nav.removeClass('noexpanded').addClass('expanded');
             setGroupExpanded(true);
             if ($(window).width() < 576 && e.type === 'click') {
@@ -403,12 +411,28 @@ const adminClientMessageJson = safeJsonForScript({
           });
         });
 
+        function syncSelectAll(scope) {
+          var boxes = $('input[type=checkbox]', scope).not('.typecho-table-select-all').not(':disabled');
+          var selectAll = $('.typecho-table-select-all', scope);
+          if (!selectAll.length) return;
+          var checkedCount = boxes.filter(':checked').length;
+          selectAll.prop('checked', boxes.length > 0 && checkedCount === boxes.length);
+          selectAll.prop('indeterminate', checkedCount > 0 && checkedCount < boxes.length);
+        }
+
         // 表格全选 - 在 .typecho-list 范围内查找所有 checkbox（同步整行高亮）
-        $('.typecho-table-select-all').click(function () {
+        $('.typecho-table-select-all').on('change', function () {
           var scope = $(this).closest('.typecho-list, form.operate-form');
           var boxes = $('input[type=checkbox]', scope).not('.typecho-table-select-all').not(':disabled');
           boxes.prop('checked', this.checked);
           boxes.closest('tr').toggleClass('checked', this.checked);
+          $(this).prop('indeterminate', false);
+        });
+
+        // 直接勾选复选框时同步整行高亮与全选状态
+        $('.typecho-list-table tbody').on('change', 'input[type=checkbox]', function () {
+          $(this).closest('tr').toggleClass('checked', this.checked);
+          syncSelectAll($(this).closest('.typecho-list, form.operate-form'));
         });
 
         // 点击整行即可勾选/取消：勾选列在窄屏被隐藏时，批量选择依然可用
@@ -417,8 +441,17 @@ const adminClientMessageJson = safeJsonForScript({
           if (target.closest('a, button, input, select, textarea, label').length) return;
           var box = $(this).find('input[type=checkbox][name]').not('.typecho-table-select-all').first();
           if (!box.length) return;
-          box.prop('checked', !box.prop('checked'));
-          $(this).toggleClass('checked', box.prop('checked'));
+          box.prop('checked', !box.prop('checked')).trigger('change');
+        });
+
+        // 聚焦单选/复选框同行输入框或下拉框时自动选中对应选项（对齐 Typecho form-js）
+        $('.typecho-option').on('focus', 'input[type=text], input[type=number], select', function () {
+          var row = $(this).parent('p, li');
+          if (!row.length) return;
+          var toggle = row.children('input[type=radio], input[type=checkbox]').first();
+          if (toggle.length && !toggle.prop('disabled')) {
+            toggle.prop('checked', true);
+          }
         });
 
         // 下拉菜单显示/隐藏
@@ -501,6 +534,58 @@ const adminClientMessageJson = safeJsonForScript({
         // 清除 bfcache 恢复时残留的 submitted 标记，否则后退回来表单无法再次提交
         $(window).on('pageshow', function () {
           $('.main form').removeData('submitted');
+        });
+
+        // 表格拖拽排序 (manage-pages / manage-categories)
+        $('table[data-sortable-url]').each(function () {
+          var table = $(this);
+          var sortUrl = table.attr('data-sortable-url');
+          var paramName = table.attr('data-sortable-param') || 'mid[]';
+          var tbody = table.children('tbody');
+          var form = table.closest('form');
+          var csrf = form.find('input[name="_"]').val() || '';
+          var dragRow = null;
+
+          tbody.find('tr[data-sort-id]').attr('draggable', 'true');
+
+          tbody.on('dragstart', 'tr[data-sort-id]', function (e) {
+            dragRow = e.currentTarget;
+            $(e.currentTarget).addClass('dragging');
+            if (e.originalEvent && e.originalEvent.dataTransfer) {
+              e.originalEvent.dataTransfer.effectAllowed = 'move';
+              e.originalEvent.dataTransfer.setData('text/plain', $(this).attr('data-sort-id') || '');
+            }
+          });
+
+          tbody.on('dragover', 'tr[data-sort-id]', function (e) {
+            if (!dragRow || dragRow === this) return;
+            e.preventDefault();
+            var rect = this.getBoundingClientRect();
+            var after = (e.originalEvent.clientY - rect.top) > rect.height / 2;
+            if (after) $(this).after(dragRow);
+            else $(this).before(dragRow);
+          });
+
+          tbody.on('dragend', 'tr[data-sort-id]', function () {
+            if (!dragRow) return;
+            $(dragRow).removeClass('dragging');
+            dragRow = null;
+            if (!sortUrl) return;
+            var ids = [];
+            tbody.children('tr[data-sort-id]').each(function () {
+              var id = $(this).attr('data-sort-id');
+              if (id) ids.push(id);
+            });
+            if (!ids.length) return;
+            var fd = new FormData();
+            if (csrf) fd.append('_', String(csrf));
+            ids.forEach(function (id) { fd.append(paramName, id); });
+            fetch(sortUrl, {
+              method: 'POST',
+              headers: { Accept: 'application/json' },
+              body: fd,
+            }).catch(function () {});
+          });
         });
 
         // 外部链接新窗口打开

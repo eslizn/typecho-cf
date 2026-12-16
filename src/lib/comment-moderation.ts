@@ -13,6 +13,8 @@ export interface CommentModerationFilters {
   status?: string;
   keywords?: string;
   cid?: number | null;
+  /** When true, scope even editors/admins to comments on their own authored content. */
+  mineOnly?: boolean;
 }
 
 /**
@@ -20,8 +22,8 @@ export interface CommentModerationFilters {
  *
  * Moderation rights follow `contents.authorId` — the *current* author of the
  * content — and never `comments.ownerId`, which is only a historical snapshot
- * (AGENTS.md §4.1). Administrators see everything; everyone else sees only
- * comments on content they authored.
+ * (AGENTS.md §4.1). Editors and administrators see everything unless `mineOnly`
+ * is enabled; everyone else sees only comments on content they authored.
  */
 export function commentModerationScope(
   viewer: { uid: number; group?: string | null },
@@ -29,11 +31,12 @@ export function commentModerationScope(
 ) {
   const conditions = [];
   if (filters.status) conditions.push(eq(schema.comments.status, filters.status));
-  if (!hasPermission(viewer.group || 'visitor', 'administrator')) {
+  if (filters.mineOnly || !hasPermission(viewer.group || 'visitor', 'editor')) {
     conditions.push(eq(schema.contents.authorId, viewer.uid));
   }
   if (filters.keywords) {
-    conditions.push(sql`${schema.comments.text} LIKE ${`%${filters.keywords}%`}`);
+    const escaped = filters.keywords.replace(/[\\%_]/g, '\\$&');
+    conditions.push(sql`${schema.comments.text} LIKE ${`%${escaped}%`} ESCAPE '\\'`);
   }
   if (filters.cid) conditions.push(eq(schema.comments.cid, filters.cid));
   return and(...conditions);
@@ -60,7 +63,7 @@ export async function canModerateComment(
   user: UserRow,
   comment: CommentRow,
 ): Promise<boolean> {
-  if (hasPermission(user.group || 'visitor', 'administrator')) return true;
+  if (hasPermission(user.group || 'visitor', 'editor')) return true;
   if (!comment.cid) return false;
   const owner = await db.query.contents.findFirst({
     columns: { authorId: true },
@@ -111,12 +114,12 @@ export async function getModeratableComments(
     rows.push(...chunkRows);
   }
   const byId = new Map(rows.map(row => [row.comment.coid, row]));
-  const isAdmin = hasPermission(user.group || 'visitor', 'administrator');
+  const isEditor = hasPermission(user.group || 'visitor', 'editor');
   const comments: CommentRow[] = [];
   for (const coid of coids) {
     const row = byId.get(coid);
     if (!row) continue;
-    if (!isAdmin && row.contentAuthorId !== user.uid) {
+    if (!isEditor && row.contentAuthorId !== user.uid) {
       return new Response(i18n ? i18n.t('core.error.forbidden', {}, 'Forbidden') : 'Forbidden', { status: 403 });
     }
     comments.push(row.comment);
@@ -185,37 +188,45 @@ export async function applyCommentActions(
 export async function deleteSpamCommentsForUser(
   db: Database,
   user: UserRow,
+  cid?: number | null,
 ): Promise<number> {
-  const isAdmin = hasPermission(user.group || 'visitor', 'administrator');
-  if (isAdmin) {
+  const isEditor = hasPermission(user.group || 'visitor', 'editor');
+  if (isEditor) {
+    const whereClause = cid
+      ? and(eq(schema.comments.status, 'spam'), eq(schema.comments.cid, cid))
+      : eq(schema.comments.status, 'spam');
     const [row] = await db
       .select({ count: sql<number>`count(*)` })
       .from(schema.comments)
-      .where(eq(schema.comments.status, 'spam'));
+      .where(whereClause);
     const count = Number(row?.count ?? 0);
     if (count === 0) return 0;
-    await db.delete(schema.comments).where(eq(schema.comments.status, 'spam'));
+    await db.delete(schema.comments).where(whereClause);
     return count;
   }
 
-  // Non-admin: clear spam attached to posts the user currently owns.
+  // Non-editor: clear spam attached to posts the user currently owns.
   // G7-4: use the live contents.authorId rather than the historical
   // comment.ownerId. A correlated subquery keeps the statement under D1's
   // 100-bound-parameter cap regardless of how many posts the user owns.
   const ownedContent = sql`SELECT ${schema.contents.cid} FROM ${schema.contents} WHERE ${schema.contents.authorId} = ${user.uid}`;
+  const whereClause = cid
+    ? and(
+      eq(schema.comments.status, 'spam'),
+      eq(schema.comments.cid, cid),
+      sql`${schema.comments.cid} IN (${ownedContent})`,
+    )
+    : and(
+      eq(schema.comments.status, 'spam'),
+      sql`${schema.comments.cid} IN (${ownedContent})`,
+    );
   const [row] = await db
     .select({ count: sql<number>`count(*)` })
     .from(schema.comments)
-    .where(and(
-      eq(schema.comments.status, 'spam'),
-      sql`${schema.comments.cid} IN (${ownedContent})`,
-    ));
+    .where(whereClause);
   const count = Number(row?.count ?? 0);
   if (count === 0) return 0;
-  await db.delete(schema.comments).where(and(
-    eq(schema.comments.status, 'spam'),
-    sql`${schema.comments.cid} IN (${ownedContent})`,
-  ));
+  await db.delete(schema.comments).where(whereClause);
   return count;
 }
 

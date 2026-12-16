@@ -1,8 +1,10 @@
 import type { APIRoute } from 'astro';
 import { eq } from 'drizzle-orm';
 import { schema } from '@/db';
+import { hasPermission } from '@/lib/auth';
 import { applyFilter, doHook } from '@/lib/plugin';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
+import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { validateFilteredComment, WriteFilterError } from '@/lib/write-filter';
 import { readAdminFormOrError } from '@/lib/input';
 import { purgeCommentModerationCache } from '@/lib/comment-moderation';
@@ -33,12 +35,12 @@ export const POST: APIRoute = async ({ request, url }) => {
   // Keep the same live-content ownership rule used by moderation actions.
   const content = await auth.db.query.contents.findFirst({ where: eq(schema.contents.cid, existing.cid || 0) });
   if (!content) return error(404, 'core.error.notFound', {}, 'Not Found');
-  const isAdmin = auth.user.group === 'administrator';
-  if (!isAdmin && content.authorId !== auth.uid) return error(403, 'core.error.forbidden', {}, 'Forbidden');
+  const isEditor = hasPermission(auth.user.group || 'visitor', 'editor');
+  if (!isEditor && content.authorId !== auth.uid) return error(403, 'core.error.forbidden', {}, 'Forbidden');
 
   const rawUrl = form.get('url')?.toString()?.trim() || '';
   if (rawUrl && !normalizeHttpUrl(rawUrl)) {
-    return error(400, 'comment.invalidUrl', {}, 'Please enter a valid http:// or https:// website URL.');
+    return error(400, 'comment.websiteInvalid', {}, 'The website URL is invalid.');
   }
 
   const baseline = { ...existing } as Record<string, unknown>;
@@ -79,8 +81,24 @@ export const POST: APIRoute = async ({ request, url }) => {
     capabilityRuntime: auth.pluginCtx.capabilityRuntime,
   });
   await purgeCommentModerationCache(auth.db);
-  return new Response(null, {
-    status: 302,
-    headers: { Location: safeAdminRedirectUrl(request.headers.get('referer'), auth.options.siteUrl || '', '/admin/manage-comments') },
-  });
+
+  const formReferer = form.get('referer')?.toString()?.trim() || '';
+  const formRefererAbsolute = (() => {
+    if (!formReferer) return null;
+    try { return new URL(formReferer, auth.options.siteUrl || request.url).toString(); } catch { return null; }
+  })();
+  const fallbackTarget = '/admin/manage-comments';
+  const redirectTarget = formRefererAbsolute
+    ? safeAdminRedirectUrl(formRefererAbsolute, auth.options.siteUrl || '', fallbackTarget)
+    : (() => {
+      const ref = safeAdminRedirectUrl(request.headers.get('referer'), auth.options.siteUrl || '', fallbackTarget);
+      return ref.split('?')[0] === '/admin/comment' ? fallbackTarget : ref;
+    })();
+  return createAdminSuccessRedirect(
+    request,
+    auth.options,
+    auth.uid,
+    i18nMessage('admin.notice.updated', 'Updated successfully.'),
+    redirectTarget,
+  );
 };

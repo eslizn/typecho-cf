@@ -143,17 +143,23 @@ export const POST: APIRoute = async ({ request, locals }) => {
     return error(400, 'auth.nicknameTooLong', {}, 'The nickname is too long.');
   }
 
-  const [[existingName], [existingMail]] = await primaryDb.batch([
+  const effectiveScreenName = registrationData.screenName || registrationData.name;
+  const [[existingName], [existingMail], [existingScreenName]] = await primaryDb.batch([
     primaryDb.select({ uid: schema.users.uid }).from(schema.users)
       .where(eq(schema.users.name, registrationData.name)).limit(1),
     primaryDb.select({ uid: schema.users.uid }).from(schema.users)
       .where(eq(schema.users.mail, registrationData.mail)).limit(1),
+    primaryDb.select({ uid: schema.users.uid }).from(schema.users)
+      .where(eq(schema.users.screenName, effectiveScreenName)).limit(1),
   ]);
   if (existingName) {
     return error(409, 'auth.usernameTaken', {}, 'That username is already in use.');
   }
   if (existingMail) {
     return error(409, 'auth.emailTaken', {}, 'That email address is already in use.');
+  }
+  if (existingScreenName) {
+    return error(409, 'auth.screenNameTaken', {}, 'That nickname is already in use.');
   }
 
   const hashedPassword = await hashPassword(password);

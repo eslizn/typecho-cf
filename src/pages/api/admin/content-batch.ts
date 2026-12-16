@@ -2,13 +2,14 @@ import type { APIRoute } from 'astro';
 import { schema } from '@/db';
 import { canManageResource, hasPermission } from '@/lib/auth';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
+import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { doHook } from '@/lib/plugin';
 import { invalidateSiteCache } from '@/lib/cache';
 import { readAdminFormOrError } from '@/lib/input';
 import { chunkArray, D1_SAFE_IN_LIST_SIZE } from '@/lib/d1-limits';
 import { and, eq, inArray, sql } from 'drizzle-orm';
 import { i18nMessage } from '@/lib/i18n';
-import { textError } from '@/lib/http';
+import { jsonOk, textError } from '@/lib/http';
 
 export const POST: APIRoute = handler;
 
@@ -23,6 +24,12 @@ function matchesBatchType(type: string | null | undefined, batchType: BatchConte
 
 function isPageContentType(type: string | null | undefined): boolean {
   return type === 'page' || type === 'page_draft';
+}
+
+function isAjaxJsonRequest(request: Request): boolean {
+  const accept = request.headers.get('accept')?.toLowerCase() || '';
+  return accept.includes('application/json')
+    || request.headers.get('x-requested-with')?.toLowerCase() === 'xmlhttprequest';
 }
 
 async function loadContentsChunked(db: any, cids: number[]): Promise<ContentRow[]> {
@@ -43,10 +50,13 @@ async function handler({ request, url }: { request: Request; url: URL }) {
 
   const action = url.searchParams.get('do') || '';
   const markStatusInput = url.searchParams.get('status') || '';
-  const VALID_STATUSES = ['publish', 'draft', 'hidden', 'private', 'waiting'];
-  const markStatus = VALID_STATUSES.includes(markStatusInput) ? markStatusInput : '';
   const type: BatchContentType = url.searchParams.get('type') === 'page' ? 'page' : 'post';
-  if (action !== 'delete' && !(action === 'mark' && markStatus)) {
+  const VALID_STATUSES = type === 'page'
+    ? ['publish', 'hidden']
+    : ['publish', 'draft', 'hidden', 'private', 'waiting'];
+  const markStatus = VALID_STATUSES.includes(markStatusInput) ? markStatusInput : '';
+  const isValidSort = action === 'sort' && type === 'page';
+  if (action !== 'delete' && !(action === 'mark' && markStatus) && !isValidSort) {
     return textError(400, i18nMessage('admin.batch.invalidAction', 'Invalid action.'), undefined, auth.i18n);
   }
 
@@ -59,27 +69,65 @@ async function handler({ request, url }: { request: Request; url: URL }) {
   if (request.method === 'POST') {
     const formData = await readAdminFormOrError(request, undefined, auth.i18n);
     if (formData instanceof Response) return formData;
-    cids = formData.getAll('cid[]').map(v => parseInt(v.toString(), 10)).filter(Boolean);
+    cids = formData.getAll('cid[]').map(v => parseInt(v.toString(), 10)).filter((id) => Number.isSafeInteger(id) && id > 0);
   }
+
+  const fallbackRedirect = type === 'page' ? '/admin/manage-pages' : '/admin/manage-posts';
 
   // Typecho uses JS to collect checkboxes and submit — redirect back if no cids
   if (cids.length === 0) {
+    if (isValidSort && isAjaxJsonRequest(request)) return jsonOk({ sorted: true });
     const referer = safeAdminRedirectUrl(
       request.headers.get('referer'),
       auth.options.siteUrl || '',
-      type === 'page' ? '/admin/manage-pages' : '/admin/manage-posts',
+      fallbackRedirect,
     );
     return new Response(null, { status: 302, headers: { Location: referer } });
   }
 
-  if (action === 'delete') {
+  let flashMessage = i18nMessage('admin.notice.updated', 'Updated successfully.');
+
+  if (isValidSort) {
+    const orderedIds = [...new Set(cids)];
+    const contents = await loadContentsChunked(auth.db, orderedIds);
+    const validSet = new Set(
+      contents
+        .filter((content) => matchesBatchType(content.type, 'page') && canManageResource(auth.user, content))
+        .map((content) => content.cid),
+    );
+    const validOrdered = orderedIds.filter((id) => validSet.has(id));
+    if (validOrdered.length > 0) {
+      const sortStatements = validOrdered.map((id, idx) =>
+        auth.db.update(schema.contents)
+          .set({ order: idx + 1 })
+          .where(eq(schema.contents.cid, id)),
+      );
+      const batchFn = (auth.db as any).batch;
+      if (typeof batchFn === 'function') {
+        await batchFn.call(auth.db, sortStatements as any);
+      } else {
+        for (const stmt of sortStatements) await stmt;
+      }
+      await invalidateSiteCache(auth.db);
+    }
+    if (isAjaxJsonRequest(request)) return jsonOk({ sorted: true });
+    const referer = safeAdminRedirectUrl(request.headers.get('referer'), auth.options.siteUrl || '', fallbackRedirect);
+    return createAdminSuccessRedirect(
+      request,
+      auth.options,
+      auth.uid,
+      i18nMessage('admin.notice.sorted', 'Order has been updated.'),
+      referer,
+    );
+  } else if (action === 'delete') {
+    flashMessage = i18nMessage('admin.notice.deleted', 'Deleted successfully.');
     const contents = await loadContentsChunked(auth.db, cids);
     const allowedContents = contents.filter(content =>
       matchesBatchType(content.type, type)
       && canManageResource(auth.user, content));
     if (allowedContents.length === 0) {
       return new Response(null, { status: 302, headers: {
-        Location: type === 'page' ? '/admin/manage-pages' : '/admin/manage-posts',
+        Location: fallbackRedirect,
       } });
     }
 
@@ -90,7 +138,9 @@ async function handler({ request, url }: { request: Request; url: URL }) {
         .where(and(eq(schema.contents.type, 'revision'), inArray(schema.contents.parent, chunk))));
     }
     const deleteCids = [...new Set([...allowedCids, ...revisions.map(revision => revision.cid)])];
-    const countedCids = allowedContents.map(content => content.cid);
+    const countedCids = allowedContents
+      .filter((content) => content.type === 'post' && content.status === 'publish')
+      .map(content => content.cid);
 
     // Pre-delete hooks (must run sequentially: plugins may rely on
     // ordering and on the row still being present).
@@ -101,11 +151,8 @@ async function handler({ request, url }: { request: Request; url: URL }) {
       });
     }
 
-    // Derive each counter delta from relationships still present when this
-    // batch executes. A preflight read could become stale before the batch
-    // and leave metadata counts inconsistent with the rows being deleted.
-    // Chunk the selected cids (each statement binds the list twice) so D1's
-    // 100-bound-parameter cap is respected.
+    // Derive each counter delta from relationships of published posts still
+    // present when this batch executes.
     const decrementStmts: any[] = [];
     for (const chunk of chunkArray(countedCids, 45)) {
       decrementStmts.push(
@@ -113,8 +160,11 @@ async function handler({ request, url }: { request: Request; url: URL }) {
           .set({
             count: sql`MAX(0, ${schema.metas.count} - (
               SELECT COUNT(*) FROM ${schema.relationships}
+              INNER JOIN ${schema.contents} ON ${schema.relationships.cid} = ${schema.contents.cid}
               WHERE ${schema.relationships.mid} = ${schema.metas.mid}
                 AND ${schema.relationships.cid} IN (${sql.join(chunk.map(id => sql`${id}`), sql`, `)})
+                AND ${schema.contents.type} = 'post'
+                AND ${schema.contents.status} = 'publish'
             ))`,
           })
           .where(inArray(schema.metas.mid, auth.db.select({ mid: schema.relationships.mid })
@@ -136,11 +186,23 @@ async function handler({ request, url }: { request: Request; url: URL }) {
         auth.db.delete(schema.contents).where(inArray(schema.contents.cid, chunk)),
       );
     }
+    if (
+      type === 'page'
+      && typeof auth.options.frontPage === 'string'
+      && auth.options.frontPage.startsWith('page:')
+    ) {
+      const frontPageCid = parseInt(auth.options.frontPage.slice(5), 10);
+      if (frontPageCid > 0 && allowedCids.includes(frontPageCid)) {
+        deleteStmts.push(
+          auth.db.update(schema.options)
+            .set({ value: 'recent' })
+            .where(and(eq(schema.options.name, 'frontPage'), eq(schema.options.user, 0))),
+        );
+      }
+    }
 
     const all = [...decrementStmts, ...deleteStmts];
     if (all.length > 0) {
-      // drizzle-orm/d1 exposes `batch()` — fall back to sequential
-      // execution for environments (libsql tests) that don't.
       const batchFn = (auth.db as any).batch;
       if (typeof batchFn === 'function') {
         await batchFn.call(auth.db, all as any);
@@ -167,8 +229,6 @@ async function handler({ request, url }: { request: Request; url: URL }) {
       && canManageResource(auth.user, content));
     const allowedCids = allowedContents.map(content => content.cid);
     if (allowedCids.length > 0) {
-      // Clean up child draft revisions when batch-publishing or reverting to draft
-      // so stale revisions cannot linger on drafts or out-of-sync published rows.
       const orphanRevisions: Array<{ cid: number }> = [];
       if (markStatus === 'publish' || markStatus === 'draft') {
         for (const chunk of chunkArray(allowedCids, D1_SAFE_IN_LIST_SIZE)) {
@@ -178,8 +238,6 @@ async function handler({ request, url }: { request: Request; url: URL }) {
       }
       const orphanRevisionCids = orphanRevisions.map(row => row.cid);
 
-      // Chunked for D1's parameter cap, but committed as one atomic batch so
-      // a large selection cannot be partially marked when a later chunk fails.
       const markStatements: any[] = chunkArray(allowedCids, D1_SAFE_IN_LIST_SIZE).map(chunk =>
         auth.db.update(schema.contents)
           .set({
@@ -201,6 +259,29 @@ async function handler({ request, url }: { request: Request; url: URL }) {
           auth.db.delete(schema.fields).where(inArray(schema.fields.cid, chunk)),
           auth.db.delete(schema.contents).where(inArray(schema.contents.cid, chunk)),
         );
+      }
+      if (type === 'post') {
+        for (const chunk of chunkArray(allowedCids, D1_SAFE_IN_LIST_SIZE)) {
+          markStatements.push(
+            auth.db.update(schema.metas)
+              .set({
+                count: sql`(
+                  SELECT COUNT(*)
+                  FROM ${schema.relationships}
+                  INNER JOIN ${schema.contents} ON ${schema.relationships.cid} = ${schema.contents.cid}
+                  WHERE ${schema.relationships.mid} = ${schema.metas.mid}
+                    AND ${schema.contents.type} = 'post'
+                    AND ${schema.contents.status} = 'publish'
+                )`,
+              })
+              .where(inArray(
+                schema.metas.mid,
+                auth.db.select({ mid: schema.relationships.mid })
+                  .from(schema.relationships)
+                  .where(inArray(schema.relationships.cid, chunk)),
+              )),
+          );
+        }
       }
       const batchFn = (auth.db as any).batch;
       if (typeof batchFn === 'function') {
@@ -233,7 +314,7 @@ async function handler({ request, url }: { request: Request; url: URL }) {
   const referer = safeAdminRedirectUrl(
     request.headers.get('referer'),
     auth.options.siteUrl || '',
-    type === 'page' ? '/admin/manage-pages' : '/admin/manage-posts',
+    fallbackRedirect,
   );
-  return new Response(null, { status: 302, headers: { Location: referer } });
+  return createAdminSuccessRedirect(request, auth.options, auth.uid, flashMessage, referer);
 }

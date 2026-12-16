@@ -25,8 +25,10 @@ const maxDepth = Math.max(1, Number(commentOptions.maxNestingLevels) || 5);
 const canReply = commentOptions.threaded && commentOptions.allowComment && depth < maxDepth - 1;
 const canNest = commentOptions.threaded && depth < maxDepth - 1;
 ---
-{comments.map((node) => (
-  <li class="comment-body" id={`comment-${node.coid}`}>
+{comments.map((node) => {
+  const isWaiting = node.status === 'waiting';
+  return (
+  <li class:list={['comment-body', { 'comment-awaiting': isWaiting }]} id={`comment-${node.coid}`}>
     <div class="comment-author">
       {commentOptions.showAvatar && (
         <img
@@ -49,9 +51,14 @@ const canNest = commentOptions.threaded && depth < maxDepth - 1;
       <time datetime={new Date(node.created * 1000).toISOString()}>
         {formatDate(node.created, commentOptions.dateFormat, commentOptions.timezone, i18n.locale)}
       </time>
+      {isWaiting && (
+        <em class="comment-awaiting-moderation">
+          {i18n.t('theme.comments.awaitingModeration', {}, 'Your comment is awaiting moderation.')}
+        </em>
+      )}
     </div>
     <div class="comment-content" set:html={node.text} />
-    {canReply && (
+    {canReply && !isWaiting && (
       <div class="comment-reply">
         <a href="#respond" data-coid={node.coid} class="comment-reply-link" rel="nofollow"
           onclick={`return TypechoComment.reply('comment-${node.coid}', ${node.coid})`}>{i18n.t('theme.comments.reply', {}, 'Reply')}</a>
@@ -75,4 +82,5 @@ const canNest = commentOptions.threaded && depth < maxDepth - 1;
       </div>
     )}
   </li>
-))}
+  );
+})}

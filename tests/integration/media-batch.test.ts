@@ -166,7 +166,7 @@ describe('POST /api/admin/media-batch', () => {
     expect(remaining).toHaveLength(1);
   });
 
-  it('editor can only delete their own attachments', async () => {
+  it('editor can delete attachments owned by others', async () => {
     const editor = await seedAdmin(testDb, { secret: TEST_SECRET, authCode: TEST_AUTH_CODE, group: 'editor' });
     const cookie = await makeAuthCookie(testDb, editor.uid, TEST_AUTH_CODE, TEST_SECRET);
 
@@ -176,9 +176,9 @@ describe('POST /api/admin/media-batch', () => {
     const req = makeBatchRequest([att.cid!], cookie);
     await POST({ request: req, locals: {}, url: new URL(req.url) } as any);
 
-    // File must NOT be deleted — editor does not own it
+    // Editors manage all site media (Typecho parity & AGENTS.md §4.2)
     const remaining = await testDb.select().from(schema.contents);
-    expect(remaining).toHaveLength(1);
+    expect(remaining).toHaveLength(0);
   });
 
   it('admin can delete attachments owned by others', async () => {

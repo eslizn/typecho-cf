@@ -62,6 +62,7 @@ export interface ThemeIndexProps extends ThemeBaseProps {
   pagination: PaginationInfo;
   archiveTitle?: string;
   archiveType?: string;
+  outOfRange?: boolean;
 }
 
 // ─── Post detail ────────────────────────────────────────────────────────
@@ -73,18 +74,30 @@ export interface ThemePostProps extends ThemeBaseProps {
     permalink: string;
     /** Rendered HTML content */
     content: string;
+    /** Plain-text description excerpt for <meta name="description"> */
+    description?: string;
+    /** Comma-separated keywords for <meta name="keywords"> */
+    keywords?: string;
     created: number;
     modified: number | null;
     commentsNum: number;
     allowComment: boolean;
+    allowPing?: boolean;
+    allowFeed?: boolean;
     /** Whether the post is password-protected */
     hasPassword: boolean;
     /** Whether the user has supplied the correct password */
     passwordVerified: boolean;
+    /** Whether a password unlock attempt just failed */
+    passwordError?: boolean;
   };
   author: { uid: number; name: string; screenName: string } | null;
   categories: Array<{ name: string; slug: string; permalink: string }>;
   tags: Array<{ name: string; slug: string; permalink: string }>;
+  /** Public custom fields attached to this post (internal `_plugin:*` fields excluded). */
+  fields?: Record<string, string | number>;
+  /** Up to 5 related published posts sharing tags with this post. */
+  relatedPosts?: Array<{ cid: number; title: string; permalink: string; created: number }>;
   comments: CommentNode[];
   commentPagination: CommentPagination;
   commentOptions: CommentOptions;
@@ -101,13 +114,24 @@ export interface ThemePageProps extends ThemeBaseProps {
     title: string;
     slug: string;
     permalink: string;
+    /** Optional custom page template name selected in the page editor */
+    template?: string | null;
     /** Rendered HTML content */
     content: string;
+    /** Plain-text description excerpt for <meta name="description"> */
+    description?: string;
+    /** Comma-separated keywords for <meta name="keywords"> */
+    keywords?: string;
     created: number;
     allowComment: boolean;
+    allowPing?: boolean;
+    allowFeed?: boolean;
     hasPassword: boolean;
     passwordVerified: boolean;
+    passwordError?: boolean;
   };
+  /** Public custom fields attached to this page (internal `_plugin:*` fields excluded). */
+  fields?: Record<string, string | number>;
   comments: CommentNode[];
   commentPagination: CommentPagination;
   commentOptions: CommentOptions;
@@ -120,8 +144,14 @@ export interface ThemeArchiveProps extends ThemeBaseProps {
   /** Display title, e.g. "分类 技术 下的文章" */
   archiveTitle: string;
   archiveType: 'category' | 'tag' | 'author' | 'search' | 'index' | 'date';
+  archiveDescription?: string;
+  archiveKeywords?: string;
+  archiveFeedUrl?: string;
+  archiveFeedRssUrl?: string;
+  archiveFeedAtomUrl?: string;
   posts: PostListItem[];
   pagination: PaginationInfo;
+  outOfRange?: boolean;
 }
 
 // ─── Shared sub-types ───────────────────────────────────────────────────
@@ -136,6 +166,10 @@ export interface CommentNode {
   created: number;
   children: CommentNode[];
   repliesUrl?: string;
+  type?: string;
+  status?: string;
+  isPostAuthor?: boolean;
+  isRegisteredUser?: boolean;
 }
 
 export interface CommentOptions {
@@ -196,6 +230,7 @@ export interface ThemeTemplateMap {
   Index?: (_props: ThemeIndexProps) => any;
   Post?: (_props: ThemePostProps) => any;
   Page?: (_props: ThemePageProps) => any;
+  pageTemplates?: Record<string, (_props: ThemePageProps) => any>;
   Archive?: (_props: ThemeArchiveProps) => any;
   NotFound?: (_props: ThemeNotFoundProps) => any;
 }

@@ -1,0 +1,64 @@
+---
+import type { SiteOptions, computeUrls } from '@/lib/options';
+import type { I18n } from '@/lib/i18n';
+
+interface Props {
+  options: SiteOptions;
+  urls: ReturnType<typeof computeUrls>;
+  pages: Array<{ title: string; slug: string; permalink: string }>;
+  currentPath: string;
+  activePageSlug?: string;
+  themeConfig?: Record<string, unknown>;
+  i18n: I18n;
+}
+
+const {
+  options,
+  urls,
+  pages,
+  currentPath,
+  activePageSlug,
+  themeConfig = {},
+  i18n,
+} = Astro.props;
+
+const t = i18n.t.bind(i18n);
+const isIndex = currentPath === '/';
+const rawLogoUrl = typeof themeConfig.logoUrl === 'string' ? themeConfig.logoUrl.trim() : '';
+const safeLogoUrl = rawLogoUrl && (/^https?:\/\//i.test(rawLogoUrl) || (rawLogoUrl.startsWith('/') && !rawLogoUrl.startsWith('//')))
+  ? rawLogoUrl
+  : '';
+---
+<header id="header" class="clearfix">
+  <div class="container">
+    <div class="row">
+      <div class="site-name col-mb-12 col-9">
+        <a id="logo" href={urls.siteUrl + '/'}>
+          {safeLogoUrl ? <img src={safeLogoUrl} alt={options.title} /> : options.title}
+        </a>
+        <p class="description">{options.description}</p>
+      </div>
+      <div class="site-search col-3 kit-hidden-tb">
+        <form id="search" method="post" action={urls.siteUrl + '/'} role="search">
+          <label for="s" class="sr-only">{t('theme.search.label', {}, 'Search keywords')}</label>
+          <input type="text" id="s" name="s" class="text" placeholder={t('theme.search.placeholder', {}, 'Search keywords')} />
+          <button type="submit" class="submit">{t('theme.search.submit', {}, 'Search')}</button>
+        </form>
+      </div>
+      <div class="col-mb-12">
+        <nav id="nav-menu" class="clearfix" role="navigation">
+          <a class:list={[{ current: isIndex }]} href={urls.siteUrl + '/'}>{t('theme.nav.home', {}, 'Home')}</a>
+          {pages.map((page) => (
+            <a
+              class:list={[{ current: activePageSlug ? activePageSlug === page.slug : false }]}
+              href={page.permalink}
+              title={page.title}
+            >
+              {page.title}
+            </a>
+          ))}
+        </nav>
+      </div>
+    </div>
+  </div>
+</header>

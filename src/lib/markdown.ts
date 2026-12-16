@@ -17,12 +17,15 @@ const SANITIZE_OPTIONS: sanitizeHtml.IOptions = {
     'img', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
     'pre', 'code', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
     'del', 'ins', 'details', 'summary', 'figure', 'figcaption',
-    'video', 'audio', 'source', 'iframe',
+    'video', 'audio', 'source', 'iframe', 'sup',
   ]),
   allowedAttributes: {
     ...sanitizeHtml.defaults.allowedAttributes,
     img: ['src', 'alt', 'title', 'width', 'height', 'loading'],
-    a: ['href', 'title', 'target', 'rel'],
+    a: ['href', 'title', 'target', 'rel', 'id', 'class'],
+    sup: ['id', 'class'],
+    div: ['class'],
+    li: ['id', 'class'],
     code: ['class'],
     pre: ['class'],
     td: ['align', 'valign'],
@@ -78,6 +81,10 @@ const renderedContentCache = new Map<string, RenderedContent>();
 const commentSanitizeOptionsCache = new Map<string, sanitizeHtml.IOptions>();
 const COMMENT_SANITIZE_CACHE_MAX_ENTRIES = 32;
 
+export function isMarkdownContent(text: string): boolean {
+  return text.startsWith(MARKDOWN_PREFIX);
+}
+
 function stripMarkdownPrefix(text: string): string {
   return text.startsWith(MARKDOWN_PREFIX) ? text.slice(MARKDOWN_PREFIX.length) : text;
 }
@@ -124,6 +131,178 @@ export function normalizeReferenceDefinitions(text: string): string {
 }
 
 /**
+ * Protect `$$...$$` display math blocks outside fenced code blocks so Marked
+ * does not mangle LaTeX underscores, backslashes, or angle brackets.
+ */
+function protectDisplayMath(text: string): { text: string; blocks: string[] } {
+  if (!text.includes('$$')) return { text, blocks: [] };
+  const lines = text.split('\n');
+  const output: string[] = [];
+  const blocks: string[] = [];
+  let fence: { char: '`' | '~'; length: number } | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null;
+      output.push(line);
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      fence = { char: open[1][0] as '`' | '~', length: open[1].length };
+      output.push(line);
+      continue;
+    }
+
+    const singleLine = /^[ \t]*\$\$(.+?)\$\$[ \t]*$/.exec(line);
+    if (singleLine) {
+      const idx = blocks.length;
+      blocks.push(`$$${singleLine[1]}$$`);
+      output.push('', `TYPECHO_MATH_BLOCK_${idx}`, '');
+      continue;
+    }
+
+    if (/^[ \t]*\$\$[ \t]*$/.test(line)) {
+      let endIdx = -1;
+      for (let j = i + 1; j < lines.length; j++) {
+        if (/^[ \t]*\$\$[ \t]*$/.test(lines[j])) {
+          endIdx = j;
+          break;
+        }
+      }
+      if (endIdx !== -1) {
+        const idx = blocks.length;
+        const body = lines.slice(i + 1, endIdx).join('\n');
+        blocks.push(`$$\n${body}\n$$`);
+        output.push('', `TYPECHO_MATH_BLOCK_${idx}`, '');
+        i = endIdx;
+        continue;
+      }
+    }
+
+    output.push(line);
+  }
+
+  return { text: output.join('\n'), blocks };
+}
+
+function restoreDisplayMath(html: string, blocks: string[]): string {
+  if (blocks.length === 0) return html;
+  return html.replace(/<p>\s*TYPECHO_MATH_BLOCK_(\d+)\s*<\/p>|TYPECHO_MATH_BLOCK_(\d+)/g, (full, p1, p2) => {
+    const idx = Number(p1 ?? p2);
+    const expr = blocks[idx];
+    if (expr === undefined) return full;
+    return `<p>${escapeHtmlShared(expr)}</p>`;
+  });
+}
+
+const FOOTNOTE_DEF_RE = /^ {0,3}\[\^([^\s\]]+)\]:[ \t]*(.*)$/;
+
+/**
+ * Convert Markdown footnotes (`[^id]` + `[^id]: ...`) outside fenced code blocks
+ * and inline code spans, matching Typecho HyperDown's footnote semantics.
+ */
+function processFootnotes(text: string): { text: string; footnotesHtml: string } {
+  if (!text.includes('[^')) return { text, footnotesHtml: '' };
+
+  const lines = text.split('\n');
+  const definitions = new Map<string, string>();
+  const keptLines: string[] = [];
+  let fence: { char: '`' | '~'; length: number } | null = null;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null;
+      keptLines.push(line);
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      fence = { char: open[1][0] as '`' | '~', length: open[1].length };
+      keptLines.push(line);
+      continue;
+    }
+
+    const match = FOOTNOTE_DEF_RE.exec(line);
+    if (match) {
+      const id = match[1];
+      const defParts = [match[2]];
+      while (i + 1 < lines.length && /^(?: {2,4}|\t)(.*)$/.test(lines[i + 1])) {
+        i += 1;
+        defParts.push(lines[i].replace(/^(?: {2,4}|\t)/, ''));
+      }
+      definitions.set(id, defParts.join('\n').trim());
+      continue;
+    }
+    keptLines.push(line);
+  }
+
+  if (definitions.size === 0) return { text, footnotesHtml: '' };
+
+  const assigned = new Map<string, number>();
+  const order: Array<{ id: string; num: number }> = [];
+  const replaceInlineRefs = (segment: string): string =>
+    segment.replace(/\[\^([^\s\]]+)\]/g, (full, id: string) => {
+      if (!definitions.has(id)) return full;
+      let num = assigned.get(id);
+      if (num === undefined) {
+        num = order.length + 1;
+        assigned.set(id, num);
+        order.push({ id, num });
+      }
+      return `<sup id="fnref-${num}"><a href="#fn-${num}" class="footnote-ref">${num}</a></sup>`;
+    });
+
+  fence = null;
+  const processedLines = keptLines.map((line) => {
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.length) fence = null;
+      return line;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (open && !(open[1][0] === '`' && open[2].includes('`'))) {
+      fence = { char: open[1][0] as '`' | '~', length: open[1].length };
+      return line;
+    }
+    if (!line.includes('[^')) return line;
+    // Skip inline code spans (`...`) while replacing footnote references.
+    return line.split(/(`+[^`]*`+)/g).map((part, idx) => (idx % 2 === 1 ? part : replaceInlineRefs(part))).join('');
+  });
+
+  if (order.length === 0) return { text, footnotesHtml: '' };
+
+  const items = order.map(({ id, num }) => {
+    const body = definitions.get(id) || '';
+    const renderedBody = marked.parseInline(body, { async: false }) as string;
+    return `<li id="fn-${num}">${renderedBody} <a href="#fnref-${num}" class="footnote-backref">&#8617;</a></li>`;
+  }).join('');
+
+  return {
+    text: processedLines.join('\n'),
+    footnotesHtml: `<div class="footnotes"><hr /><ol>${items}</ol></div>`,
+  };
+}
+
+function parseMarkdownToHtml(source: string): string {
+  const mathProtected = protectDisplayMath(source);
+  const { text: withoutFootnotes, footnotesHtml } = processFootnotes(mathProtected.text);
+  const normalized = normalizeReferenceDefinitions(withoutFootnotes);
+  const parsed = marked.parse(normalized, { async: false }) as string;
+  const combined = footnotesHtml ? `${parsed}\n${footnotesHtml}` : parsed;
+  const sanitized = sanitizeHtml(combined, SANITIZE_OPTIONS);
+  return restoreDisplayMath(sanitized, mathProtected.blocks);
+}
+
+function parsePlainHtmlToHtml(source: string): string {
+  return sanitizeHtml(autop(source), SANITIZE_OPTIONS);
+}
+
+/**
  * Remove Typecho-specific markers from content: <!--markdown--> prefix and all <!--more--> tags.
  */
 export function stripTypechoMarkers(text: string): string {
@@ -140,16 +319,19 @@ export function stripHtmlTags(html: string): string {
 // ─── Public API ──────────────────────────────────────────────────────────────
 
 /**
- * Render markdown to HTML (synchronous, no plugin hooks)
+ * Render markdown to HTML (synchronous, no plugin hooks).
+ * Always parses as Markdown regardless of `<!--markdown-->` prefix (used by SDK/plugins).
  */
 export function renderMarkdown(text: string): string {
-  return renderContent(text).html;
+  if (!text) return '';
+  return parseMarkdownToHtml(stripMarkdownPrefix(text).replace(MORE_COMMENT_RE, ''));
 }
 
 /**
- * Parse and sanitize content once, deriving both the full HTML and its plain
- * excerpt. A small bounded isolate cache lets archive and feed rendering reuse
- * the same result without retaining arbitrarily large articles.
+ * Parse and sanitize stored Typecho content once, deriving both the full HTML
+ * and its plain excerpt. Content prefixed with `<!--markdown-->` is rendered
+ * as Markdown; unprefixed content uses `autop()` + sanitization, matching
+ * upstream Typecho.
  */
 export function renderContent(text: string, maxExcerptLength = 200): RenderedContent {
   if (!text) return { html: '', plainExcerpt: '' };
@@ -163,11 +345,9 @@ export function renderContent(text: string, maxExcerptLength = 200): RenderedCon
     return cached;
   }
 
-  const content = normalizeReferenceDefinitions(
-    stripMarkdownPrefix(text).replace(MORE_COMMENT_RE, ''),
-  );
-  const parsed = marked.parse(content, { async: false }) as string;
-  const html = sanitizeHtml(parsed, SANITIZE_OPTIONS);
+  const isMd = isMarkdownContent(text);
+  const stripped = stripMarkdownPrefix(text).replace(MORE_COMMENT_RE, '');
+  const html = isMd ? parseMarkdownToHtml(stripped) : parsePlainHtmlToHtml(stripped);
   const plain = stripHtmlTags(html);
   const plainExcerpt = plain.length <= maxExcerptLength
     ? plain
@@ -224,25 +404,26 @@ export async function renderCommentTextFiltered(
 }
 
 /**
- * Render markdown to HTML with plugin filter hooks (async)
- * Use this for content display where plugins should be able to intercept
+ * Render stored Typecho content to HTML with plugin filter hooks (async).
+ * Content starting with `<!--markdown-->` runs the Markdown pipeline +
+ * `content:markdown` hook; non-Markdown content uses `autop()`.
  */
 export async function renderMarkdownFiltered(ctx: HookContext, text: string): Promise<string> {
   if (!text) return '';
 
-  let content = stripMarkdownPrefix(text);
-  // Remove <!--more--> from full-content renders — it is only meaningful
-  // for list/excerpt views where renderContentExcerpt() is used instead.
-  content = content.replace(MORE_COMMENT_RE, '');
+  const isMd = isMarkdownContent(text);
+  let content = stripMarkdownPrefix(text).replace(MORE_COMMENT_RE, '');
 
-  // Apply content:markdown filter — plugins can modify the raw markdown
-  const filteredContent = await applyFilter(ctx, 'content:markdown', content, {
-    capabilityRuntime: ctx.capabilityRuntime,
-  });
-  if (typeof filteredContent === 'string') content = filteredContent;
-
-  const html = marked.parse(normalizeReferenceDefinitions(content), { async: false }) as string;
-  let sanitized = sanitizeHtml(html, SANITIZE_OPTIONS);
+  let sanitized: string;
+  if (isMd) {
+    const filteredContent = await applyFilter(ctx, 'content:markdown', content, {
+      capabilityRuntime: ctx.capabilityRuntime,
+    });
+    if (typeof filteredContent === 'string') content = filteredContent;
+    sanitized = parseMarkdownToHtml(content);
+  } else {
+    sanitized = parsePlainHtmlToHtml(content);
+  }
 
   // Apply content:rendered filter — plugins can modify the rendered HTML
   const filteredRendered = await applyFilter(ctx, 'content:rendered', sanitized, {
@@ -256,10 +437,9 @@ export async function renderMarkdownFiltered(ctx: HookContext, text: string): Pr
 /**
  * Render content with <!--more--> support.
  *
- * The full markdown source is rendered first so that reference-style links,
- * footnotes, and other constructs that span the <!--more--> boundary are
- * resolved correctly.  Only after a complete render is the output split at
- * the <!--more--> marker to produce the excerpt.
+ * For Markdown content, the full source is rendered first so reference-style
+ * links and footnotes that span the <!--more--> boundary resolve before splitting.
+ * For non-Markdown content, text before <!--more--> is rendered via `autop()`.
  */
 export function renderContentExcerpt(
   text: string,
@@ -268,23 +448,22 @@ export function renderContentExcerpt(
 ): string {
   if (!text) return '';
 
+  const isMd = isMarkdownContent(text);
   const content = stripMarkdownPrefix(text);
 
   if (!content.includes('<!--more-->')) {
-    return renderMarkdown(text);
+    return renderContent(text).html;
   }
 
-  // Surround the marker with blank lines before substituting the placeholder.
-  // This guarantees that marked wraps the placeholder in its own <p> block
-  // regardless of whether the author placed <!--more--> inline or between
-  // paragraphs — enabling a clean split on the rendered output.
-  const withPlaceholder = normalizeReferenceDefinitions(content)
-    .replace(MORE_COMMENT_RE, '\n\n' + MORE_PLACEHOLDER + '\n\n');
-  const html = marked.parse(withPlaceholder, { async: false }) as string;
-  const sanitized = sanitizeHtml(html, SANITIZE_OPTIONS);
-
-  // Split on the rendered placeholder and keep only the excerpt (part before it).
-  const excerptHtml = sanitized.split(MORE_PLACEHOLDER_RE)[0];
+  let excerptHtml: string;
+  if (isMd) {
+    const withPlaceholder = content.replace(MORE_COMMENT_RE, '\n\n' + MORE_PLACEHOLDER + '\n\n');
+    const rendered = parseMarkdownToHtml(withPlaceholder);
+    excerptHtml = rendered.split(MORE_PLACEHOLDER_RE)[0];
+  } else {
+    const beforeMore = content.split('<!--more-->')[0];
+    excerptHtml = parsePlainHtmlToHtml(beforeMore);
+  }
   return `${excerptHtml}<p class="more"><a href="${escapeHtml(permalink)}" title="${escapeHtml(moreText)}">${escapeHtml(moreText)}</a></p>`;
 }
 

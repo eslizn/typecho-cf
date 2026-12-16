@@ -223,3 +223,34 @@ describe('uploadToR2()', () => {
     expect((put.mock.calls[0] as unknown as [string])[0]).toBe(result.path);
   });
 });
+
+describe('Typecho attachment type macros & MIME helpers', () => {
+  it('supports @doc@, @media@, legacy combined macros, and safe custom extensions while blocking dangerous ones', () => {
+    expect(isAllowedType(getMimeTypeFromExtension('deck.pptx')!, '@doc@')).toBe(true);
+    expect(isAllowedType(getMimeTypeFromExtension('clip.mp4')!, '@media@')).toBe(true);
+    expect(isAllowedType(getMimeTypeFromExtension('track.mp3')!, '@media@')).toBe(true);
+    expect(isAllowedType(getMimeTypeFromExtension('photo.tiff')!, '@image@')).toBe(true);
+    expect(isAllowedType(getMimeTypeFromExtension('archive.zip')!, '@image@file@')).toBe(true);
+    expect(isAllowedType(getMimeTypeFromExtension('clip.mp4')!, 'mp4, pdf')).toBe(true);
+    expect(isAllowedType(getMimeTypeFromExtension('doc.pdf')!, 'mp4, pdf')).toBe(true);
+    expect(isAllowedType('application/x-httpd-php', 'php, @doc@')).toBe(false);
+    expect(isAllowedType('text/html', 'html, @image@')).toBe(false);
+  });
+
+  it('detects image attachments and maps MIME classes including .mime-unknow fallback', async () => {
+    const { isImageAttachmentMeta, getMimeIconClass } = await import('@/lib/upload');
+    expect(isImageAttachmentMeta({ isImage: true, name: 'a.bin' })).toBe(true);
+    expect(isImageAttachmentMeta({ mime: 'image/webp', name: 'a.bin' })).toBe(true);
+    expect(isImageAttachmentMeta({ name: 'photo.png' })).toBe(true);
+    expect(isImageAttachmentMeta({ name: 'doc.pdf' })).toBe(false);
+
+    expect(getMimeIconClass({ name: 'photo.jpg' })).toBe('mime-image');
+    expect(getMimeIconClass({ name: 'clip.mp4' })).toBe('mime-video');
+    expect(getMimeIconClass({ name: 'song.mp3' })).toBe('mime-audio');
+    expect(getMimeIconClass({ name: 'deck.pptx' })).toBe('mime-office');
+    expect(getMimeIconClass({ name: 'report.pdf' })).toBe('mime-application');
+    expect(getMimeIconClass({ name: 'bundle.zip' })).toBe('mime-archive');
+    expect(getMimeIconClass({ name: 'notes.txt' })).toBe('mime-text');
+    expect(getMimeIconClass({ name: 'mystery.xyz' })).toBe('mime-unknow');
+  });
+});

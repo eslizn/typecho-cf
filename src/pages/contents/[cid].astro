@@ -2,12 +2,33 @@
 import { themeTemplates } from 'virtual:theme-templates';
 import { createContextAlongside } from '@/lib/context';
 import { prepareNotFoundData, preparePageData, preparePostData } from '@/lib/page-data';
-import { buildPermalink, getRedirectPathIfDifferent } from '@/lib/content';
+import { buildPermalink } from '@/lib/content';
 import { canViewContent } from '@/lib/content-visibility';
 import { parsePositiveInteger } from '@/lib/input';
-import { compilePermalinkPattern, decodePathnameForMatching, DEFAULT_PERMALINK_PATTERNS } from '@/lib/permalink-pattern';
+import { decodePathnameForMatching } from '@/lib/permalink-pattern';
 import { eq } from 'drizzle-orm';
 import { schema } from '@/db';
+
+function normalizeCanonicalPath(pathname: string): string {
+  return decodePathnameForMatching(pathname).replace(/\/+$/, '') || '/';
+}
+
+function buildCanonicalRedirectTarget(
+  sourcePath: string,
+  canonicalUrl: string,
+  origin: string,
+  search: string,
+): string | null {
+  try {
+    const target = new URL(canonicalUrl, origin);
+    if (normalizeCanonicalPath(sourcePath) === normalizeCanonicalPath(target.pathname)) {
+      return null;
+    }
+    return `${target.pathname}${search}`;
+  } catch {
+    return null;
+  }
+}
 
 const { cid } = Astro.params;
 const cidNum = parsePositiveInteger(cid);
@@ -20,14 +41,22 @@ const [ctx, contentRow] = await createContextAlongside(
   db => (cidNum ? db.query.contents.findFirst({ where: eq(schema.contents.cid, cidNum) }) : Promise.resolve(undefined)),
 );
 
-// If it's a page, the data layer will handle the redirect via contentRow.type check
-// But we still need to handle the page redirect at the route level
 const { options } = ctx;
 
 // Astro changes request.url to the internal content route during a rewrite.
 const publicUrl = new URL(Astro.request.url);
 if (Astro.locals._permalinkRewrite) publicUrl.pathname = Astro.originPathname;
+const commentPageFromPath = (Astro.locals as App.Locals & { _commentPage?: number })._commentPage;
+if (commentPageFromPath) {
+  publicUrl.pathname = publicUrl.pathname.replace(/\/comment-page-\d+\/?$/, '') || '/';
+  publicUrl.searchParams.set('commentPage', String(commentPageFromPath));
+}
+const sourcePath = Astro.locals._permalinkSourcePath ?? publicUrl.pathname;
 const suppliedPassword = publicUrl.searchParams.get('password');
+const singleRequestOptions = {
+  cookieHeader: Astro.request.headers.get('cookie'),
+  passwordError: publicUrl.searchParams.get('password_error') === '1',
+};
 let result;
 let Component;
 const activeTheme = options.theme || 'typecho-theme-minimal';
@@ -41,18 +70,12 @@ if (!contentRow) {
   result = await prepareNotFoundData(ctx, Astro.request.url);
   Component = templates.NotFound ?? defaultTemplates.NotFound!;
 } else if (contentRow.type === 'page' || contentRow.type === 'page_draft') {
-  // Published pages canonicalize to their configured page route unless the
-  // rewrite source URL already is that canonical form (which would loop).
+  // Published pages canonicalize to their exact configured permalink.
   // Enforce visibility BEFORE redirecting so unauthenticated callers cannot
   // enumerate private, waiting, draft, or scheduled page slugs via cid.
   const canViewPage = canViewContent(contentRow, { isLoggedIn: ctx.isLoggedIn, uid: ctx.user?.uid });
   const pagePattern = options.pagePattern as string | undefined;
-  const sourcePath = decodePathnameForMatching(Astro.locals._permalinkSourcePath ?? Astro.url.pathname);
-  const sourceIsCanonical = !!compilePermalinkPattern(
-    pagePattern ?? DEFAULT_PERMALINK_PATTERNS.page,
-    'page',
-  )?.test(sourcePath);
-  if (contentRow.type === 'page' && canViewPage && !sourceIsCanonical) {
+  if (contentRow.type === 'page' && canViewPage) {
     const pageUrl = buildPermalink(
       { cid: contentRow.cid, slug: contentRow.slug, type: contentRow.type, created: contentRow.created },
       ctx.urls.siteUrl,
@@ -60,27 +83,41 @@ if (!contentRow) {
       pagePattern,
       ctx.options.timezone,
     );
-    const redirectPath = getRedirectPathIfDifferent(Astro.request.url, pageUrl);
-    if (redirectPath) return Astro.redirect(redirectPath);
+    const redirectTarget = buildCanonicalRedirectTarget(sourcePath, pageUrl, publicUrl.origin, publicUrl.search);
+    if (redirectTarget) return Astro.redirect(redirectTarget, 301);
   }
 
-  result = await preparePageData(ctx, contentRow.slug || String(contentRow.cid), publicUrl.href, suppliedPassword, contentRow);
+  result = await preparePageData(ctx, contentRow.slug || String(contentRow.cid), publicUrl.href, suppliedPassword, contentRow, singleRequestOptions);
   if (result instanceof Response) {
     if (result.status !== 404) return result;
     Astro.response.status = 404;
     result = await prepareNotFoundData(ctx, Astro.request.url);
     Component = templates.NotFound ?? defaultTemplates.NotFound!;
   } else {
-    Component = templates.Page ?? defaultTemplates.Page!;
+    if (result.page.allowPing && ctx.urls.siteUrl) {
+      Astro.response.headers.set('X-Pingback', `${ctx.urls.siteUrl}/api/pingback`);
+    }
+    const tplName = contentRow.template?.trim();
+    const customPageComponent = tplName && templates.pageTemplates && Object.prototype.hasOwnProperty.call(templates.pageTemplates, tplName)
+      ? templates.pageTemplates[tplName]
+      : undefined;
+    Component = customPageComponent ?? templates.Page ?? defaultTemplates.Page!;
   }
 } else {
-  result = await preparePostData(ctx, cidNum, publicUrl.href, suppliedPassword, contentRow);
+  result = await preparePostData(ctx, cidNum, publicUrl.href, suppliedPassword, contentRow, singleRequestOptions);
   if (result instanceof Response) {
     if (result.status !== 404) return result;
     Astro.response.status = 404;
     result = await prepareNotFoundData(ctx, Astro.request.url);
     Component = templates.NotFound ?? defaultTemplates.NotFound!;
   } else {
+    if (contentRow.type === 'post') {
+      const redirectTarget = buildCanonicalRedirectTarget(sourcePath, result.post.permalink, publicUrl.origin, publicUrl.search);
+      if (redirectTarget) return Astro.redirect(redirectTarget, 301);
+    }
+    if (result.post.allowPing && ctx.urls.siteUrl) {
+      Astro.response.headers.set('X-Pingback', `${ctx.urls.siteUrl}/api/pingback`);
+    }
     Component = templates.Post ?? defaultTemplates.Post!;
   }
 }

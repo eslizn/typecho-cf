@@ -19,21 +19,64 @@
     var $el = $(el);
     var $hidden = $el.find('input[type=hidden]');
     var apiUrl = $el.data('tags-api') || '/api/admin/tags-suggest';
+    var placeholder = $el.attr('data-placeholder') || '输入标签…';
     var tags = [];
     var suggestTimer;
+    var activeSuggestIndex = -1;
+
+    function splitTags(value) {
+      return String(value || '')
+        .split(/[,，]/)
+        .map(function (t) { return t.trim(); })
+        .filter(Boolean);
+    }
+
+    function addTag(value) {
+      var added = false;
+      splitTags(value).forEach(function (tag) {
+        if (tags.indexOf(tag) === -1) {
+          tags.push(tag);
+          added = true;
+        }
+      });
+      if (added) {
+        renderPills();
+        updateHidden();
+        $hidden.trigger('change');
+      }
+      return added;
+    }
 
     // Parse initial value
     var raw = ($hidden.val() || '').trim();
-    if (raw) tags = raw.split(',').map(function (t) { return t.trim(); }).filter(Boolean);
+    if (raw) tags = splitTags(raw);
 
     // Build DOM
     $el.addClass('tag-input-area');
     var $pills = $('<span class="tag-pills"></span>').appendTo($el);
-    var $input = $('<input type="text" class="tag-input text" placeholder="输入标签…" autocomplete="off">').appendTo($el);
+    var $input = $('<input type="text" class="tag-input text" autocomplete="off">')
+      .attr('placeholder', placeholder)
+      .appendTo($el);
     var $suggest = $('<div class="tag-suggestions"></div>').appendTo($el);
 
     function updateHidden() {
       $hidden.val(tags.join(','));
+    }
+
+    function hideSuggestions() {
+      activeSuggestIndex = -1;
+      $suggest.hide();
+    }
+
+    function highlightSuggestion(index) {
+      var $items = $suggest.find('.tag-suggest-item');
+      $items.removeClass('active');
+      if (index >= 0 && index < $items.length) {
+        activeSuggestIndex = index;
+        $items.eq(index).addClass('active');
+      } else {
+        activeSuggestIndex = -1;
+      }
     }
 
     function renderPills() {
@@ -46,6 +89,7 @@
               tags.splice(i, 1);
               renderPills();
               updateHidden();
+              $hidden.trigger('change');
             }))
         );
       });
@@ -53,19 +97,19 @@
 
     function showSuggestions(matches) {
       $suggest.empty();
-      if (!matches || !matches.length) { $suggest.hide(); return; }
+      activeSuggestIndex = -1;
+      if (!matches || !matches.length) { hideSuggestions(); return; }
       var toAdd = matches.filter(function (m) { return tags.indexOf(m) === -1; });
-      if (!toAdd.length) { $suggest.hide(); return; }
-      toAdd.forEach(function (m) {
+      if (!toAdd.length) { hideSuggestions(); return; }
+      toAdd.forEach(function (m, idx) {
         $('<div class="tag-suggest-item">')
           .text(m)
           .on('mousedown', function (e) { e.preventDefault(); }) // prevent blur
+          .on('mouseenter', function () { highlightSuggestion(idx); })
           .on('click', function () {
-            tags.push(m);
-            renderPills();
-            updateHidden();
+            addTag(m);
             $input.val('');
-            $suggest.hide();
+            hideSuggestions();
           })
           .appendTo($suggest);
       });
@@ -79,48 +123,61 @@
     }
 
     $input.on('input', function () {
-      var q = $input.val().trim();
+      var val = $input.val();
+      if (/[,，]/.test(val)) {
+        addTag(val);
+        $input.val('');
+        hideSuggestions();
+        return;
+      }
+      var q = val.trim();
       clearTimeout(suggestTimer);
-      if (q.length < 1) { $suggest.hide(); return; }
+      if (q.length < 1) { hideSuggestions(); return; }
       suggestTimer = setTimeout(function () { fetchSuggestions(q); }, 300);
     });
 
     $input.on('keydown', function (e) {
-      if (e.key === 'Enter' || e.key === ',') {
+      var $items = $suggest.is(':visible') ? $suggest.find('.tag-suggest-item') : $();
+      if (e.key === 'ArrowDown' && $items.length) {
         e.preventDefault();
-        var v = $input.val().replace(/,/g, '').trim();
-        if (v && tags.indexOf(v) === -1) {
-          tags.push(v);
-          renderPills();
-          updateHidden();
+        highlightSuggestion((activeSuggestIndex + 1) % $items.length);
+        return;
+      }
+      if (e.key === 'ArrowUp' && $items.length) {
+        e.preventDefault();
+        highlightSuggestion(activeSuggestIndex <= 0 ? $items.length - 1 : activeSuggestIndex - 1);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ',' || e.key === '，') {
+        e.preventDefault();
+        if (e.key === 'Enter' && activeSuggestIndex >= 0 && $items.length) {
+          addTag($items.eq(activeSuggestIndex).text());
+        } else {
+          addTag($input.val());
         }
         $input.val('');
-        $suggest.hide();
+        hideSuggestions();
       }
       if (e.key === 'Backspace' && !$input.val() && tags.length) {
         tags.pop();
         renderPills();
         updateHidden();
+        $hidden.trigger('change');
       }
-      if (e.key === 'Escape') { $suggest.hide(); }
+      if (e.key === 'Escape') { hideSuggestions(); }
     });
 
     $input.on('blur', function () {
       // Delay hiding suggestions so clicks register
-      setTimeout(function () { $suggest.hide(); }, 150);
+      setTimeout(hideSuggestions, 150);
       // Flush any trailing text as a tag on blur
-      var v = $input.val().replace(/,/g, '').trim();
-      if (v && tags.indexOf(v) === -1) {
-        tags.push(v);
-        renderPills();
-        updateHidden();
-      }
+      addTag($input.val());
       $input.val('');
     });
 
     // Hide suggestions when clicking outside
     $(document).on('click.tagInput', function (e) {
-      if (!$.contains($el[0], e.target)) { $suggest.hide(); }
+      if (!$.contains($el[0], e.target)) { hideSuggestions(); }
     });
 
     // Init

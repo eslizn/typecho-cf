@@ -24,12 +24,41 @@ export function publishedPostCondition(now = nowSeconds()) {
   );
 }
 
+/**
+ * List visibility for archive queries: anonymous visitors see published posts,
+ * while a logged-in author also sees their own `private` posts.
+ */
+export function visiblePostCondition(viewerUid?: number | null, now = nowSeconds()) {
+  if (viewerUid && viewerUid > 0) {
+    return and(
+      eq(schema.contents.type, 'post'),
+      lte(schema.contents.created, now),
+      or(
+        eq(schema.contents.status, 'publish'),
+        and(eq(schema.contents.status, 'private'), eq(schema.contents.authorId, viewerUid)),
+      ),
+    );
+  }
+  return publishedPostCondition(now);
+}
+
 /** Content eligible for a public subscription. */
 export function publicFeedCondition() {
   return and(
     eq(schema.contents.allowFeed, '1'),
     or(isNull(schema.contents.password), eq(schema.contents.password, '')),
   );
+}
+
+export function isCommentAutoClosed(
+  created: number | null | undefined,
+  options: { commentsAutoClose?: number | string | null; commentsPostTimeout?: number | string | null },
+  now = nowSeconds(),
+): boolean {
+  const autoClose = Number(options.commentsAutoClose || 0);
+  const timeout = Number(options.commentsPostTimeout || 0);
+  if (!autoClose || !timeout || !created) return false;
+  return (now - created) > timeout;
 }
 
 /** Public detail visibility, with author-only access for drafts/private/future content. */

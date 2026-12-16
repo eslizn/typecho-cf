@@ -31,7 +31,7 @@ afterEach(async () => {
 
 describe('deleteAttachments()', () => {
   it('classifies targets, deduplicates IDs, invokes hooks, and deletes rows set-wise', async () => {
-    const actor = await seedAdmin(db, { secret: 'secret', authCode: 'code', group: 'editor' });
+    const actor = await seedAdmin(db, { secret: 'secret', authCode: 'code', group: 'contributor' });
     const owned = await attachment(actor.uid, 'owned', JSON.stringify({ path: 'usr/uploads/owned.jpg' }));
     const malformed = await attachment(actor.uid, 'malformed', '{bad-json');
     const forbidden = await attachment(99, 'forbidden', JSON.stringify({ path: 'usr/uploads/forbidden.jpg' }));
@@ -63,6 +63,25 @@ describe('deleteAttachments()', () => {
     expect(hook).toHaveBeenCalledTimes(2);
     expect(await db.query.contents.findFirst({ where: (t, { eq }) => eq(t.cid, owned.cid) })).toBeUndefined();
     expect(await db.query.contents.findFirst({ where: (t, { eq }) => eq(t.cid, forbidden.cid) })).toBeTruthy();
+  });
+
+  it('allows editors to delete attachments owned by other users', async () => {
+    const editor = await seedAdmin(db, { secret: 'secret', authCode: 'code', group: 'editor' });
+    const foreign = await attachment(99, 'foreign-editor', JSON.stringify({ path: 'usr/uploads/foreign.jpg' }));
+    const bucket = { delete: vi.fn().mockResolvedValue(undefined) };
+
+    const result = await deleteAttachments({
+      db: db as any,
+      bucket: bucket as any,
+      pluginCtx: { activatedPlugins: new Set() },
+      actor: { uid: editor.uid, group: editor.group, user: editor },
+      request: new Request('https://example.com/api/admin/media-batch', { method: 'POST' }),
+      options: { siteUrl: 'https://example.com' } as any,
+    }, [foreign.cid]);
+
+    expect(result.deleted).toEqual([foreign.cid]);
+    expect(result.forbidden).toEqual([]);
+    expect(bucket.delete).toHaveBeenCalledWith('usr/uploads/foreign.jpg');
   });
 
   it('reports R2 failures but still removes the database row', async () => {

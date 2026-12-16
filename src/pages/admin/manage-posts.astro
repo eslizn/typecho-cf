@@ -1,13 +1,14 @@
 ---
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requirePermission } from '@/lib/context';
-import { hasPermission } from '@/lib/auth';
+import { hasPermission, shouldUseSecureCookie } from '@/lib/auth';
 import { eq, and, desc, getTableColumns, sql } from 'drizzle-orm';
 import { schema } from '@/db';
 import { formatDate, buildPermalink } from '@/lib/content';
+import { flattenCategoryTree } from '@/lib/category-tree';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 import { applyFilterSafely } from '@/lib/plugin';
-import { parsePageNumber, parsePositiveInteger, withQueryParams } from '@/lib/input';
+import { escapeLikePattern, parsePageNumber, parsePositiveInteger, withQueryParams } from '@/lib/input';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 // Posts management exposes other authors' content — contributor and
@@ -19,6 +20,30 @@ if (authCheck) return authCheck;
 const { db, options, urls, user, csrfToken } = ctx;
 const isEditor = hasPermission(user!.group || 'visitor', 'editor');
 
+const readScopeCookie = (name: string): string | null => {
+  const header = Astro.request.headers.get('cookie') || '';
+  for (const part of header.split(';')) {
+    const [k, ...rest] = part.trim().split('=');
+    if (k === name) return rest.join('=');
+  }
+  return null;
+};
+
+let showAllPosts = isEditor;
+if (isEditor) {
+  const scopeParam = Astro.url.searchParams.get('__typecho_all_posts');
+  if (scopeParam === 'on' || scopeParam === 'off') {
+    showAllPosts = scopeParam === 'on';
+    const secure = shouldUseSecureCookie(Astro.request) ? '; Secure' : '';
+    Astro.response.headers.append(
+      'Set-Cookie',
+      `__typecho_all_posts=${scopeParam}; Path=/admin; HttpOnly; SameSite=Lax; Max-Age=2592000${secure}`,
+    );
+  } else {
+    showAllPosts = readScopeCookie('__typecho_all_posts') !== 'off';
+  }
+}
+
 const page = parsePageNumber(Astro.url.searchParams.get('page'));
 const status = Astro.url.searchParams.get('status') || '';
 const keywords = (Astro.url.searchParams.get('keywords') || '').trim().slice(0, 50);
@@ -27,16 +52,19 @@ const tag = (Astro.url.searchParams.get('tag') || '').trim().slice(0, 200);
 const requestedUid = parsePositiveInteger(Astro.url.searchParams.get('uid'));
 const pageSize = 20;
 
+const authorScope = !isEditor
+  ? [eq(schema.contents.authorId, user!.uid)]
+  : requestedUid
+    ? [eq(schema.contents.authorId, requestedUid)]
+    : !showAllPosts
+      ? [eq(schema.contents.authorId, user!.uid)]
+      : [];
+
 // Build where conditions
 const conditions: any[] = [
   sql`${schema.contents.type} IN ('post', 'post_draft')`,
+  ...authorScope,
 ];
-
-if (!isEditor) {
-  conditions.push(eq(schema.contents.authorId, user!.uid));
-} else if (requestedUid) {
-  conditions.push(eq(schema.contents.authorId, requestedUid));
-}
 
 if (status === 'draft') {
   conditions.push(eq(schema.contents.type, 'post_draft'));
@@ -49,7 +77,7 @@ if (status === 'draft') {
 }
 
 if (keywords) {
-  conditions.push(sql`${schema.contents.title} LIKE ${'%' + keywords + '%'}`);
+  conditions.push(sql`${schema.contents.title} LIKE ${'%' + escapeLikePattern(keywords) + '%'} ESCAPE '\\'`);
 }
 
 // Category filter via relationship join
@@ -87,12 +115,13 @@ const [countResult, posts, allCategories, draftCount, waitingCount] = await db.b
     .offset((page - 1) * pageSize),
   db.select().from(schema.metas)
     .where(eq(schema.metas.type, 'category'))
-    .orderBy(schema.metas.order),
+    .orderBy(schema.metas.order, schema.metas.mid),
   db.select({ count: sql<number>`count(*)` }).from(schema.contents)
-    .where(and(eq(schema.contents.type, 'post_draft'), ...(!isEditor ? [eq(schema.contents.authorId, user!.uid)] : []))),
+    .where(and(eq(schema.contents.type, 'post_draft'), ...authorScope)),
   db.select({ count: sql<number>`count(*)` }).from(schema.contents)
-    .where(and(eq(schema.contents.type, 'post'), eq(schema.contents.status, 'waiting'), ...(!isEditor ? [eq(schema.contents.authorId, user!.uid)] : []))),
+    .where(and(sql`${schema.contents.type} IN ('post', 'post_draft')`, eq(schema.contents.status, 'waiting'), ...authorScope)),
 ]);
+const flatCategories = flattenCategoryTree(allCategories);
 const totalPosts = Number(countResult?.[0]?.count ?? 0);
 const totalPages = Math.max(1, Math.ceil(totalPosts / pageSize));
 
@@ -100,21 +129,36 @@ const authorIds = [...new Set(posts.map(p => p.authorId).filter(Boolean))];
 const postIds = posts.map(p => p.cid);
 let authors: Array<typeof schema.users.$inferSelect> = [];
 let catData: Array<{ cid: number; name: string | null; mid: number }> = [];
+let revisionRows: Array<{ parent: number | null; modified: number | null; created: number | null }> = [];
 if (postIds.length > 0) {
   const safeAuthorIds = authorIds.length > 0 ? authorIds : [-1];
-  [authors, catData] = await db.batch([
+  const postIdList = sql.join(postIds.map(id => sql`${id}`), sql`, `);
+  [authors, catData, revisionRows] = await db.batch([
     db.select().from(schema.users)
       .where(sql`${schema.users.uid} IN (${sql.join(safeAuthorIds.map(id => sql`${id}`), sql`, `)})`),
     db.select({ cid: schema.relationships.cid, name: schema.metas.name, mid: schema.metas.mid })
       .from(schema.relationships)
       .innerJoin(schema.metas, eq(schema.relationships.mid, schema.metas.mid))
       .where(and(
-        sql`${schema.relationships.cid} IN (${sql.join(postIds.map(id => sql`${id}`), sql`, `)})`,
+        sql`${schema.relationships.cid} IN (${postIdList})`,
         eq(schema.metas.type, 'category')
+      )),
+    db.select({ parent: schema.contents.parent, modified: schema.contents.modified, created: schema.contents.created })
+      .from(schema.contents)
+      .where(and(
+        eq(schema.contents.type, 'revision'),
+        sql`${schema.contents.parent} IN (${postIdList})`,
       )),
   ]);
 }
 const authorMap = new Map(authors.map(a => [a.uid, a]));
+const revisionModifiedMap = new Map<number, number>();
+for (const rev of revisionRows) {
+  if (!rev.parent) continue;
+  const ts = rev.modified || rev.created || 0;
+  const prev = revisionModifiedMap.get(rev.parent) ?? 0;
+  if (ts >= prev) revisionModifiedMap.set(rev.parent, ts);
+}
 
 // Categories for posts
 const postCats = new Map<number, { name: string; mid: number }[]>();
@@ -133,17 +177,27 @@ const titleActionHtml = new Map<number, string>(
 <Admin title={ctx.i18n.t('admin.page.managePosts', {}, 'Manage posts')} options={options} urls={urls} user={user} activeMenu="manage-posts" pluginCtx={ctx}>
   <div class="col-mb-12 typecho-list">
     <div class="clearfix">
+      {isEditor && (
+        <ul class="typecho-option-tabs right">
+          <li class:list={[{ current: showAllPosts && !requestedUid }]}>
+            <a href={withQueryParams('/admin/manage-posts', { status, __typecho_all_posts: 'on' })}>{ctx.i18n.t('admin.scope.all', {}, 'All')}</a>
+          </li>
+          <li class:list={[{ current: !showAllPosts && !requestedUid }]}>
+            <a href={withQueryParams('/admin/manage-posts', { status, __typecho_all_posts: 'off' })}>{ctx.i18n.t('admin.scope.mine', {}, 'Mine')}</a>
+          </li>
+        </ul>
+      )}
       <ul class="typecho-option-tabs">
         <li class:list={[{ current: !status }]}>
-          <a href="/admin/manage-posts">{ctx.i18n.t('admin.status.available', {}, 'Available')}</a>
+          <a href={withQueryParams('/admin/manage-posts', { uid: isEditor ? requestedUid : null })}>{ctx.i18n.t('admin.status.available', {}, 'Available')}</a>
         </li>
         <li class:list={[{ current: status === 'waiting' }]}>
-          <a href="/admin/manage-posts?status=waiting">{ctx.i18n.t('admin.option.waiting', {}, 'Pending review')}
+          <a href={withQueryParams('/admin/manage-posts', { status: 'waiting', uid: isEditor ? requestedUid : null })}>{ctx.i18n.t('admin.option.waiting', {}, 'Pending review')}
             {(waitingCount[0]?.count || 0) > 0 && <span class="balloon">{waitingCount[0]?.count}</span>}
           </a>
         </li>
         <li class:list={[{ current: status === 'draft' }]}>
-          <a href="/admin/manage-posts?status=draft">{ctx.i18n.t('admin.option.draft', {}, 'Draft')}
+          <a href={withQueryParams('/admin/manage-posts', { status: 'draft', uid: isEditor ? requestedUid : null })}>{ctx.i18n.t('admin.option.draft', {}, 'Draft')}
             {(draftCount[0]?.count || 0) > 0 && <span class="balloon">{draftCount[0]?.count}</span>}
           </a>
         </li>
@@ -170,12 +224,12 @@ const titleActionHtml = new Map<number, string>(
           </div>
         </div>
         <div class="search" role="search">
-          {(keywords || category || tag) && <a href={withQueryParams('/admin/manage-posts', { status, uid: requestedUid })}>&laquo; {ctx.i18n.t('admin.action.clearFilter', {}, 'Clear filter')}</a>}
+          {(keywords || category || tag || (isEditor && requestedUid)) && <a href={withQueryParams('/admin/manage-posts', { status })}>&laquo; {ctx.i18n.t('admin.action.clearFilter', {}, 'Clear filter')}</a>}
           <input type="text" class="text-s" placeholder={ctx.i18n.t('admin.search.placeholder', {}, 'Enter keywords')} value={keywords} name="keywords" />
           <select name="category">
             <option value="">{ctx.i18n.t('admin.option.allCategories', {}, 'All categories')}</option>
-            {allCategories.map(cat => (
-              <option value={String(cat.mid)} selected={category === String(cat.mid)}>{cat.name}</option>
+            {flatCategories.map(({ item: cat, depth }) => (
+              <option value={String(cat.mid)} selected={category === String(cat.mid)}>{`${'— '.repeat(depth)}${cat.name}`}</option>
             ))}
           </select>
           <button type="submit" class="btn btn-s">{ctx.i18n.t('admin.action.filter', {}, 'Filter')}</button>
@@ -218,6 +272,8 @@ const titleActionHtml = new Map<number, string>(
                 const author = authorMap.get(post.authorId || 0);
                 const cats = postCats.get(post.cid) || [];
                 const isDraft = post.type === 'post_draft';
+                const revisionModified = !isDraft ? revisionModifiedMap.get(post.cid) : undefined;
+                const authorLabel = author?.screenName || author?.name || ctx.i18n.t('admin.status.unknown', {}, 'Unknown');
                 return (
                   <tr>
                     <td class="typecho-select-cell"><input type="checkbox" value={String(post.cid)} name="cid[]" /></td>
@@ -228,7 +284,11 @@ const titleActionHtml = new Map<number, string>(
                     </td>
                     <td>
                       <a href={`/admin/write-post?cid=${post.cid}`}>{post.title || ctx.i18n.t('core.content.untitled', {}, 'Untitled')}</a>
-                      {isDraft && <em class="status">{ctx.i18n.t('admin.option.draft', {}, 'Draft')}</em>}
+                      {isDraft ? (
+                        <em class="status">{ctx.i18n.t('admin.option.draft', {}, 'Draft')}</em>
+                      ) : revisionModified !== undefined && (
+                        <em class="status">{ctx.i18n.t('admin.status.hasRevision', {}, 'Has revision')}</em>
+                      )}
                       {post.status === 'hidden' && <em class="status">{ctx.i18n.t('admin.option.hidden', {}, 'Hidden')}</em>}
                       {post.status === 'waiting' && <em class="status">{ctx.i18n.t('admin.option.waiting', {}, 'Pending review')}</em>}
                       {post.status === 'private' && <em class="status">{ctx.i18n.t('admin.option.private', {}, 'Private')}</em>}
@@ -240,14 +300,26 @@ const titleActionHtml = new Map<number, string>(
                       )}
                       {titleActionHtml.get(post.cid) && <Fragment set:html={titleActionHtml.get(post.cid)} />}
                     </td>
-                    <td class="kit-hidden-mb">{author?.screenName || author?.name || ctx.i18n.t('admin.status.unknown', {}, 'Unknown')}</td>
+                    <td class="kit-hidden-mb">
+                      {isEditor && author?.uid ? (
+                        <a href={withQueryParams('/admin/manage-posts', { status, uid: author.uid })}>{authorLabel}</a>
+                      ) : authorLabel}
+                    </td>
                     <td class="kit-hidden-mb">
                       {cats.map((cat, i) => (
-                        <>{i > 0 && ', '}<a href={`/admin/manage-posts?category=${cat.mid}`}>{cat.name}</a></>
+                        <>{i > 0 && ', '}<a href={withQueryParams('/admin/manage-posts', { category: cat.mid, status, uid: isEditor ? requestedUid : null })}>{cat.name}</a></>
                       ))}
                       {cats.length === 0 && ctx.i18n.t('admin.status.uncategorized', {}, 'Uncategorized')}
                     </td>
-                    <td>{formatDate(post.created || 0, 'Y-m-d', options.timezone, ctx.i18n.locale)}</td>
+                    <td>
+                      {isDraft || revisionModified !== undefined ? (
+                        <span class="description">
+                          {ctx.i18n.t('admin.notice.savedAt', {
+                            time: formatDate(revisionModified ?? post.modified ?? post.created ?? 0, 'Y-m-d H:i', options.timezone, ctx.i18n.locale),
+                          }, 'Saved at {time}')}
+                        </span>
+                      ) : formatDate(post.created || 0, 'Y-m-d', options.timezone, ctx.i18n.locale)}
+                    </td>
                   </tr>
                 );
               })

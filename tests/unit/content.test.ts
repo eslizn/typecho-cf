@@ -318,4 +318,13 @@ describe('date formatter construction', () => {
     expect(second).toBe(first);
     expect(count()).toBe(afterFirst);
   });
+
+  it('supports extended PHP date format tokens (h, g, G, a, A, y, D, l, U, O, P)', () => {
+    // 2026-03-15T12:30:45Z is Sunday; in Asia/Shanghai (+08:00) it is 20:30:45 (8:30 pm)
+    expect(formatDate(ts, 'y-m-d g:i a h A G', 'Asia/Shanghai', 'en')).toBe('26-03-15 8:30 pm 08 PM 20');
+    expect(formatDate(ts, 'D, l', 'Asia/Shanghai', 'en')).toBe('Sun, Sunday');
+    expect(formatDate(ts, 'U', 'Asia/Shanghai', 'en')).toBe(String(ts));
+    expect(formatDate(ts, 'O P', 'Asia/Shanghai', 'en')).toBe('+0800 +08:00');
+    expect(formatDate(ts, 'O P', 'UTC', 'en')).toBe('+0000 +00:00');
+  });
 });

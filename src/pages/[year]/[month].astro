@@ -11,10 +11,11 @@ const result = MONTH_ARCHIVE_PATH.test(Astro.url.pathname)
   ? await prepareMonthData(ctx, Number(Astro.params.year), Number(Astro.params.month), Astro.request.url, Astro.locals, Astro.url)
   : new Response(null, { status: 404 });
 
-if (result instanceof Response) Astro.response.status = result.status;
-const Component = result instanceof Response
+const isNotFound = result instanceof Response || result.outOfRange;
+if (isNotFound) Astro.response.status = result instanceof Response ? result.status : 404;
+const Component = isNotFound
   ? templates.NotFound ?? defaults.NotFound!
   : templates.Archive ?? defaults.Archive!;
-const data = result instanceof Response ? await prepareNotFoundData(ctx, Astro.request.url) : result;
+const data = isNotFound ? await prepareNotFoundData(ctx, Astro.request.url) : result;
 ---
 <Component {...data} />

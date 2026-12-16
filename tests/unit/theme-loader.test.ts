@@ -172,4 +172,47 @@ describe('theme loader local file dependencies', () => {
     expect(code).toContain(`import Theme_0_2026_theme_demo_Index from "/src/themes/${themeName}/components/Index.astro";`);
     expect(code).toContain(`"${themeName}": { Index: Theme_0_2026_theme_demo_Index }`);
   });
+
+  it('discovers custom page templates under components/pages/*.astro and exposes them on manifest and virtual module', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'typecho-theme-loader-'));
+    temporaryRoots.push(root);
+
+    const themeName = 'typecho-theme-custom-pages';
+    const dir = join(root, 'src', 'themes', themeName);
+    mkdirSync(join(dir, 'components', 'pages'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      name: themeName,
+      keywords: ['typecho', 'theme'],
+    }));
+    writeFileSync(join(dir, 'theme.json'), JSON.stringify({
+      id: themeName,
+      name: 'Custom Pages Theme',
+    }));
+    writeFileSync(join(dir, 'style.css'), 'body {}');
+    writeFileSync(join(dir, 'components', 'Page.astro'), '<div>default page</div>');
+    writeFileSync(join(dir, 'components', 'pages', 'archives.astro'), '<div>archives page</div>');
+    writeFileSync(join(dir, 'components', 'pages', 'links.astro'), '<div>links page</div>');
+    writeFileSync(join(root, 'package.json'), JSON.stringify({
+      dependencies: { [themeName]: `file:src/themes/${themeName}` },
+    }));
+
+    const [theme] = discoverThemes(root);
+    expect(theme.manifest.pageTemplates).toEqual(['archives', 'links']);
+
+    const hook = themeLoaderIntegration().hooks['astro:config:setup']!;
+    let vitePlugin: { load: (id: string) => string | undefined } | undefined;
+    const updateConfig = vi.fn((cfg: any) => {
+      vitePlugin = cfg.vite.plugins[0];
+    });
+    await hook({
+      command: 'sync',
+      config: { root: pathToFileURL(root) },
+      updateConfig,
+    } as unknown as HookParameters<'astro:config:setup'>);
+
+    const code = vitePlugin!.load('\0virtual:theme-templates')!;
+    expect(code).toContain(`components/pages/archives.astro`);
+    expect(code).toContain(`components/pages/links.astro`);
+    expect(code).toContain(`pageTemplates: { "archives":`);
+  });
 });

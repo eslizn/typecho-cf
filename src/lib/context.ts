@@ -3,13 +3,13 @@
  * Equivalent to Typecho's Widget\Init bootstrap
  */
 
-import { getDb, type Database } from '@/db';
+import { eq } from 'drizzle-orm';
+import { getDb, schema, type Database } from '@/db';
 import { loadOptions, type SiteOptions, computeUrls } from '@/lib/options';
 import { getAuthCookies, validateAuthToken, hasPermission, generateSecurityToken } from '@/lib/auth';
 import { setActivatedPlugins, parseActivatedPlugins, doHook, type HookContext } from '@/lib/plugin';
 import { getThemePreviewId, THEME_PREVIEW_OPTION } from '@/lib/theme-preview';
 import { markRequestAuthenticated } from '@/lib/request-bootstrap';
-import type { schema } from '@/db';
 import { env } from 'cloudflare:workers';
 import { createRequestI18n, type RequestI18nRuntime } from '@/lib/i18n-runtime';
 import type { I18n, ResolvedLocale } from '@/lib/i18n';
@@ -30,6 +30,7 @@ export interface RequestContext extends HookContext {
   i18n: I18n;
   resolvedLocale: ResolvedLocale;
   autoLocale: boolean;
+  requestPath?: string;
 }
 
 export interface RequestCoreContext {
@@ -139,6 +140,13 @@ async function buildContext(locals: InternalLocals, request: Request): Promise<R
       autoLocale: core.autoLocale,
     }
     : createRequestI18n(options.lang, request, []);
+  let requestPath: string | undefined;
+  try {
+    const parsedUrl = new URL(request.url);
+    requestPath = `${parsedUrl.pathname}${parsedUrl.search}`;
+  } catch {
+    requestPath = undefined;
+  }
   const ctx: RequestContext = {
     db,
     options,
@@ -155,6 +163,7 @@ async function buildContext(locals: InternalLocals, request: Request): Promise<R
     i18n: runtime.i18n,
     resolvedLocale: runtime.resolvedLocale,
     autoLocale: runtime.autoLocale,
+    requestPath,
   };
 
   if (!core) {
@@ -178,11 +187,25 @@ async function buildContext(locals: InternalLocals, request: Request): Promise<R
   const { token } = getAuthCookies(cookieHeader);
 
   if (token && options.secret) {
-    const result = await validateAuthToken(token, options.secret, getDb(env.DB, 'first-primary'));
+    const primaryDb = getDb(env.DB, 'first-primary');
+    const result = await validateAuthToken(token, options.secret, primaryDb);
     if (result) {
       ctx.user = result.user;
       ctx.isLoggedIn = true;
       markRequestAuthenticated(request);
+      if (requestPath && (requestPath === '/admin' || requestPath.startsWith('/admin/') || requestPath.startsWith('/api/admin/'))) {
+        const now = Math.floor(Date.now() / 1000);
+        if (now - (result.user.activated ?? 0) >= 300) {
+          try {
+            await primaryDb.update(schema.users)
+              .set({ activated: now })
+              .where(eq(schema.users.uid, result.user.uid));
+            ctx.user = { ...result.user, activated: now };
+          } catch {
+            // Best-effort heartbeat; never fail a request if the DB is read-only or mocked.
+          }
+        }
+      }
     }
   }
 
@@ -205,12 +228,28 @@ async function buildContext(locals: InternalLocals, request: Request): Promise<R
   return ctx;
 }
 
+function buildLoginRedirectTarget(ctx: RequestContext, explicitRedirectUrl?: string): string {
+  if (explicitRedirectUrl) return explicitRedirectUrl;
+  const reqPath = ctx.requestPath;
+  if (
+    reqPath
+    && reqPath.startsWith('/admin/')
+    && reqPath !== '/admin/'
+    && !reqPath.startsWith('/admin/login')
+    && !reqPath.startsWith('/admin/register')
+    && !reqPath.startsWith('/admin/reset-password')
+  ) {
+    return `/admin/login?${new URLSearchParams({ redirect: reqPath }).toString()}`;
+  }
+  return '/admin/login';
+}
+
 /**
  * Require authentication - redirects to login if not authenticated
  */
 export function requireAuth(ctx: RequestContext, redirectUrl?: string): Response | null {
   if (!ctx.isLoggedIn) {
-    const target = redirectUrl || '/admin/login';
+    const target = buildLoginRedirectTarget(ctx, redirectUrl);
     return new Response(null, {
       status: 302,
       headers: { Location: target },
@@ -226,7 +265,7 @@ export function requirePermission(ctx: RequestContext, group: string, strict = f
   if (!ctx.isLoggedIn || !ctx.user) {
     return new Response(null, {
       status: 302,
-      headers: { Location: '/admin/login' },
+      headers: { Location: buildLoginRedirectTarget(ctx) },
     });
   }
 

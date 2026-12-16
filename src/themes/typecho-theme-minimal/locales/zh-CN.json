@@ -49,5 +49,15 @@
   "theme.notFound.description": "你想查看的页面已被转移或删除了, 要不要搜索看看:",
   "theme.footer.poweredBy": "由",
   "theme.footer.poweredBySuffix": " 驱动",
-  "theme.password.protected": "密码保护"
+  "theme.password.protected": "密码保护",
+  "theme.content.passwordError": "密码错误，请重试。",
+  "theme.comments.awaitingModeration": "您的评论正等待审核。",
+  "theme.typecho-theme-minimal.config.logoUrl.label": "站点 LOGO 地址",
+  "theme.typecho-theme-minimal.config.logoUrl.description": "在这里填入一个图片 URL 地址，以在网站标题前加上一个 LOGO。",
+  "theme.typecho-theme-minimal.config.sidebarBlock.label": "侧边栏显示",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowRecentPosts": "显示最新文章",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowRecentComments": "显示最近回复",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowCategory": "显示分类",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowArchive": "显示归档",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowOther": "显示其它杂项"
 }

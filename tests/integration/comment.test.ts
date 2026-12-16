@@ -177,7 +177,7 @@ describe('POST /api/comment', () => {
     });
     const res = await POST({ request: req, locals: {} } as any);
     expect(res.status).toBe(302);
-    expect(res.headers.get('location')).toContain('#comments');
+    expect(res.headers.get('location')).toMatch(/#comment-\d+$/);
   });
   it('redirects to the configured permalink pattern, not the hard-coded /archives/', async () => {
     await seedOptions(testDb, { permalinkPattern: '/post/{slug}/' });
@@ -190,7 +190,7 @@ describe('POST /api/comment', () => {
     });
     const res = await POST({ request: req, locals: {} } as any);
     expect(res.status).toBe(302);
-    expect(res.headers.get('location')).toContain(`/post/${content.slug}/#comments`);
+    expect(res.headers.get('location')).toMatch(new RegExp(`/post/${content.slug}/#comment-\\d+$`));
   });
 
   it('uses the post category in its permalink when there is no referer', async () => {
@@ -203,7 +203,7 @@ describe('POST /api/comment', () => {
     });
     const response = await POST({ request, locals: {} } as any);
     expect(response.status).toBe(302);
-    expect(response.headers.get('location')).toBe(`/news/${content.slug}.html#comments`);
+    expect(response.headers.get('location')).toMatch(new RegExp(`^/news/${content.slug}\\.html#comment-\\d+$`));
   });
 
 
@@ -550,7 +550,7 @@ describe('POST /api/comment', () => {
     expect(res.status).toBe(302);
     const location = res.headers.get('location') || '';
     expect(location).toContain('/archives/1/');
-    expect(location).toContain('#comments');
+    expect(location).toMatch(/#comment-\d+$/);
   });
 
   // NEW: Per-article rate limiting test

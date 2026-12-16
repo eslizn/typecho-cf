@@ -3,6 +3,7 @@ import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
 import { buildCategoryLink } from '@/lib/content';
+import { flattenCategoryTree, getCategoryDescendantMids } from '@/lib/category-tree';
 import { and, eq } from 'drizzle-orm';
 import { schema } from '@/db';
 
@@ -22,17 +23,19 @@ const editId = editMid ? parseInt(editMid, 10) : 0;
 const [categories, editRows] = await db.batch([
   db.select().from(schema.metas)
     .where(eq(schema.metas.type, 'category'))
-    .orderBy(schema.metas.order),
+    .orderBy(schema.metas.order, schema.metas.mid),
   db.select().from(schema.metas)
     .where(and(eq(schema.metas.mid, editId || -1), eq(schema.metas.type, 'category')))
     .limit(1),
 ]);
 const editCat: any = editRows[0] ?? null;
+const flatCategories = flattenCategoryTree(categories);
+const excludedParentMids = editCat ? new Set(getCategoryDescendantMids(categories, editCat.mid)) : new Set<number>();
 
 const isDefault = (mid: number) => options.defaultCategory === mid;
 ---
 <Admin title={ctx.i18n.t('admin.page.manageCategories', {}, 'Manage categories')} options={options} urls={urls} user={user} activeMenu="manage-categories" pluginCtx={ctx}>
-  <div class="col-mb-12 col-tb-8 typecho-list" role="main">
+  <div class="col-mb-12 col-tb-8 typecho-list">
     <form method="post" name="manage_categories" class="operate-form">
       <input type="hidden" name="_" value={csrfToken} />
       <div class="typecho-list-operate clearfix">
@@ -45,11 +48,23 @@ const isDefault = (mid: number) => options.defaultCategory === mid;
               <li><a href="/api/admin/meta?action=refresh&type=category">{ctx.i18n.t('admin.action.refresh', {}, 'Refresh')}</a></li>
             </ul>
           </div>
+          {flatCategories.length > 1 && (
+            <span class="merge-action">
+              <select name="merge" class="text-s">
+                {flatCategories.map(({ item: cat, depth }) => (
+                  <option value={String(cat.mid)}>{`${'— '.repeat(depth)}${cat.name}`}</option>
+                ))}
+              </select>
+              <button type="submit" class="btn btn-s" formaction="/api/admin/meta?action=merge&type=category" formmethod="post">
+                {ctx.i18n.t('admin.action.mergeTo', {}, 'Merge into')}
+              </button>
+            </span>
+          )}
         </div>
       </div>
 
       <div class="typecho-table-wrap">
-        <table class="typecho-list-table">
+        <table class="typecho-list-table" data-sortable-url="/api/admin/meta?action=sort&type=category" data-sortable-param="mid[]">
           <colgroup>
             <col class="typecho-select-cell" />
             <col width="" />
@@ -67,17 +82,18 @@ const isDefault = (mid: number) => options.defaultCategory === mid;
             </tr>
           </thead>
           <tbody>
-            {categories.length === 0 ? (
+            {flatCategories.length === 0 ? (
               <tr>
                 <td colspan="5"><h6 class="typecho-list-table-title">{ctx.i18n.t('admin.notice.noCategories', {}, 'No categories')}</h6></td>
               </tr>
             ) : (
-              categories.map((cat) => (
-                <tr id={`mid-${cat.mid}`}>
+              flatCategories.map(({ item: cat, depth, directory }) => (
+                <tr id={`mid-${cat.mid}`} data-sort-id={String(cat.mid)}>
                   <td class="typecho-select-cell"><input type="checkbox" value={String(cat.mid)} name="mid[]" /></td>
-                  <td>
+                  <td style={depth > 0 ? `padding-left: ${depth * 1.25}em;` : undefined}>
+                    {depth > 0 && <span class="description">{'└ '}</span>}
                     <a href={`/admin/manage-categories?mid=${cat.mid}`}>{cat.name}</a>
-                    <a href={buildCategoryLink(cat.slug, urls.siteUrl, options.categoryPattern as string | undefined, cat.mid)} title={`${ctx.i18n.t('admin.action.browse', {}, 'Browse')} ${cat.name}`}><i class="i-exlink"></i></a>
+                    <a href={buildCategoryLink(cat.slug, urls.siteUrl, options.categoryPattern as string | undefined, cat.mid, directory)} title={`${ctx.i18n.t('admin.action.browse', {}, 'Browse')} ${cat.name}`}><i class="i-exlink"></i></a>
                   </td>
                   <td class="kit-hidden-mb">{cat.slug}</td>
                   <td>
@@ -115,13 +131,26 @@ const isDefault = (mid: number) => options.defaultCategory === mid;
 
         <ul class="typecho-option">
           <li>
-            <label for="name" class="typecho-label">{ctx.i18n.t('admin.field.name', {}, 'Name')} *</label>
+            <label for="name" class="typecho-label required">{ctx.i18n.t('admin.field.name', {}, 'Name')}</label>
             <input type="text" id="name" name="name" class="text w-100" value={editCat?.name || ''} required />
           </li>
           <li>
             <label for="slug" class="typecho-label">{ctx.i18n.t('admin.field.slug', {}, 'Slug')}</label>
             <input type="text" id="slug" name="slug" class="text w-100" value={editCat?.slug || ''} placeholder={ctx.i18n.t('admin.description.autoGenerateSlug', {}, 'Leave blank to generate automatically')} />
             <p class="description">{ctx.i18n.t('admin.description.categorySlug', {}, 'The category slug is used for friendly links. Use letters, numbers, underscores, and hyphens.')}</p>
+          </li>
+          <li>
+            <label for="parent" class="typecho-label">{ctx.i18n.t('admin.field.parentCategory', {}, 'Parent category')}</label>
+            <select id="parent" name="parent" class="w-100">
+              <option value="0" selected={!editCat?.parent}>{ctx.i18n.t('admin.option.noParent', {}, 'None (top level)')}</option>
+              {flatCategories
+                .filter(({ item }) => !excludedParentMids.has(item.mid))
+                .map(({ item: cat, depth }) => (
+                  <option value={String(cat.mid)} selected={editCat?.parent === cat.mid}>
+                    {`${'— '.repeat(depth)}${cat.name}`}
+                  </option>
+                ))}
+            </select>
           </li>
           <li>
             <label for="description" class="typecho-label">{ctx.i18n.t('admin.field.description', {}, 'Description')}</label>

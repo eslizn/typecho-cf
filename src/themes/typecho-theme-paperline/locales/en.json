@@ -49,5 +49,7 @@
   "theme.notFound.description": "The page you are looking for has been moved or deleted. Would you like to search?",
   "theme.footer.poweredBy": "Powered by",
   "theme.footer.poweredBySuffix": "",
-  "theme.password.protected": "Password protected"
+  "theme.password.protected": "Password protected",
+  "theme.content.passwordError": "Incorrect password. Please try again.",
+  "theme.comments.awaitingModeration": "Your comment is awaiting moderation."
 }

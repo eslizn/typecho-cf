@@ -1,7 +1,7 @@
 ---
 import { themeTemplates } from 'virtual:theme-templates';
 import { createContext } from '@/lib/context';
-import { prepareSearchData } from '@/lib/page-data';
+import { prepareNotFoundData, prepareSearchData } from '@/lib/page-data';
 
 const { keywords } = Astro.params;
 // Astro already percent-decodes route params (repeatedly, until the value
@@ -14,11 +14,16 @@ if (!searchKeywords) return Astro.redirect('/');
 const ctx = await createContext(Astro.locals, Astro.request);
 const { options } = ctx;
 
-const result = await prepareSearchData(ctx, searchKeywords, Astro.request.url, Astro.locals, Astro.url);
-
 const activeTheme = options.theme || 'typecho-theme-minimal';
 const templates = themeTemplates[activeTheme] ?? {};
 const defaultTemplates = themeTemplates['typecho-theme-minimal']!;
-const ArchiveComponent = templates.Archive ?? defaultTemplates.Archive!;
+
+let result: any = await prepareSearchData(ctx, searchKeywords, Astro.request.url, Astro.locals, Astro.url);
+let Component = templates.Archive ?? defaultTemplates.Archive!;
+if (result.outOfRange) {
+  Astro.response.status = 404;
+  result = await prepareNotFoundData(ctx, Astro.request.url);
+  Component = templates.NotFound ?? defaultTemplates.NotFound!;
+}
 ---
-<ArchiveComponent {...result} />
+<Component {...result} />

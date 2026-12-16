@@ -1,0 +1,54 @@
+---
+import { buildCommentAntiSpamScript } from '@/lib/comment-antispam';
+
+interface Props {
+  securityToken: string;
+  isLoggedIn: boolean;
+}
+
+const { securityToken, isLoggedIn } = Astro.props;
+const antiSpamScript = securityToken ? buildCommentAntiSpamScript(securityToken) : '';
+---
+{antiSpamScript && <script is:inline set:html={antiSpamScript} />}
+{!isLoggedIn && (
+  <script is:inline>
+    (function () {
+      var KEY = 'typecho_comment_guest';
+      function restore() {
+        var form = document.getElementById('comment-form');
+        if (!form) return;
+        try {
+          var raw = window.localStorage.getItem(KEY);
+          if (raw) {
+            var data = JSON.parse(raw);
+            if (data && typeof data === 'object') {
+              var authorEl = form.querySelector('#author');
+              var mailEl = form.querySelector('#mail');
+              var urlEl = form.querySelector('#url');
+              if (authorEl && !authorEl.value && typeof data.author === 'string') authorEl.value = data.author;
+              if (mailEl && !mailEl.value && typeof data.mail === 'string') mailEl.value = data.mail;
+              if (urlEl && !urlEl.value && typeof data.url === 'string') urlEl.value = data.url;
+            }
+          }
+        } catch {}
+        form.addEventListener('submit', function () {
+          try {
+            var authorEl = form.querySelector('#author');
+            var mailEl = form.querySelector('#mail');
+            var urlEl = form.querySelector('#url');
+            window.localStorage.setItem(KEY, JSON.stringify({
+              author: authorEl ? authorEl.value.trim() : '',
+              mail: mailEl ? mailEl.value.trim() : '',
+              url: urlEl ? urlEl.value.trim() : '',
+            }));
+          } catch {}
+        });
+      }
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', restore);
+      } else {
+        restore();
+      }
+    })();
+  </script>
+)}

@@ -1,6 +1,7 @@
 import type { APIRoute } from 'astro';
 import { setOptionsBatch } from '@/lib/options';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
+import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { InputError, inputErrorMessage, readBoundedFormData } from '@/lib/input';
 import { parseSiteOptionsInput, SiteOptionsInputError } from '@/lib/options-input';
@@ -18,11 +19,17 @@ export const POST: APIRoute = async ({ request }) => {
     '/admin/options-general',
   );
 
-  const refererPath = referer.split('?')[0];
   let entries: Record<string, string>;
+  let redirectTarget = referer;
   try {
     const formData = await readBoundedFormData(request, REQUEST_BODY_LIMITS.adminForm);
-    entries = parseSiteOptionsInput({ formData, sourcePath: refererPath });
+    const pageField = formData.get('_page')?.toString()?.trim() || '';
+    const explicitPagePath = pageField.startsWith('/admin/options-') ? pageField.split('?')[0] : '';
+    const sourcePath = explicitPagePath || referer.split('?')[0];
+    if (explicitPagePath && !request.headers.get('referer')) {
+      redirectTarget = explicitPagePath;
+    }
+    entries = parseSiteOptionsInput({ formData, sourcePath });
   } catch (error) {
     if (error instanceof InputError) {
       return textError(error.status, inputErrorMessage(error), undefined, auth.i18n);
@@ -46,8 +53,11 @@ export const POST: APIRoute = async ({ request }) => {
 
   await setOptionsBatch(auth.db, entries);
 
-  return new Response(null, {
-    status: 302,
-    headers: { Location: referer },
-  });
+  return createAdminSuccessRedirect(
+    request,
+    auth.options,
+    auth.uid,
+    i18nMessage('admin.notice.saved', 'Saved successfully.'),
+    redirectTarget,
+  );
 };

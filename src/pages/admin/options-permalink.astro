@@ -31,6 +31,7 @@ const currentCategoryPattern = (options.categoryPattern as string) || '/category
   <div class="col-mb-12 col-tb-8 col-tb-offset-2" role="form">
     <form method="post" action="/api/admin/options">
       <input type="hidden" name="_" value={csrfToken} />
+      <input type="hidden" name="_page" value="/admin/options-permalink" />
       <ul class="typecho-option">
         <li>
           <label class="typecho-label">{ctx.i18n.t('admin.field.customPostPath', {}, 'Custom post path')}</label>
@@ -56,7 +57,7 @@ const currentCategoryPattern = (options.categoryPattern as string) || '/category
           </div>
           <p class="description">
             {ctx.i18n.t('admin.permalink.variables', {}, 'Available variables:')} <code>{'{cid}'}</code> {ctx.i18n.t('admin.permalink.articleId', {}, 'post ID')}, <code>{'{slug}'}</code> {ctx.i18n.t('admin.field.slug', {}, 'slug')},
-            <code>{'{category}'}</code> {ctx.i18n.t('admin.permalink.category', {}, 'category')}, <code>{'{year}'}</code> {ctx.i18n.t('admin.permalink.year', {}, 'year')},
+            <code>{'{category}'}</code> {ctx.i18n.t('admin.permalink.category', {}, 'category')}, <code>{'{directory}'}</code> {ctx.i18n.t('admin.permalink.directory', {}, 'hierarchical category path')}, <code>{'{year}'}</code> {ctx.i18n.t('admin.permalink.year', {}, 'year')},
             <code>{'{month}'}</code> {ctx.i18n.t('admin.permalink.month', {}, 'month')}, <code>{'{day}'}</code> {ctx.i18n.t('admin.permalink.day', {}, 'day')}
           </p>
         </li>
@@ -79,7 +80,7 @@ const currentCategoryPattern = (options.categoryPattern as string) || '/category
           <input type="text" name="categoryPattern" id="categoryPattern" class="text mono admin-width-300"
             value={currentCategoryPattern} />
           <p class="description">
-            {ctx.i18n.t('admin.permalink.variables', {}, 'Available variables:')} <code>{'{slug}'}</code> {ctx.i18n.t('admin.field.slug', {}, 'slug')}, <code>{'{mid}'}</code> {ctx.i18n.t('admin.permalink.categoryId', {}, 'category ID')}
+            {ctx.i18n.t('admin.permalink.variables', {}, 'Available variables:')} <code>{'{slug}'}</code> {ctx.i18n.t('admin.field.slug', {}, 'slug')}, <code>{'{mid}'}</code> {ctx.i18n.t('admin.permalink.categoryId', {}, 'category ID')}, <code>{'{directory}'}</code> {ctx.i18n.t('admin.permalink.directory', {}, 'hierarchical category path')}
           </p>
         </li>
       </ul>

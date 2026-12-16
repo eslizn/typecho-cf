@@ -1,5 +1,4 @@
 ---
-import Base from '@/layouts/Base.astro';
 import { getDb } from '@/db';
 import { getOption } from '@/lib/options';
 import { env } from 'cloudflare:workers';
@@ -24,37 +23,42 @@ if (installed) {
 // races them to it.
 const installTokenConfigured = typeof (env as any).INSTALL_TOKEN === 'string' && (env as any).INSTALL_TOKEN.length > 0;
 
-const defaultOptions = {
-  title: 'Blog', charset: 'UTF-8', lang: '', description: '',
-  siteUrl: new URL(Astro.request.url).origin,
-};
-const urls = { siteUrl: defaultOptions.siteUrl };
 const i18n = createCoreRequestI18n(Astro.request).i18n;
+const pageTitle = i18n.t('admin.page.install', {}, 'Install Typecho');
 ---
-<Base title={i18n.t('admin.page.install', {}, 'Install Typecho')} options={defaultOptions as any} urls={urls as any} i18n={i18n}>
-  <Fragment slot="head">
-    <link rel="stylesheet" href="/css/admin.css" />
-    <style>
-      body { background: #f5f5f5; }
-      .install-container { max-width: 600px; margin: 3em auto; padding: 2em; background: #fff; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
-      .install-container h1 { text-align: center; margin-bottom: 0.5em; }
-      .install-container .subtitle { text-align: center; color: #888; margin-bottom: 2em; }
-      .install-container label { display: block; margin-bottom: 0.3em; font-weight: bold; }
-      .install-container input.text { width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; box-sizing: border-box; margin-bottom: 1em; }
-      .install-container .submit { display: block; width: 100%; padding: 12px; border: none; background: #467b96; color: #fff; border-radius: 4px; cursor: pointer; font-size: 1em; }
-      .install-container .submit:hover { background: #3a6880; }
-      .install-container .note { font-size: 0.85em; color: #888; margin-top: -0.5em; margin-bottom: 1em; }
-      .install-container .warning { background: #fff3cd; border: 1px solid #ffc107; color: #856404; padding: 12px; border-radius: 4px; margin-bottom: 1.5em; font-size: 0.9em; }
-      .install-container .warning strong { display: block; margin-bottom: 0.3em; }
-    </style>
-  </Fragment>
-
-  <div class="install-container">
+<!DOCTYPE html>
+<html lang={i18n.locale}>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="renderer" content="webkit" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>{pageTitle}</title>
+  <link rel="stylesheet" href="/css/normalize.css" />
+  <link rel="stylesheet" href="/css/grid.css" />
+  <link rel="stylesheet" href="/css/admin.css" />
+  <style>
+    body { background: #f5f5f5; }
+    .install-container { max-width: 600px; margin: 3em auto; padding: 2em; background: #fff; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+    .install-container h1 { text-align: center; margin-bottom: 0.5em; }
+    .install-container .subtitle { text-align: center; color: #888; margin-bottom: 2em; }
+    .install-container label { display: block; margin-bottom: 0.3em; font-weight: bold; }
+    .install-container label.required:after { content: " *"; color: #B94A48; }
+    .install-container input.text { width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; box-sizing: border-box; margin-bottom: 1em; }
+    .install-container .submit { display: block; width: 100%; padding: 12px; border: none; background: #467b96; color: #fff; border-radius: 4px; cursor: pointer; font-size: 1em; }
+    .install-container .submit:hover { background: #3a6880; }
+    .install-container .note { display: block; font-size: 0.85em; color: #888; margin-top: -0.5em; margin-bottom: 1em; }
+    .install-container .warning { background: #fff3cd; border: 1px solid #ffc107; color: #856404; padding: 12px; border-radius: 4px; margin-bottom: 1.5em; font-size: 0.9em; }
+    .install-container .warning strong { display: block; margin-bottom: 0.3em; }
+  </style>
+</head>
+<body>
+  <main class="install-container">
     <h1>Typecho</h1>
     <p class="subtitle">{i18n.t('admin.install.subtitle', {}, 'A blog system built with Astro and Cloudflare Workers')}</p>
 
     {!installTokenConfigured && (
-      <div class="warning">
+      <div class="warning" role="alert">
         <strong>⚠ {i18n.t('admin.install.unprotectedWarning', {}, 'The installation window is not protected. Set INSTALL_TOKEN before continuing if this network is not trusted.')}</strong>
       </div>
     )}
@@ -62,13 +66,13 @@ const i18n = createCoreRequestI18n(Astro.request).i18n;
     <form method="post" action="/api/install">
       {installTokenConfigured && (
         <p>
-          <label for="installToken">{i18n.t('admin.field.installToken', {}, 'Installation token')}</label>
+          <label for="installToken" class="required">{i18n.t('admin.field.installToken', {}, 'Installation token')}</label>
           <input type="password" id="installToken" name="installToken" class="text" required />
           <span class="note">{i18n.t('admin.install.tokenHint', {}, 'The INSTALL_TOKEN value configured through wrangler secret.')}</span>
         </p>
       )}
       <p>
-        <label for="siteTitle">{i18n.t('admin.field.siteTitle', {}, 'Site title')}</label>
+        <label for="siteTitle" class="required">{i18n.t('admin.field.siteTitle', {}, 'Site title')}</label>
         <input type="text" id="siteTitle" name="siteTitle" class="text" value="Hello World" required />
       </p>
       <p>
@@ -76,16 +80,16 @@ const i18n = createCoreRequestI18n(Astro.request).i18n;
         <input type="text" id="siteDescription" name="siteDescription" class="text" value="Just Another Blog" />
       </p>
       <p>
-        <label for="userName">{i18n.t('admin.field.username', {}, 'Username')}</label>
-        <input type="text" id="userName" name="userName" class="text" value="admin" required />
+        <label for="userName" class="required">{i18n.t('admin.field.username', {}, 'Username')}</label>
+        <input type="text" id="userName" name="userName" class="text" value="admin" minlength="2" maxlength="32" required />
       </p>
       <p>
-        <label for="userPassword">{i18n.t('admin.field.password', {}, 'Password')}</label>
+        <label for="userPassword" class="required">{i18n.t('admin.field.password', {}, 'Password')}</label>
         <input type="password" id="userPassword" name="userPassword" class="text" minlength={PASSWORD_MIN_LENGTH} required />
         <span class="note">{i18n.t('admin.install.passwordHint', { count: PASSWORD_MIN_LENGTH }, `Password must be at least ${PASSWORD_MIN_LENGTH} characters.`)}</span>
       </p>
       <p>
-        <label for="userMail">{i18n.t('admin.field.email', {}, 'Email')}</label>
+        <label for="userMail" class="required">{i18n.t('admin.field.email', {}, 'Email')}</label>
         <input type="email" id="userMail" name="userMail" class="text" required />
       </p>
 
@@ -93,5 +97,6 @@ const i18n = createCoreRequestI18n(Astro.request).i18n;
         <button type="submit" class="submit">{i18n.t('admin.install.start', {}, 'Start installation')}</button>
       </p>
     </form>
-  </div>
-</Base>
+  </main>
+</body>
+</html>

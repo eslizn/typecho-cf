@@ -655,7 +655,11 @@ button.submit:focus-visible {
   text-align: center;
 }
 
-.page-navigator li,
+.page-navigator li {
+  display: inline-flex;
+  align-items: center;
+}
+
 .page-navigator span,
 .page-navigator a {
   display: inline-flex;
@@ -668,7 +672,8 @@ button.submit:focus-visible {
 
 .page-navigator a:hover,
 .page-navigator a:focus-visible,
-.page-navigator .current,
+.page-navigator .current a,
+.page-navigator .current span,
 .page-navigator span.current {
   background: var(--theme-border);
   color: var(--theme-text);
@@ -1002,4 +1007,16 @@ img.alignright {
 
 .invisible {
   visibility: hidden;
+}
+
+.comment-awaiting-moderation {
+  display: inline-block;
+  margin-left: 8px;
+  font-style: normal;
+  color: #b94a48;
+}
+
+.protected .message.error {
+  color: #b94a48;
+  margin: 0.5em 0;
 }

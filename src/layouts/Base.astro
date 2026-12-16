@@ -10,6 +10,12 @@ interface Props {
   title?: string;
   description?: string;
   keywords?: string;
+  canonicalUrl?: string;
+  allowPing?: boolean;
+  allowFeed?: boolean;
+  feedUrl?: string;
+  feedRssUrl?: string;
+  feedAtomUrl?: string;
   options: SiteOptions;
   urls: ReturnType<typeof computeUrls>;
   user?: UserRow | null;
@@ -24,6 +30,12 @@ const {
   title,
   description,
   keywords,
+  canonicalUrl,
+  allowPing = false,
+  allowFeed = true,
+  feedUrl,
+  feedRssUrl,
+  feedAtomUrl,
   options,
   urls,
   bodyClass = '',
@@ -33,6 +45,16 @@ const {
 } = Astro.props;
 
 const pageTitle = title ? `${title} - ${options.title}` : options.title;
+const metaDescription = description !== undefined ? description : (options.description || '');
+const metaKeywords = keywords !== undefined ? keywords : (options.keywords || '');
+const resolvedCanonical = canonicalUrl && canonicalUrl !== '#preview' ? canonicalUrl : '';
+const ogType = pageContext?.pageType === 'post' ? 'article' : 'website';
+const ogUrl = resolvedCanonical || (urls?.siteUrl ? `${urls.siteUrl}/` : '');
+const resolvedFeedUrl = allowFeed ? (feedUrl || urls?.feedUrl || '') : '';
+const resolvedFeedRssUrl = allowFeed ? (feedRssUrl || urls?.feedRssUrl || '') : '';
+const resolvedFeedAtomUrl = allowFeed ? (feedAtomUrl || urls?.feedAtomUrl || '') : '';
+const pingbackHref = allowPing && urls?.siteUrl ? `${urls.siteUrl}/api/pingback` : '';
+const feedTitlePrefix = title ? `${title} » ${options.title}` : options.title;
 const pageI18n = i18n ?? pluginCtx?.i18n;
 const documentLocale = pageI18n?.locale || (options.lang === 'zh_CN' ? 'zh-CN' : 'en');
 const themeStylesheets = getThemeStylesheets(options.theme || 'typecho-theme-minimal');
@@ -50,12 +72,24 @@ const pluginSnippets = await getClientSnippets(pluginCtx ?? { activatedPlugins: 
   <meta name="renderer" content="webkit" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>{pageTitle}</title>
-  {description && <meta name="description" content={description} />}
-  {keywords && <meta name="keywords" content={keywords} />}
+  {metaDescription && <meta name="description" content={metaDescription} />}
+  {metaKeywords && <meta name="keywords" content={metaKeywords} />}
+  <meta property="og:type" content={ogType} />
+  <meta property="og:title" content={pageTitle} />
+  {metaDescription && <meta property="og:description" content={metaDescription} />}
+  {ogUrl && <meta property="og:url" content={ogUrl} />}
+  {options.title && <meta property="og:site_name" content={options.title} />}
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content={pageTitle} />
+  {metaDescription && <meta name="twitter:description" content={metaDescription} />}
+  {resolvedCanonical && <link rel="canonical" href={resolvedCanonical} />}
+  {pingbackHref && <link rel="pingback" href={pingbackHref} />}
   {themeStylesheets.map((href) => (
     <link rel="stylesheet" href={href} />
   ))}
-  <link rel="alternate" type="application/rss+xml" title={`${options.title} ${pageI18n?.t('core.frontend.postsRss', {}, 'Posts RSS') || 'Posts RSS'}`} href={urls.feedUrl} />
+  {resolvedFeedUrl && <link rel="alternate" type="application/rss+xml" title={`${feedTitlePrefix} » RSS 2.0`} href={resolvedFeedUrl} />}
+  {resolvedFeedRssUrl && <link rel="alternate" type="application/rdf+xml" title={`${feedTitlePrefix} » RSS 1.0`} href={resolvedFeedRssUrl} />}
+  {resolvedFeedAtomUrl && <link rel="alternate" type="application/atom+xml" title={`${feedTitlePrefix} » ATOM 1.0`} href={resolvedFeedAtomUrl} />}
   <slot name="head" />
   <Fragment set:html={pluginSnippets.headHtml} />
 </head>

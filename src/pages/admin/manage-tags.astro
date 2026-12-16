@@ -30,7 +30,7 @@ const [tags, editRows] = await db.batch([
 const editTag: any = editRows[0] ?? null;
 ---
 <Admin title={ctx.i18n.t('admin.page.manageTags', {}, 'Manage tags')} options={options} urls={urls} user={user} activeMenu="manage-tags" pluginCtx={ctx}>
-  <div class="col-mb-12 col-tb-8 typecho-list" role="main">
+  <div class="col-mb-12 col-tb-8 typecho-list">
     <form method="post" name="manage_tags" class="operate-form">
       <input type="hidden" name="_" value={csrfToken} />
       <div class="typecho-list-operate clearfix">
@@ -43,6 +43,18 @@ const editTag: any = editRows[0] ?? null;
               <li><a href="/api/admin/meta?action=refresh&type=tag">{ctx.i18n.t('admin.action.refresh', {}, 'Refresh')}</a></li>
             </ul>
           </div>
+          {tags.length > 1 && (
+            <span class="merge-action">
+              <select name="merge" class="text-s">
+                {tags.map((tag) => (
+                  <option value={String(tag.mid)}>{tag.name}</option>
+                ))}
+              </select>
+              <button type="submit" class="btn btn-s" formaction="/api/admin/meta?action=merge&type=tag" formmethod="post">
+                {ctx.i18n.t('admin.action.mergeTo', {}, 'Merge into')}
+              </button>
+            </span>
+          )}
         </div>
       </div>
 
@@ -100,7 +112,7 @@ const editTag: any = editRows[0] ?? null;
 
         <ul class="typecho-option">
           <li>
-            <label for="name" class="typecho-label">{ctx.i18n.t('admin.field.tags', {}, 'Tag name')} *</label>
+            <label for="name" class="typecho-label required">{ctx.i18n.t('admin.field.tags', {}, 'Tag name')}</label>
             <input type="text" id="name" name="name" class="text w-100" value={editTag?.name || ''} required />
             <p class="description">{ctx.i18n.t('admin.description.tagShown', {}, 'The tag name is shown on the public site.')}</p>
           </li>

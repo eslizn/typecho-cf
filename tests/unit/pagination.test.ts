@@ -123,4 +123,21 @@ describe('paginate()', () => {
     const result = paginate(51, 1, 10, '/');
     expect(result.totalPages).toBe(6); // ceil(51/10) = 6
   });
+
+  it('populates pageUrls including first, last, and visible pages', () => {
+    const result = paginate(200, 10, 10, '/blog/');
+    expect(result.pageUrls[1]).toBe('/blog/');
+    expect(result.pageUrls[10]).toBe('/blog/page/10/');
+    expect(result.pageUrls[20]).toBe('/blog/page/20/');
+  });
+});
+
+describe('buildPageNavigatorItems()', () => {
+  it('emits numbered pages with ellipsis matching Typecho Box pager', async () => {
+    const { buildPageNavigatorItems } = await import('@/lib/pagination');
+    expect(buildPageNavigatorItems(1, 5)).toEqual([1, 2, 3, 4, 5]);
+    expect(buildPageNavigatorItems(1, 20)).toEqual([1, 2, 3, 4, 'ellipsis', 20]);
+    expect(buildPageNavigatorItems(10, 20)).toEqual([1, 'ellipsis', 7, 8, 9, 10, 11, 12, 13, 'ellipsis', 20]);
+    expect(buildPageNavigatorItems(20, 20)).toEqual([1, 'ellipsis', 17, 18, 19, 20]);
+  });
 });

@@ -181,7 +181,7 @@ select { background: #FFF; border: 1px solid #D9D9D6; padding: 0 7px; border-rad
 
 .typecho-head-nav #typecho-nav-list > ul:first-child { border-left: 1px solid #383D45; }
 
-.typecho-head-nav #typecho-nav-list > ul .parent a { display: inline-block; border-right: 1px solid #383D45; background: #292D33; }
+.typecho-head-nav #typecho-nav-list > ul .parent > a { display: inline-block; border-right: 1px solid #383D45; background: #292D33; }
 
 .typecho-head-nav #typecho-nav-list > ul .child { position: absolute; list-style: none; top: 36px; display: none; margin: 0; padding: 0; min-width: 160px; max-width: 240px; background: #202328; z-index: 250; }
 
@@ -193,9 +193,9 @@ select { background: #FFF; border: 1px solid #D9D9D6; padding: 0 7px; border-rad
 
 .typecho-head-nav #typecho-nav-list > ul .child li.focus a { color: #6DA1BB; font-weight: bold; }
 
-.typecho-head-nav #typecho-nav-list > ul .parent a:hover, .typecho-head-nav #typecho-nav-list > ul.focus .parent a, .typecho-head-nav #typecho-nav-list > ul.root:hover .parent a { background: #202328; }
+.typecho-head-nav #typecho-nav-list > ul .parent > a:hover, .typecho-head-nav #typecho-nav-list > ul.focus .parent > a, .typecho-head-nav #typecho-nav-list > ul.root:hover .parent > a { background: #202328; }
 
-.typecho-head-nav #typecho-nav-list > ul.focus .parent a { font-weight: bold; }
+.typecho-head-nav #typecho-nav-list > ul.focus .parent > a { font-weight: bold; }
 
 .typecho-head-nav #typecho-nav-list > ul.root:hover .child, .typecho-head-nav #typecho-nav-list > ul.root.expanded .child { display: block; }
 
@@ -206,13 +206,14 @@ select { background: #FFF; border: 1px solid #D9D9D6; padding: 0 7px; border-rad
 .typecho-head-nav .operate a:hover { background-color: #202328; }
 
 .typecho-head-nav .operate .logout-form { display: inline-block; margin: 0; padding: 0; }
-.typecho-head-nav .operate .logout-form button { display: inline-block; margin-left: -1px; padding: 0 10px; border: 1px solid #383D45; border-width: 0 1px; background: transparent; color: #AAA; font: inherit; line-height: 36px; cursor: pointer; }
+.typecho-head-nav .operate .logout-form button { display: inline-block; margin-left: -1px; padding: 0 20px; height: 36px; border: 1px solid #383D45; border-width: 0 1px; background: transparent; color: #BBB; font: inherit; line-height: 36px; cursor: pointer; }
 .typecho-head-nav .operate .logout-form button:hover { background-color: #202328; color: #FFF; }
 
 @media (max-width: 575px) { @keyframes out { from { left: 0%; }
     to { left: -100%; } }
   @keyframes in { from { left: -100%; }
     to { left: 0%; } }
+  body { padding-bottom: 36px; }
   .typecho-head-nav { padding: 0; position: fixed; bottom: 0; width: 100%; z-index: 10; }
   .typecho-head-nav #typecho-nav-list { display: none; }
   .typecho-head-nav .operate a:last-child { border-right-width: 0; }
@@ -221,7 +222,7 @@ select { background: #FFF; border: 1px solid #D9D9D6; padding: 0 7px; border-rad
   .typecho-head-nav button.menu-bar.focus + #typecho-nav-list { display: block; float: none; position: absolute; bottom: 36px; width: 100%; }
   .typecho-head-nav button.menu-bar.focus + #typecho-nav-list > ul { float: none; border-bottom: 1px solid #383D45; position: static; }
   .typecho-head-nav button.menu-bar.focus + #typecho-nav-list > ul:first-child { border-left: none; }
-  .typecho-head-nav button.menu-bar.focus + #typecho-nav-list > ul .parent a { display: block; border: none; background: #202328; }
+  .typecho-head-nav button.menu-bar.focus + #typecho-nav-list > ul .parent > a { display: block; border: none; background: #202328; }
   .typecho-head-nav button.menu-bar.focus + #typecho-nav-list > ul .child { position: absolute; bottom: 0; left: 100%; top: auto; z-index: 20; width: 100%; max-width: 100%; min-width: auto; }
   .typecho-head-nav button.menu-bar.focus + #typecho-nav-list > ul .child li { border-bottom: 1px solid #383D45; }
   .typecho-head-nav button.menu-bar.focus + #typecho-nav-list > ul .child li.return { display: block; text-align: center; font-size: 12px; }
@@ -251,6 +252,12 @@ select { background: #FFF; border: 1px solid #D9D9D6; padding: 0 7px; border-rad
 
 /** 典型配置选项 */
 .typecho-option { list-style: none; margin: 1em 0; padding: 0; }
+
+.typecho-option > li + li { margin-top: 1em; }
+
+.typecho-option ul { list-style: none; margin: 0; padding: 0; }
+
+.typecho-option ul > li { margin: .4em 0; }
 
 .typecho-option-submit li { border-bottom: none; }
 
@@ -337,6 +344,8 @@ select { background: #FFF; border: 1px solid #D9D9D6; padding: 0 7px; border-rad
 .admin-badge--active { border-color: #C8DCE5; background: #E7F1F5; color: var(--admin-primary); }
 
 .admin-badge--muted { border-color: var(--admin-border); background: #E9E9E6; color: #666; }
+
+.admin-badge--warning { border-color: #E6DB55; background: var(--admin-warning-bg); color: var(--admin-warning); }
 
 .admin-actions,
 .admin-form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -493,7 +502,13 @@ a.operate-reply { color: #545c30; }
 
 .typecho-list-table tr td .hidden-by-mouse { opacity: 0; }
 
-.typecho-list-table tr:hover td .hidden-by-mouse { opacity: 1; }
+.typecho-list-table tr:hover td .hidden-by-mouse,
+.typecho-list-table tr td .hidden-by-mouse:focus,
+.typecho-list-table tr td .hidden-by-mouse:focus-visible { opacity: 1; }
+
+.typecho-list-table tr td button.hidden-by-mouse { appearance: none; border: 0; padding: 0; background: transparent; color: #467B96; font: inherit; cursor: pointer; }
+
+.typecho-list-table tr td button.hidden-by-mouse:hover { color: #499BC3; text-decoration: underline; }
 
 .warning { color: #B94A48; }
 
@@ -574,7 +589,12 @@ a.operate-reply { color: #545c30; }
 /** 编写页面 */
 .typecho-post-area .edit-draft-notice { color: #999; font-size: .92857em; }
 
-.typecho-post-area .edit-draft-notice a { color: #B94A48; }
+.typecho-post-area .edit-draft-notice a,
+.typecho-post-area .edit-draft-notice button.btn-link { color: #B94A48; }
+
+.typecho-post-area .edit-draft-notice button.btn-link { appearance: none; border: 0; padding: 0; background: transparent; font: inherit; cursor: pointer; }
+
+.typecho-post-area .edit-draft-notice button.btn-link:hover { text-decoration: underline; }
 
 .typecho-post-area .typecho-label { display: block; margin: 1em 0 -0.5em; font-weight: bold; }
 
@@ -649,7 +669,7 @@ a.operate-reply { color: #545c30; }
 .tag-input::placeholder { color: #aaa; }
 .tag-suggestions, .tag-suggest { display: none; position: absolute; top: 100%; left: -1px; right: -1px; border: 1px solid #467B96; border-top: none; background: #FFF; max-height: 180px; overflow-y: auto; z-index: 100; border-radius: 0 0 2px 2px; list-style: none; margin: 0; padding: 0; }
 .tag-suggest-item { padding: 6px 10px; font-size: .92857em; cursor: pointer; }
-.tag-suggest-item:hover { background: #467B96; color: #FFF; }
+.tag-suggest-item:hover, .tag-suggest-item.active { background: #467B96; color: #FFF; }
 
 .category-option ul { list-style: none; border: 1px solid #D9D9D6; padding: 6px 12px; max-height: 240px; overflow: auto; background-color: #FFF; border-radius: 2px; }
 
@@ -723,7 +743,7 @@ a.operate-reply { color: #545c30; }
 
 /** 导入扩展样式 */
 /** icons */
-.icons-sprite, .icons-icon-delete, .icons-icon-edit, .icons-icon-exlink, .icons-icon-upload-active, .icons-icon-upload, .icons-mime-application, .icons-mime-archive, .icons-mime-audio, .icons-mime-html, .icons-mime-image, .icons-mime-office, .icons-mime-script, .icons-mime-text, .icons-mime-unknow, .icons-mime-video, .i-edit, .i-delete, .i-upload, .i-upload-active, .i-exlink, .mime-office, .mime-text, .mime-image, .mime-html, .mime-archive, .mime-application, .mime-audio, .mime-script, .mime-video, .mime-unknow { background-image: url("../img/icons.png?_=01c3ae1"); background-repeat: no-repeat; }
+.icons-sprite, .icons-icon-delete, .icons-icon-edit, .icons-icon-exlink, .icons-icon-upload-active, .icons-icon-upload, .icons-mime-application, .icons-mime-archive, .icons-mime-audio, .icons-mime-html, .icons-mime-image, .icons-mime-office, .icons-mime-script, .icons-mime-text, .icons-mime-unknow, .icons-mime-video, .i-edit, .i-delete, .i-upload, .i-upload-active, .i-exlink, .mime-office, .mime-text, .mime-image, .mime-html, .mime-archive, .mime-application, .mime-audio, .mime-script, .mime-video, .mime-unknow, .mime-unknown { background-image: url("../img/icons.png?_=01c3ae1"); background-repeat: no-repeat; }
 
 .icons-icon-delete { background-position: 0 0; width: 16px; height: 16px; }
 
@@ -757,7 +777,7 @@ a.operate-reply { color: #545c30; }
 
 .icons-mime-video { background-position: 0 -192px; width: 16px; height: 16px; }
 
-@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) { .icons-sprite, .icons-icon-delete, .icons-icon-edit, .icons-icon-exlink, .icons-icon-upload-active, .icons-icon-upload, .icons-mime-application, .icons-mime-archive, .icons-mime-audio, .icons-mime-html, .icons-mime-image, .icons-mime-office, .icons-mime-script, .icons-mime-text, .icons-mime-unknow, .icons-mime-video, .i-edit, .i-delete, .i-upload, .i-upload-active, .i-exlink, .mime-office, .mime-text, .mime-image, .mime-html, .mime-archive, .mime-application, .mime-audio, .mime-script, .mime-video, .mime-unknow { background-image: url("../img/icons@2x.png?_=e65bc46"); background-repeat: no-repeat; background-size: 24px 256px; }
+@media (-webkit-min-device-pixel-ratio: 2), (min-resolution: 192dpi) { .icons-sprite, .icons-icon-delete, .icons-icon-edit, .icons-icon-exlink, .icons-icon-upload-active, .icons-icon-upload, .icons-mime-application, .icons-mime-archive, .icons-mime-audio, .icons-mime-html, .icons-mime-image, .icons-mime-office, .icons-mime-script, .icons-mime-text, .icons-mime-unknow, .icons-mime-video, .i-edit, .i-delete, .i-upload, .i-upload-active, .i-exlink, .mime-office, .mime-text, .mime-image, .mime-html, .mime-archive, .mime-application, .mime-audio, .mime-script, .mime-video, .mime-unknow, .mime-unknown { background-image: url("../img/icons@2x.png?_=e65bc46"); background-repeat: no-repeat; background-size: 24px 256px; }
   .icons-icon-delete { background-position: 0 0; }
   .icons-icon-edit { background-position: 0 -16px; }
   .icons-icon-exlink { background-position: 0 -32px; }
@@ -789,14 +809,14 @@ a.operate-reply { color: #545c30; }
   .mime-audio { background-position: 0 -80px; }
   .mime-script { background-position: 0 -144px; }
   .mime-video { background-position: 0 -192px; }
-  .mime-unknow { background-position: 0 -176px; } }
+  .mime-unknow, .mime-unknown { background-position: 0 -176px; } }
 
 /* @mixin sprite-background($name) { // background-image: sprite-url($sprites); // background-position: sprite-position($sprites, $name); @include icons-sprite($name); // background-repeat: no-repeat; // display: block; // height: image-height(sprite-file($sprites, $name)); // width: image-width(sprite-file($sprites, $name)); @media  (-webkit-min-device-pixel-ratio: 2),  (min-resolution: 192dpi) { @include icons-2x-sprite($name); // Workaround for https://gist.github.com/2140082 //@if (sprite-position($sprites, $name) != sprite-position($sprites-retina, $name)) { //  $ypos: round(nth(sprite-position($sprites-retina, $name), 2) / 2); //  background-position: 0 $ypos; //} // Hard coded width of the normal sprite image. There must be a smarter way to do this. // @include background-size(auto 256px); // background-image: sprite-url($sprites-retina); } } */
-.i-edit, .i-delete, .i-exlink, .mime-office, .mime-text, .mime-image, .mime-html, .mime-archive, .mime-application, .mime-audio, .mime-script, .mime-video, .mime-unknow, .i-upload, .i-upload-active { display: inline-block; vertical-align: text-bottom; text-indent: -9999em; }
+.i-edit, .i-delete, .i-exlink, .mime-office, .mime-text, .mime-image, .mime-html, .mime-archive, .mime-application, .mime-audio, .mime-script, .mime-video, .mime-unknow, .mime-unknown, .i-upload, .i-upload-active { display: inline-block; vertical-align: text-bottom; text-indent: -9999em; }
 
-.i-edit:hover, .i-delete:hover, .i-exlink:hover, .mime-office:hover, .mime-text:hover, .mime-image:hover, .mime-html:hover, .mime-archive:hover, .mime-application:hover, .mime-audio:hover, .mime-script:hover, .mime-video:hover, .mime-unknow:hover, .i-upload:hover, .i-upload-active:hover { opacity: 0.75; }
+.i-edit:hover, .i-delete:hover, .i-exlink:hover, .mime-office:hover, .mime-text:hover, .mime-image:hover, .mime-html:hover, .mime-archive:hover, .mime-application:hover, .mime-audio:hover, .mime-script:hover, .mime-video:hover, .mime-unknow:hover, .mime-unknown:hover, .i-upload:hover, .i-upload-active:hover { opacity: 0.75; }
 
-.i-edit, .i-delete, .i-exlink, .mime-office, .mime-text, .mime-image, .mime-html, .mime-archive, .mime-application, .mime-audio, .mime-script, .mime-video, .mime-unknow { width: 16px; height: 16px; }
+.i-edit, .i-delete, .i-exlink, .mime-office, .mime-text, .mime-image, .mime-html, .mime-archive, .mime-application, .mime-audio, .mime-script, .mime-video, .mime-unknow, .mime-unknown { width: 16px; height: 16px; }
 
 .i-upload, .i-upload-active { width: 24px; height: 24px; }
 
@@ -839,7 +859,7 @@ a.operate-reply { color: #545c30; }
 
 .mime-video { background-position: 0 -192px; }
 
-.mime-unknow { background-position: 0 -176px; }
+.mime-unknow, .mime-unknown { background-position: 0 -176px; }
 
 /* Logo 图标 */
 .i-logo, .i-logo-s { width: 169px; height: 40px; display: inline-block; background: url("../img/typecho-logo.svg") no-repeat; text-indent: -9999em; background-size: auto 40px; opacity: .15; }

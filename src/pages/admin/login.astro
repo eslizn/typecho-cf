@@ -36,10 +36,16 @@ const error = getFlashCookieValue(cookieHeader, LOGIN_ERROR_FLASH_COOKIE, i18n);
 if (error) {
   Astro.response.headers.append('Set-Cookie', clearFlashCookieHeader(LOGIN_ERROR_FLASH_COOKIE, { path: '/admin/login', request: Astro.request }));
 }
-const notice = getFlashCookieValue(cookieHeader, REGISTER_NOTICE_FLASH_COOKIE, i18n);
-if (notice) {
+const registerNotice = getFlashCookieValue(cookieHeader, REGISTER_NOTICE_FLASH_COOKIE, i18n);
+if (registerNotice) {
   Astro.response.headers.append('Set-Cookie', clearFlashCookieHeader(REGISTER_NOTICE_FLASH_COOKIE, { path: '/admin/login', request: Astro.request }));
 }
+const notice = registerNotice
+  || (Astro.url.searchParams.get('password') === 'changed'
+    ? i18n.t('admin.auth.passwordChanged', {}, 'Password updated. Please sign in with your new password.')
+    : Astro.url.searchParams.get('reset') === 'success'
+      ? i18n.t('auth.resetSuccess', {}, 'Password reset successful. You can now sign in.')
+      : null);
 
 // Preserve a ?redirect=/admin/... query so users can be returned to
 // where they came from after login. The same allow-list logic used by
@@ -59,9 +65,9 @@ const refererValue = safeAdminRedirectUrl(refererAbsolute, urls.siteUrl || Astro
   <title>{`${i18n.t('admin.page.login', {}, 'Log in')} - ${options.title}`}</title>
   <meta name="robots" content="noindex, nofollow" />
   <link rel="stylesheet" href="/css/normalize.css" />
-  {loginHeadHtml && <Fragment set:html={loginHeadHtml} />}
   <link rel="stylesheet" href="/css/grid.css" />
   <link rel="stylesheet" href="/css/admin.css" />
+  {loginHeadHtml && <Fragment set:html={loginHeadHtml} />}
 </head>
 <body class="body-100">
   <div class="typecho-login-wrap">
@@ -81,8 +87,8 @@ const refererValue = safeAdminRedirectUrl(refererAbsolute, urls.siteUrl || Astro
       )}
       <form action="/api/users/login" method="post" name="login" id="login-form" role="form">
         <p>
-          <label for="name" class="sr-only">{i18n.t('admin.field.username', {}, 'Username')}</label>
-          <input type="text" id="name" name="name" placeholder={i18n.t('admin.field.username', {}, 'Username')} class="text-l w-100" autofocus required />
+          <label for="name" class="sr-only">{i18n.t('admin.auth.usernameOrEmail', {}, 'Username or email')}</label>
+          <input type="text" id="name" name="name" placeholder={i18n.t('admin.auth.usernameOrEmail', {}, 'Username or email')} class="text-l w-100" autofocus required />
         </p>
         <p>
           <label for="password" class="sr-only">{i18n.t('admin.field.password', {}, 'Password')}</label>
@@ -101,6 +107,12 @@ const refererValue = safeAdminRedirectUrl(refererAbsolute, urls.siteUrl || Astro
       </form>
       <p class="more-link">
         <a href={urls.siteUrl + '/'}>{i18n.t('admin.auth.returnHome', {}, 'Return to home')}</a>
+        {!!options.allowRegister && (
+          <>
+            {' \u2022 '}
+            <a href="/admin/register">{i18n.t('admin.auth.register', {}, 'Register')}</a>
+          </>
+        )}
       </p>
     </div>
   </div>

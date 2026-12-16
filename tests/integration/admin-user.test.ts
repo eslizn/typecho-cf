@@ -53,9 +53,21 @@ describe('administrator demotion', () => {
       .toBe('administrator');
   });
 
-  it('allows demotion when another administrator remains', async () => {
+  it('rejects demoting the primary master administrator even when another administrator exists', async () => {
     await testDb.insert(schema.users).values({ name: 'other', mail: 'other@example.com', group: 'administrator' });
     const response = await POST({ request: request(actorUid, 'subscriber'), locals: {} } as any);
+    expect(response.status).toBe(400);
+    expect((await testDb.query.users.findFirst({ where: eq(schema.users.uid, actorUid) }))?.group)
+      .toBe('administrator');
+  });
+
+  it('allows demoting a non-master administrator when another administrator remains', async () => {
+    const [other] = await testDb.insert(schema.users)
+      .values({ name: 'other', mail: 'other@example.com', group: 'administrator' })
+      .returning();
+    const response = await POST({ request: request(other.uid, 'subscriber'), locals: {} } as any);
     expect(response.status).toBe(302);
+    expect((await testDb.query.users.findFirst({ where: eq(schema.users.uid, other.uid) }))?.group)
+      .toBe('subscriber');
   });
 });

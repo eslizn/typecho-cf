@@ -213,7 +213,7 @@ if (categoryIds.length > 0) {
 }
 
 const tagNames = [...new Set(formString('tags')
-  .split(',')
+  .split(/[,，]/)
   .map(value => value.trim().slice(0, 150))
   .filter(Boolean))].slice(0, 50);
 const tags: ContentTermEntry[] = tagNames.map(name => {
@@ -251,7 +251,10 @@ if (type === 'page') {
   );
   if (prepared instanceof Response) return withPreviewHeaders(prepared);
   previewResult = prepared;
-  PreviewComponent = templates.Page ?? defaultTemplates.Page!;
+  const customPageComponent = templateValue && templates.pageTemplates && Object.prototype.hasOwnProperty.call(templates.pageTemplates, templateValue)
+    ? templates.pageTemplates[templateValue]
+    : undefined;
+  PreviewComponent = customPageComponent ?? templates.Page ?? defaultTemplates.Page!;
 } else {
   const prepared = await preparePostData(
     ctx,

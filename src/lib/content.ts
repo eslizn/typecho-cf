@@ -3,7 +3,7 @@
  * Corresponds to Typecho's Widget/Base/Contents.php
  */
 import { renderPermalinkPattern } from '@/lib/permalink-pattern';
-import { DEFAULT_TIMEZONE, getTimezoneDateParts, type TimezoneSetting } from '@/lib/timezone';
+import { DEFAULT_TIMEZONE, getTimezoneDateParts, getTimezoneOffsetSeconds, type TimezoneSetting } from '@/lib/timezone';
 
 /**
  * Generate a URL-safe slug from a string
@@ -37,6 +37,7 @@ export function buildPermalink(
     type: string | null;
     created: number | null;
     category?: string | null;
+    directory?: string | null;
   },
   siteUrl: string,
   pattern?: string | null,
@@ -80,10 +81,15 @@ export function buildPermalink(
     day = String(parts.day).padStart(2, '0');
   }
 
+  const rawCategory = content.category || '';
+  const leafCategory = rawCategory.includes('/') ? (rawCategory.split('/').pop() || 'uncategorized') : (rawCategory || 'uncategorized');
+  const directory = content.directory || rawCategory || 'uncategorized';
+
   const url = renderPermalinkPattern(postPattern, 'post', {
     cid: content.cid,
     slug: content.slug || String(content.cid),
-    category: content.category || 'uncategorized',
+    category: leafCategory,
+    directory,
     year,
     month,
     day,
@@ -119,19 +125,24 @@ export function getRedirectPathIfDifferent(currentUrl: string, targetUrl: string
  * Build category permalink
  * Supports custom category path patterns.
  * Pattern variables:
- *   {slug}     - Category slug
- *   {mid}      - Category ID
+ *   {slug}      - Category slug
+ *   {mid}       - Category ID
+ *   {directory} - Hierarchical category slug path (parent/child)
  */
 export function buildCategoryLink(
   slug: string,
   siteUrl: string,
   categoryPattern?: string | null,
   mid?: number | null,
+  directory?: string | null,
 ): string {
   const base = siteUrl.replace(/\/$/, '');
   const pattern = categoryPattern || '/category/{slug}/';
-  const url = renderPermalinkPattern(pattern, 'category', { slug, mid })
-    ?? `/category/${slug}/`;
+  const url = renderPermalinkPattern(pattern, 'category', {
+    slug,
+    mid,
+    directory: directory || slug,
+  }) ?? `/category/${slug}/`;
   return `${base}${url}`;
 }
 
@@ -203,6 +214,40 @@ function getMonthFormatter(
   return formatter;
 }
 
+const WEEKDAY_FORMATTER_CACHE_LIMIT = 32;
+const weekdayFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getWeekdayFormatter(
+  locale: string,
+  timezone: string,
+  weekday: 'long' | 'short',
+): Intl.DateTimeFormat {
+  const key = `${locale}\u0000${timezone}\u0000${weekday}`;
+  const cached = weekdayFormatterCache.get(key);
+  if (cached) return cached;
+
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat(locale, { weekday, timeZone: timezone, calendar: 'gregory' });
+  } catch {
+    formatter = new Intl.DateTimeFormat('en', { weekday, timeZone: timezone, calendar: 'gregory' });
+  }
+  if (weekdayFormatterCache.size >= WEEKDAY_FORMATTER_CACHE_LIMIT) {
+    const oldest = weekdayFormatterCache.keys().next().value;
+    if (oldest !== undefined) weekdayFormatterCache.delete(oldest);
+  }
+  weekdayFormatterCache.set(key, formatter);
+  return formatter;
+}
+
+function formatOffsetToken(offsetSeconds: number, withColon: boolean): string {
+  const sign = offsetSeconds >= 0 ? '+' : '-';
+  const absMinutes = Math.round(Math.abs(offsetSeconds) / 60);
+  const hours = String(Math.floor(absMinutes / 60)).padStart(2, '0');
+  const minutes = String(absMinutes % 60).padStart(2, '0');
+  return withColon ? `${sign}${hours}:${minutes}` : `${sign}${hours}${minutes}`;
+}
+
 /**
  * Format a Unix timestamp using PHP-style date formatting
  * Supports common PHP date format characters. The timezone uses an IANA
@@ -214,17 +259,26 @@ export function formatDate(
   timezone: TimezoneSetting = DEFAULT_TIMEZONE,
   locale = 'en',
 ): string {
-  const date = new Date(Math.trunc(timestamp) * 1000);
+  const unixSeconds = Math.trunc(timestamp);
+  const date = new Date(unixSeconds * 1000);
   const { parts, formatTimezone } = getTimezoneDateParts(timestamp, timezone);
 
+  const hour12 = parts.hour % 12 || 12;
   const Y = String(parts.year);
+  const y = Y.slice(-2);
   const m = String(parts.month).padStart(2, '0');
   const d = String(parts.day).padStart(2, '0');
   const H = String(parts.hour).padStart(2, '0');
+  const G = String(parts.hour);
+  const h = String(hour12).padStart(2, '0');
+  const g = String(hour12);
+  const a = parts.hour < 12 ? 'am' : 'pm';
+  const A = parts.hour < 12 ? 'AM' : 'PM';
   const i = String(parts.minute).padStart(2, '0');
   const s = String(parts.second).padStart(2, '0');
   const n = String(parts.month);
   const j = String(parts.day);
+  const U = String(unixSeconds);
   const mod100 = parts.day % 100;
   const S = mod100 >= 11 && mod100 <= 13
     ? 'th'
@@ -238,20 +292,26 @@ export function formatDate(
   const c = new Date(timestamp * 1000).toISOString();
 
   // For UTC, use a synthetic UTC date matching the local calendar fields. For
-  // an IANA zone, format the original instant in that zone so month names
-  // follow DST-aware local date boundaries.
+  // an IANA zone, format the original instant in that zone so month/weekday
+  // names follow DST-aware local date boundaries.
   const monthDate = formatTimezone === 'UTC'
     ? new Date(Date.UTC(parts.year, parts.month - 1, 1))
     : date;
+  const weekdayDate = formatTimezone === 'UTC'
+    ? new Date(Date.UTC(parts.year, parts.month - 1, parts.day))
+    : date;
   let F: string | undefined;
   let M: string | undefined;
+  let D: string | undefined;
+  let l: string | undefined;
+  let offsetSeconds: number | undefined;
 
-  const replacements: Record<string, string> = { Y, m, d, H, i, s, n, j, S, c };
+  const replacements: Record<string, string> = { Y, y, m, d, H, G, h, g, a, A, i, s, n, j, S, c, U };
 
   // Single-pass replacement: match either an escaped char (\X) or a format letter (X).
   // This prevents substituted values from being re-processed by subsequent replacements.
-  // Month-name formatters are only created when F/M actually appears.
-  return format.replace(/\\(.)|(Y|m|d|H|i|s|n|j|S|F|M|c)/g, (match, escaped, token) => {
+  // Month/weekday formatters are only created when F/M/D/l actually appears.
+  return format.replace(/\\(.)|(Y|y|m|d|H|G|h|g|a|A|i|s|n|j|S|F|M|D|l|c|U|O|P)/g, (match, escaped, token) => {
     if (escaped !== undefined) {
       // \X — output the literal character X (strips the backslash)
       return escaped;
@@ -263,6 +323,18 @@ export function formatDate(
     if (token === 'M') {
       M ??= getMonthFormatter(locale, formatTimezone, 'short').format(monthDate);
       return M;
+    }
+    if (token === 'D') {
+      D ??= getWeekdayFormatter(locale, formatTimezone, 'short').format(weekdayDate);
+      return D;
+    }
+    if (token === 'l') {
+      l ??= getWeekdayFormatter(locale, formatTimezone, 'long').format(weekdayDate);
+      return l;
+    }
+    if (token === 'O' || token === 'P') {
+      offsetSeconds ??= getTimezoneOffsetSeconds(formatTimezone, unixSeconds);
+      return formatOffsetToken(offsetSeconds, token === 'P');
     }
     return replacements[token] ?? match;
   });

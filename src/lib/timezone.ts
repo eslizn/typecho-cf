@@ -266,6 +266,20 @@ export function parseDateTimeLocalToTimestamp(
   return utcGuess - offsets[0];
 }
 
+/** UTC bounds of a calendar year in the site's timezone. */
+export function getYearBounds(year: number, timezone: TimezoneSetting) {
+  if (!Number.isSafeInteger(year) || year < 1970 || year > 9998) {
+    return { start: null, end: null };
+  }
+  const startOf = (y: number) => parseDateTimeLocalToTimestamp(
+    `${String(y).padStart(4, '0')}-01-01T00:00`, timezone,
+  );
+  return {
+    start: startOf(year),
+    end: startOf(year + 1),
+  };
+}
+
 /** UTC bounds of a calendar month in the site's timezone. */
 export function getMonthBounds(year: number, month: number, timezone: TimezoneSetting) {
   const startOf = (y: number, m: number) => parseDateTimeLocalToTimestamp(
@@ -275,6 +289,21 @@ export function getMonthBounds(year: number, month: number, timezone: TimezoneSe
     start: startOf(year, month),
     end: month === 12 ? startOf(year + 1, 1) : startOf(year, month + 1),
   };
+}
+
+/** UTC bounds of a calendar day in the site's timezone. */
+export function getDayBounds(year: number, month: number, day: number, timezone: TimezoneSetting) {
+  const start = parseDateTimeLocalToTimestamp(
+    `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}T00:00`,
+    timezone,
+  );
+  if (start === null) return { start: null, end: null };
+  const nextUtc = new Date(Date.UTC(year, month - 1, day + 1));
+  const end = parseDateTimeLocalToTimestamp(
+    `${String(nextUtc.getUTCFullYear()).padStart(4, '0')}-${String(nextUtc.getUTCMonth() + 1).padStart(2, '0')}-${String(nextUtc.getUTCDate()).padStart(2, '0')}T00:00`,
+    timezone,
+  );
+  return { start, end };
 }
 
 /** Format a region-bearing IANA ID for the settings list without runtime ICU work. */

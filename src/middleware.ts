@@ -2,6 +2,8 @@ import { defineMiddleware } from 'astro:middleware';
 import { schema } from '@/db';
 import { applyFilter, doHook, isPluginAdminPath, isPluginRoute, isReservedPluginAdminPath } from '@/lib/plugin';
 import { hasAuthCookies } from '@/lib/auth';
+import { hasContentPasswordCookie } from '@/lib/content-password';
+import { hasUnapprovedCommentCookie } from '@/lib/pending-comment';
 import { createAdminErrorRedirect, getAdminUserForFlash, isAdminHtmlFormRequest, adminFallbackForApiPath } from '@/lib/admin-flash';
 import { compilePermalinkPattern, decodePathnameForMatching, DEFAULT_PERMALINK_PATTERNS } from '@/lib/permalink-pattern';
 import {
@@ -13,10 +15,20 @@ import { parsePositiveInteger } from '@/lib/input';
 import { eq, and, inArray } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
 import { isCacheablePublicPath, matchCacheSafely, normalizeCacheKeyUrl } from '@/lib/cache';
-import { isContentPathAllowed, MONTH_ARCHIVE_PATH } from '@/lib/content-path';
+import {
+  ATTACHMENT_PATH,
+  BLOG_ARCHIVE_PATH,
+  DAY_ARCHIVE_PATH,
+  isContentPathAllowed,
+  isFrontArchiveEnabled,
+  MONTH_ARCHIVE_PATH,
+  YEAR_ARCHIVE_PATH,
+} from '@/lib/content-path';
+import { buildCategoryDirectoryMap } from '@/lib/category-tree';
 import type { I18nMessage } from '@/lib/i18n';
 import { i18nMessage, normalizeI18nMessage } from '@/lib/i18n';
 import { getThemeTranslationCatalogVersion } from '@/lib/theme';
+import { THEME_PREVIEW_QUERY_PARAM } from '@/lib/theme-preview';
 
 // Plugin loader registration (generated at build time by plugin-loader.ts).
 // Statically imported so the lazy plugin loader table exists before the first
@@ -34,7 +46,10 @@ const BUILT_IN_ROUTES = [
   /^\/contents\/\d+\/?$/,       // unified content entry (post/page rewrite target)
   /^\/category\/[^/]+\/?$/,     // category default form + rewrite target
   /^\/category\/[^/]+\/feed\.xml$/, // category feed
+  YEAR_ARCHIVE_PATH,
   MONTH_ARCHIVE_PATH,
+  DAY_ARCHIVE_PATH,
+  ATTACHMENT_PATH,
   /^\/tag\//,
   /^\/author\//,
   /^\/search\//,
@@ -81,23 +96,56 @@ export const onRequest = defineMiddleware(async (context, next) => {
 
   // Fixed system surfaces claim their paths before cache lookup and plugin
   // dispatch. This keeps route-priority decisions consistent across layers.
-  const isBuiltInRoute = BUILT_IN_ROUTES.some((re) => re.test(path));
+  const isBuiltInRoute = BUILT_IN_ROUTES.some((re) => re.test(path))
+    || (BLOG_ARCHIVE_PATH.test(path) && isFrontArchiveEnabled(options));
   const isPluginMatchedRoute = isPluginRoute(originalPath, pluginCtx.routeClaims)
     || isPluginRoute(path, pluginCtx.routeClaims);
 
-  // ── Edge Cache Layer ──────────────────────────────────────────────────────
+  // Typecho supports `?s=<keywords>` search redirect from any public frontend page.
   const isGetRequest = context.request.method === 'GET';
-  const hasAuth = hasAuthCookies(context.request.headers.get('cookie'));
+  if (
+    isGetRequest &&
+    !context.locals._permalinkRewrite &&
+    !isPluginMatchedRoute &&
+    !path.startsWith('/admin') &&
+    !path.startsWith('/api/') &&
+    !path.startsWith('/feed') &&
+    !path.startsWith('/usr/')
+  ) {
+    const searchQuery = target.originalUrl.searchParams.get('s')?.trim();
+    if (searchQuery) {
+      const previewTheme = target.originalUrl.searchParams.get(THEME_PREVIEW_QUERY_PARAM);
+      const previewQuery = previewTheme
+        ? `?${THEME_PREVIEW_QUERY_PARAM}=${encodeURIComponent(previewTheme)}`
+        : '';
+      return await finalizeRequestResponse(
+        new Response(null, {
+          status: 302,
+          headers: { Location: `/search/${encodeURIComponent(searchQuery)}/${previewQuery}` },
+        }),
+        { request: context.request, pluginCtx, i18n, resolvedLocale, autoLocale },
+      );
+    }
+  }
+
+  // ── Edge Cache Layer ──────────────────────────────────────────────────────
+  const requestCookieHeader = context.request.headers.get('cookie');
+  const hasAuth = hasAuthCookies(requestCookieHeader);
   // Capability-compatible HTTP surfaces authenticate with Bearer tokens. A
   // public cache hit must never bypass that authorization header.
   const hasAuthorization = context.request.headers.has('authorization');
-  const hasContentPassword = target.originalUrl.searchParams.has('password');
+  const hasContentPassword =
+    target.originalUrl.searchParams.has('password')
+    || target.originalUrl.searchParams.has('password_error')
+    || hasContentPasswordCookie(requestCookieHeader);
+  const hasPendingComment = hasUnapprovedCommentCookie(requestCookieHeader);
   const isCacheable =
     options.cacheEnabled &&
     isGetRequest &&
     !hasAuth &&
     !hasAuthorization &&
     !hasContentPassword &&
+    !hasPendingComment &&
     // path is the pagination-normalized effective path. The cacheable URL
     // space follows the admin permalink settings (post/page/category) plus
     // the fixed public surfaces; admin/api/usr are guarded inside the policy.
@@ -243,6 +291,23 @@ export const onRequest = defineMiddleware(async (context, next) => {
 
           if (match.groups.slug) {
             slug = match.groups.slug;
+          } else if (match.groups.directory) {
+            const normalizedDir = match.groups.directory.replace(/^\/+|\/+$/g, '');
+            const allCategories = await db
+              .select({
+                mid: schema.metas.mid,
+                name: schema.metas.name,
+                slug: schema.metas.slug,
+                parent: schema.metas.parent,
+                order: schema.metas.order,
+              })
+              .from(schema.metas)
+              .where(eq(schema.metas.type, 'category'));
+            const directoryMap = buildCategoryDirectoryMap(allCategories);
+            const matched = allCategories.find((cat) => directoryMap.get(cat.mid) === normalizedDir);
+            if (matched?.slug) {
+              slug = matched.slug;
+            }
           } else if (match.groups.mid) {
             const midNum = parsePositiveInteger(match.groups.mid);
             if (midNum) {
@@ -322,7 +387,13 @@ export const onRequest = defineMiddleware(async (context, next) => {
   if (
     !context.locals._permalinkRewrite &&
     !isPluginMatchedRoute &&
-    !isContentPathAllowed(path, { permalinkPattern: postPattern, pagePattern, categoryPattern })
+    !isContentPathAllowed(path, {
+      permalinkPattern: postPattern,
+      pagePattern,
+      categoryPattern,
+      frontPage: options.frontPage,
+      frontArchive: options.frontArchive,
+    })
   ) {
     return finalizeRequestResponse(new Response(i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 }), {
       request: context.request,

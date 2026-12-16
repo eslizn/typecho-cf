@@ -1,5 +1,6 @@
 ---
 import type { CommentPagination } from '@/lib/comment-page';
+import { buildPageNavigatorItems } from '@/lib/pagination';
 import type { I18n } from '@/lib/i18n';
 
 interface Props {
@@ -10,22 +11,31 @@ interface Props {
 const { pagination, i18n } = Astro.props;
 const replies = pagination.replyPage;
 const t = i18n.t.bind(i18n);
+const navPages = buildPageNavigatorItems(pagination.currentPage, pagination.totalPages);
 ---
 {replies ? (
-  <nav class="page-navigator comment-page-navigator" aria-label={t('theme.comments.replyPagination', {}, 'Reply pagination')}>
-    <a href={replies.backUrl}>{t('theme.comments.backToAll', {}, 'Back to all comments')}</a>
-    {replies.prevUrl && <a class="prev" href={replies.prevUrl} rel="prev">{t('theme.comments.previous', {}, 'Previous')}</a>}
-    <span class="current" aria-current="page">{replies.currentPage}</span>
-    {replies.nextUrl && <a class="next" href={replies.nextUrl} rel="next">{t('theme.comments.next', {}, 'Next')}</a>}
+  <nav aria-label={t('theme.comments.replyPagination', {}, 'Reply pagination')}>
+    <ol class="page-navigator comment-page-navigator">
+      <li><a href={replies.backUrl}>{t('theme.comments.backToAll', {}, 'Back to all comments')}</a></li>
+      {replies.prevUrl && <li class="prev"><a href={replies.prevUrl} rel="prev">{t('theme.comments.previous', {}, 'Previous')}</a></li>}
+      <li class="current"><span aria-current="page">{replies.currentPage}</span></li>
+      {replies.nextUrl && <li class="next"><a href={replies.nextUrl} rel="next">{t('theme.comments.next', {}, 'Next')}</a></li>}
+    </ol>
   </nav>
 ) : pagination.enabled && pagination.totalPages > 1 && (
-  <nav class="page-navigator comment-page-navigator" aria-label={t('theme.comments.ariaLabel', {}, 'Comment pagination')}>
-    {pagination.prevUrl && <a class="prev" href={pagination.prevUrl} rel="prev">{t('theme.comments.previous', {}, 'Previous')}</a>}
-    {pagination.pages.map(page => (
-      page === pagination.currentPage
-        ? <span class="current" aria-current="page">{page}</span>
-        : <a href={pagination.pageUrls[page]}>{page}</a>
-    ))}
-    {pagination.nextUrl && <a class="next" href={pagination.nextUrl} rel="next">{t('theme.comments.next', {}, 'Next')}</a>}
+  <nav aria-label={t('theme.comments.ariaLabel', {}, 'Comment pagination')}>
+    <ol class="page-navigator comment-page-navigator">
+      {pagination.prevUrl && <li class="prev"><a href={pagination.prevUrl} rel="prev">{t('theme.comments.previous', {}, 'Previous')}</a></li>}
+      {navPages.map(item => (
+        item === 'ellipsis' ? (
+          <li><span>...</span></li>
+        ) : item === pagination.currentPage ? (
+          <li class="current"><a href={pagination.pageUrls[item]} aria-current="page">{item}</a></li>
+        ) : (
+          <li><a href={pagination.pageUrls[item]}>{item}</a></li>
+        )
+      ))}
+      {pagination.nextUrl && <li class="next"><a href={pagination.nextUrl} rel="next">{t('theme.comments.next', {}, 'Next')}</a></li>}
+    </ol>
   </nav>
 )}

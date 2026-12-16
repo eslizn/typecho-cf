@@ -47,6 +47,17 @@ const EXTENSION_TO_MIME: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.bmp': 'image/bmp',
   '.avif': 'image/avif',
+  '.tiff': 'image/tiff',
+  '.tif': 'image/tiff',
+  // Media (audio / video)
+  '.mp3': 'audio/mpeg',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.ogg': 'audio/ogg',
+  '.oga': 'audio/ogg',
+  '.ogv': 'video/ogg',
+  '.webm': 'video/webm',
+  '.wav': 'audio/wav',
   // Documents & archives
   '.pdf': 'application/pdf',
   '.zip': 'application/zip',
@@ -57,6 +68,8 @@ const EXTENSION_TO_MIME: Record<string, string> = {
   '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   '.xls': 'application/vnd.ms-excel',
   '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.ppt': 'application/vnd.ms-powerpoint',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 
 /**
@@ -73,19 +86,36 @@ const DANGEROUS_EXTENSIONS = new Set([
   '.py', '.pl', '.rb', '.cgi',
 ]);
 
+const DOC_MIME_TYPES = [
+  'application/pdf',
+  'application/zip',
+  'application/x-rar-compressed',
+  'application/x-7z-compressed',
+  'text/plain',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+];
+
+const MEDIA_MIME_TYPES = [
+  'audio/mpeg',
+  'video/mp4',
+  'video/quicktime',
+  'audio/ogg',
+  'video/ogg',
+  'video/webm',
+  'audio/wav',
+];
+
 const ALLOWED_TYPES: Record<string, string[]> = {
-  image: ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml', 'image/bmp', 'image/avif'],
-  file: [
-    'application/pdf',
-    'application/zip',
-    'application/x-rar-compressed',
-    'application/x-7z-compressed',
-    'text/plain',
-    'application/msword',
-    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    'application/vnd.ms-excel',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  ],
+  image: ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml', 'image/bmp', 'image/avif', 'image/tiff'],
+  media: MEDIA_MIME_TYPES,
+  doc: DOC_MIME_TYPES,
+  // Legacy Typecho-CF macro alias kept for backward compatibility.
+  file: DOC_MIME_TYPES,
 };
 
 /**
@@ -109,17 +139,108 @@ function getExtension(filename: string): string {
   return dotIdx >= 0 ? filename.substring(dotIdx).toLowerCase() : '';
 }
 
+const IMAGE_EXTENSIONS = new Set([
+  'jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'bmp', 'avif', 'tiff', 'tif',
+]);
+
+/**
+ * Resolve a MIME string from stored attachment metadata (supports both full
+ * MIME strings and legacy Typecho extension-only values like `"jpg"`).
+ */
+export function resolveAttachmentMime(meta: Record<string, unknown>): string {
+  const rawMime = typeof meta.mime === 'string' ? meta.mime.trim().toLowerCase() : '';
+  if (rawMime.includes('/')) return rawMime;
+  const rawType = typeof meta.type === 'string' ? meta.type.trim().toLowerCase() : '';
+  if (rawType.includes('/')) return rawType;
+  if (rawType) {
+    const ext = rawType.startsWith('.') ? rawType : `.${rawType}`;
+    if (EXTENSION_TO_MIME[ext]) return EXTENSION_TO_MIME[ext];
+  }
+  const nameOrPath = (typeof meta.name === 'string' && meta.name)
+    || (typeof meta.path === 'string' && meta.path)
+    || '';
+  return getMimeTypeFromExtension(nameOrPath) || '';
+}
+
+/**
+ * Determine whether stored attachment metadata represents an image, covering
+ * both modern MIME types and legacy extension-only records.
+ */
+export function isImageAttachmentMeta(meta: Record<string, unknown>): boolean {
+  if (meta.isImage === true) return true;
+  const rawMime = typeof meta.mime === 'string' ? meta.mime.trim().toLowerCase() : '';
+  if (rawMime.startsWith('image/')) return true;
+  const rawType = typeof meta.type === 'string' ? meta.type.trim().toLowerCase() : '';
+  if (rawType.startsWith('image/')) return true;
+  if (rawType && IMAGE_EXTENSIONS.has(rawType.replace(/^\./, ''))) return true;
+  const name = typeof meta.name === 'string' ? meta.name.toLowerCase() : '';
+  const path = typeof meta.path === 'string' ? meta.path.toLowerCase() : '';
+  for (const candidate of [name, path]) {
+    const ext = getExtension(candidate).slice(1);
+    if (ext && IMAGE_EXTENSIONS.has(ext)) return true;
+  }
+  return false;
+}
+
+/**
+ * Map attachment metadata to Typecho's admin sprite icon class (`mime-*`).
+ * Mirrors `Typecho\Common::mimeIconType()` and matches `admin.css` sprite classes.
+ */
+export function getMimeIconClass(meta: Record<string, unknown>): string {
+  const mime = resolveAttachmentMime(meta);
+  const parts = mime.split('/');
+  if (parts.length < 2) return 'mime-unknow';
+  const [type, stream] = parts;
+  if (!['image', 'video', 'audio', 'text', 'application'].includes(type)) {
+    return 'mime-unknow';
+  }
+  if (
+    stream === 'msword'
+    || stream === 'msaccess'
+    || stream === 'ms-powerpoint'
+    || stream.startsWith('vnd.')
+  ) {
+    return 'mime-office';
+  }
+  if (stream.includes('html') || stream.includes('xml') || stream.includes('wml')) {
+    return 'mime-html';
+  }
+  if (
+    stream.includes('compressed')
+    || stream.includes('zip')
+    || mime === 'application/x-gtar'
+    || mime === 'application/x-tar'
+  ) {
+    return 'mime-archive';
+  }
+  if (type === 'text' && stream.startsWith('x-')) {
+    return 'mime-script';
+  }
+  return `mime-${type}`;
+}
+
 /**
  * Check if a MIME type is allowed.
- * attachmentTypes format: "@image@" means only images, "@image@file@" means images and files.
+ * Supports Typecho's comma-separated attachmentTypes ("@image@,@doc@,mp4"),
+ * legacy concatenated Typecho-CF macros ("@image@file@"), and safe custom
+ * file extensions.
  */
 export function isAllowedType(mimeType: string, attachmentTypes: string): boolean {
-  const types = attachmentTypes.split('@').filter(Boolean);
-  for (const t of types) {
-    const allowed = ALLOWED_TYPES[t];
-    if (allowed && allowed.includes(mimeType)) {
-      return true;
+  if (!mimeType || !attachmentTypes) return false;
+  for (const part of attachmentTypes.split(/[\s,;]+/)) {
+    const trimmed = part.trim().toLowerCase();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('@') && trimmed.endsWith('@')) {
+      for (const group of trimmed.split('@').filter(Boolean)) {
+        const allowed = ALLOWED_TYPES[group];
+        if (allowed && allowed.includes(mimeType)) return true;
+      }
+      continue;
     }
+    const ext = trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
+    if (DANGEROUS_EXTENSIONS.has(ext)) continue;
+    const mapped = EXTENSION_TO_MIME[ext];
+    if (mapped && mapped === mimeType) return true;
   }
   return false;
 }

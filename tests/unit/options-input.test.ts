@@ -87,4 +87,28 @@ describe('parseSiteOptionsInput()', () => {
     expect(() => parse({ pagePattern: '/pages/{year}/' }, '/admin/options-permalink'))
       .toThrow(/Invalid pagePattern/);
   });
+
+  it('rejects blank site titles and supports decimal comment posting intervals', () => {
+    expect(() => parse({ title: '   ' })).toThrow(SiteOptionsInputError);
+    expect(parse({ commentsPostInterval: '0.5' }, '/admin/options-discussion')).toMatchObject({
+      commentsPostInterval: '30',
+    });
+    expect(parse({ commentsPostInterval: '0' }, '/admin/options-discussion')).toMatchObject({
+      commentsPostInterval: '0',
+    });
+  });
+
+  it.each([
+    '/admin/{slug}/',
+    '/api/{cid}/',
+    '/feed/{slug}/',
+    '/usr/{slug}/',
+    '/install/{cid}/',
+    '/contents/{cid}/',
+  ])('rejects permalink pattern colliding with reserved root %s', (pattern) => {
+    expect(() => parse({ permalinkPattern: 'custom', customPattern: pattern }, '/admin/options-permalink'))
+      .toThrow(SiteOptionsInputError);
+    expect(() => parse({ pagePattern: pattern }, '/admin/options-permalink'))
+      .toThrow(SiteOptionsInputError);
+  });
 });

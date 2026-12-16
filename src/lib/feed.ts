@@ -14,6 +14,8 @@ export interface FeedItem {
   author?: string;
   categories?: string[];
   guid?: string;
+  commentsNum?: number;
+  commentsUrl?: string;
 }
 
 export interface FeedConfig {
@@ -33,7 +35,7 @@ export interface FeedConfig {
 export function generateRss2(config: FeedConfig, items: FeedItem[]): string {
   const lastBuild = config.lastBuildDate || new Date();
   return `<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:atom="http://www.w3.org/2005/Atom">
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:slash="http://purl.org/rss/1.0/modules/slash/" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
     <title>${escapeXml(config.title)}</title>
     <link>${escapeXml(config.link)}</link>
@@ -50,6 +52,8 @@ export function generateRss2(config: FeedConfig, items: FeedItem[]): string {
       ${(item.categories || []).map((c) => `<category>${escapeXml(c)}</category>`).join('\n      ')}
       <description>${escapeXml(item.excerpt || item.content)}</description>
       ${item.content ? `<content:encoded><![CDATA[${escapeCData(item.content)}]]></content:encoded>` : ''}
+      ${item.commentsUrl ? `<comments>${escapeXml(item.commentsUrl)}</comments>` : ''}
+      ${typeof item.commentsNum === 'number' ? `<slash:comments>${item.commentsNum}</slash:comments>` : ''}
     </item>`).join('\n    ')}
   </channel>
 </rss>`;
@@ -63,13 +67,14 @@ export function generateAtom(config: FeedConfig, items: FeedItem[]): string {
   return `<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>${escapeXml(config.title)}</title>
-  <link href="${escapeXml(config.link)}"/>
-  <link href="${escapeXml(config.feedUrl)}" rel="self"/>
-  <id>${escapeXml(config.link)}</id>
+  ${config.description ? `<subtitle>${escapeXml(config.description)}</subtitle>` : ''}
+  <link href="${escapeXml(config.link)}" rel="alternate" type="text/html"/>
+  <link href="${escapeXml(config.feedUrl)}" rel="self" type="application/atom+xml"/>
+  <id>${escapeXml(config.feedUrl || config.link)}</id>
   <updated>${updated.toISOString()}</updated>
   ${items.map((item) => `<entry>
     <title>${escapeXml(item.title)}</title>
-    <link href="${escapeXml(item.link)}"/>
+    <link href="${escapeXml(item.link)}" rel="alternate" type="text/html"/>
     <id>${escapeXml(item.guid || item.link)}</id>
     <published>${item.date.toISOString()}</published>
     <updated>${item.date.toISOString()}</updated>

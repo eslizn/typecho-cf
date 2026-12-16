@@ -48,15 +48,13 @@ pre, code {
 code { padding: 2px 4px; color: #B94A48; }
 pre {
   padding: 8px;
-  overflow: hidden;
-  white-space: pre-wrap;
-  word-wrap: break-word;
+  overflow: auto;
+  max-height: 400px;
 }
 pre code {
+  display: block;
   padding: 3px;
   color: #444;
-  white-space: pre-wrap;
-  word-wrap: break-word;
 }
 
 blockquote {
@@ -106,6 +104,7 @@ textarea {
 .post-meta a,
 .post-content a,
 .widget a,
+.widget .logout-form button,
 .comment-content a {
   border-bottom: 1px solid #EEE;
 }
@@ -113,6 +112,7 @@ textarea {
 .post-meta a:hover,
 .post-content a:hover,
 .widget a:hover,
+.widget .logout-form button:hover,
 .comment-content a:hover {
   border-bottom-color: transparent;
 }
@@ -177,16 +177,10 @@ textarea {
   padding: 0;
   width: 24px;
   height: 24px;
-  background: transparent;
-  cursor: pointer;
+  background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23999' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cline x1='21' y1='21' x2='16.65' y2='16.65'/%3E%3C/svg%3E") center center no-repeat;
   direction: ltr;
-  font-size: 0;
-  color: transparent;
-}
-#search button:before {
-  content: "\1F50D";
-  font-size: 14px;
-  color: #999;
+  text-indent: -9999em;
+  cursor: pointer;
 }
 
 
@@ -264,7 +258,8 @@ textarea {
   display: inline-block;
   margin: 0 4px;
 }
-.page-navigator a {
+.page-navigator a,
+.page-navigator span {
   display: inline-block;
   padding: 0 10px;
   height: 30px;
@@ -275,7 +270,8 @@ textarea {
   text-decoration: none;
 }
 
-.page-navigator .current a {
+.page-navigator .current a,
+.page-navigator .current span {
   color: #444;
   background: #EEE;
 }
@@ -336,6 +332,16 @@ textarea {
   float: right;
   margin-top: 15px;
   font-size: .92857em;
+}
+.comment-login-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4em;
+  margin: 1em 0;
+}
+.comment-login-status p {
+  margin: 0;
 }
 #comment-form label {
   display: block;
@@ -511,3 +517,15 @@ img.alignright {
 */
 .invisible {
   visibility: hidden; }
+
+.comment-awaiting-moderation {
+  display: inline-block;
+  margin-left: 8px;
+  font-style: normal;
+  color: #B94A48;
+}
+
+.protected .message.error {
+  color: #B94A48;
+  margin: 0.5em 0;
+}

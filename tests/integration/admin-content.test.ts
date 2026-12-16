@@ -478,7 +478,7 @@ describe('POST /api/admin/content', () => {
       where: eq(schema.contents.type, 'revision'),
     });
     expect(saved).toMatchObject({ title: 'Published', text: 'Live body', type: 'post', status: 'publish', created: 1000 });
-    expect(revision).toMatchObject({ title: 'Edited', text: 'Draft body', type: 'revision', status: 'draft', parent: post.cid });
+    expect(revision).toMatchObject({ title: 'Edited', text: 'Draft body', type: 'revision', status: 'publish', parent: post.cid });
   });
 
   it('restores protected author and type fields after a malicious write filter', async () => {

@@ -85,7 +85,7 @@ describe('POST /api/admin/meta delete (G7-1)', () => {
     expect(remaining).toBeTruthy();
   });
 
-  it('refuses to delete a category that still has posts attached', async () => {
+  it('deletes a non-default category and migrates orphan posts to the default category', async () => {
     const admin = await seedAdmin(testDb, { secret: TEST_SECRET, authCode: TEST_AUTH_CODE });
     const cookie = await makeAuthCookie(testDb, admin.uid, TEST_AUTH_CODE, TEST_SECRET);
 
@@ -112,11 +112,13 @@ describe('POST /api/admin/meta delete (G7-1)', () => {
       url: new URL('https://example.com/api/admin/meta'),
     } as any);
 
-    expect(res.status).toBe(400);
-    const stillThere = await testDb.query.metas.findFirst({ where: eq(schema.metas.mid, inUseMid) });
-    expect(stillThere).toBeTruthy();
+    expect(res.status).toBe(302);
+    const removed = await testDb.query.metas.findFirst({ where: eq(schema.metas.mid, inUseMid) });
+    expect(removed).toBeFalsy();
     const rels = await testDb.select().from(schema.relationships);
-    expect(rels).toHaveLength(1);
+    expect(rels).toEqual([{ cid: post.cid, mid: defaultMid }]);
+    const updatedDefault = await testDb.query.metas.findFirst({ where: eq(schema.metas.mid, defaultMid) });
+    expect(updatedDefault?.count).toBe(1);
   });
 
   it('allows deleting an empty non-default category', async () => {

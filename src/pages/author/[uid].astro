@@ -2,17 +2,17 @@
 import { themeTemplates } from 'virtual:theme-templates';
 import { createContextAlongside } from '@/lib/context';
 import { prepareAuthorData, prepareNotFoundData } from '@/lib/page-data';
+import { parsePositiveInteger } from '@/lib/input';
 import { eq } from 'drizzle-orm';
 import { schema } from '@/db';
 
 const { uid } = Astro.params;
-const uidNum = parseInt(uid || '0', 10);
-if (!uidNum) return Astro.redirect('/');
+const uidNum = parsePositiveInteger(uid);
 
 const [ctx, author] = await createContextAlongside(
   Astro.locals,
   Astro.request,
-  db => db.query.users.findFirst({ where: eq(schema.users.uid, uidNum) }),
+  db => (uidNum ? db.query.users.findFirst({ where: eq(schema.users.uid, uidNum) }) : Promise.resolve(undefined)),
 );
 const { options } = ctx;
 
@@ -21,12 +21,23 @@ const templates = themeTemplates[activeTheme] ?? {};
 const defaultTemplates = themeTemplates['typecho-theme-minimal']!;
 let Component = templates.Archive ?? defaultTemplates.Archive!;
 
-let result = await prepareAuthorData(ctx, uidNum, Astro.request.url, Astro.locals, Astro.url, author);
-if (result instanceof Response) {
-  if (result.status !== 404) return result;
+let result;
+if (!uidNum) {
   Astro.response.status = 404;
   result = await prepareNotFoundData(ctx, Astro.request.url);
   Component = templates.NotFound ?? defaultTemplates.NotFound!;
+} else {
+  result = await prepareAuthorData(ctx, uidNum, Astro.request.url, Astro.locals, Astro.url, author);
+  if (result instanceof Response) {
+    if (result.status !== 404) return result;
+    Astro.response.status = 404;
+    result = await prepareNotFoundData(ctx, Astro.request.url);
+    Component = templates.NotFound ?? defaultTemplates.NotFound!;
+  } else if (result.outOfRange) {
+    Astro.response.status = 404;
+    result = await prepareNotFoundData(ctx, Astro.request.url);
+    Component = templates.NotFound ?? defaultTemplates.NotFound!;
+  }
 }
 ---
 <Component {...result} />

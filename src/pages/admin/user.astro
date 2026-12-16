@@ -2,7 +2,7 @@
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { schema } from '@/db';
 import { PASSWORD_MIN_LENGTH } from '@/lib/constants';
 
@@ -16,24 +16,36 @@ if (!hasPermission(ctx.user!.group || 'visitor', 'administrator')) {
 
 const { db, options, urls, user, csrfToken } = ctx;
 const t = ctx.i18n.t.bind(ctx.i18n);
-const uid = parseInt(Astro.url.searchParams.get('uid') || '0', 10);
+const uidParam = Astro.url.searchParams.get('uid');
+const uid = uidParam ? parseInt(uidParam, 10) : 0;
 
 let editUser: any = null;
 let isEdit = false;
+let isMasterAdmin = false;
 
-if (uid) {
-  editUser = await db.query.users.findFirst({
-    where: eq(schema.users.uid, uid),
-  });
-  if (editUser) isEdit = true;
+if (uidParam !== null) {
+  if (!Number.isSafeInteger(uid) || uid <= 0) {
+    return new Response(t('admin.user.notFound', {}, 'The user does not exist.'), { status: 404 });
+  }
+  const [[foundUser], [masterRow]] = await db.batch([
+    db.select().from(schema.users).where(eq(schema.users.uid, uid)).limit(1),
+    db.select({ minUid: sql<number | null>`MIN(${schema.users.uid})` }).from(schema.users),
+  ]);
+  editUser = foundUser ?? null;
+  if (!editUser) {
+    return new Response(t('admin.user.notFound', {}, 'The user does not exist.'), { status: 404 });
+  }
+  isEdit = true;
+  isMasterAdmin = masterRow?.minUid === editUser.uid && editUser.group === 'administrator';
 }
 
 const groups = [
-  { value: 'administrator', label: t('admin.option.administrator', {}, 'Administrator') },
-  { value: 'editor', label: t('admin.option.editor', {}, 'Editor') },
-  { value: 'contributor', label: t('admin.option.contributor', {}, 'Contributor') },
   { value: 'subscriber', label: t('admin.option.subscriber', {}, 'Subscriber') },
+  { value: 'contributor', label: t('admin.option.contributor', {}, 'Contributor') },
+  { value: 'editor', label: t('admin.option.editor', {}, 'Editor') },
+  { value: 'administrator', label: t('admin.option.administrator', {}, 'Administrator') },
 ];
+const selectedGroup = editUser?.group || 'subscriber';
 ---
 <Admin title={isEdit ? t('admin.page.editUser', {}, 'Edit user') : t('admin.page.newUser', {}, 'Add user')} options={options} urls={urls} user={user} activeMenu="manage-users" pluginCtx={ctx}>
   <div class="col-mb-12 col-tb-8 col-tb-offset-2" role="form">
@@ -44,13 +56,13 @@ const groups = [
 
       <ul class="typecho-option">
         <li>
-          <label for="name" class="typecho-label">{t('admin.field.username', {}, 'Username')} *</label>
+          <label for="name" class="typecho-label required">{t('admin.field.username', {}, 'Username')}</label>
           <p><input type="text" id="name" name="name" class="text w-100" value={editUser?.name || ''}
-            readonly={isEdit} required /></p>
+            minlength="2" maxlength="32" readonly={isEdit} required /></p>
           <p class="description">{isEdit ? t('admin.description.usernameImmutable', {}, 'The username cannot be changed after creation.') : t('admin.description.loginUsername', {}, 'The name used to sign in.')}</p>
         </li>
         <li>
-          <label for="mail" class="typecho-label">{t('admin.field.email', {}, 'Email')} *</label>
+          <label for="mail" class="typecho-label required">{t('admin.field.email', {}, 'Email')}</label>
           <p><input type="email" id="mail" name="mail" class="text w-100" value={editUser?.mail || ''} required /></p>
           <p class="description">{t('admin.description.userContact', {}, "This email address is used as the user's contact address.")}</p>
         </li>
@@ -67,12 +79,14 @@ const groups = [
         <li>
           <label for="group" class="typecho-label">{t('admin.field.userGroup', {}, 'User group')}</label>
           <p>
-            <select id="group" name="group">
+            <select id="group" name="group" disabled={isMasterAdmin}>
               {groups.map(g => (
-                <option value={g.value} selected={editUser?.group === g.value}>{g.label}</option>
+                <option value={g.value} selected={selectedGroup === g.value}>{g.label}</option>
               ))}
             </select>
+            {isMasterAdmin && <input type="hidden" name="group" value="administrator" />}
           </p>
+          {isMasterAdmin && <p class="description">{t('admin.user.masterAdminProtected', {}, 'The primary administrator cannot be demoted.')}</p>}
         </li>
       </ul>
 
@@ -80,14 +94,14 @@ const groups = [
         <h3>{t('admin.field.password', {}, 'Password')}</h3>
         <ul class="typecho-option">
           <li>
-            <label for="password" class="typecho-label">{isEdit ? t('admin.field.newPassword', {}, 'New password') : `${t('admin.field.password', {}, 'Password')} *`}</label>
+            <label for="password" class:list={['typecho-label', { required: !isEdit }]}>{isEdit ? t('admin.field.newPassword', {}, 'New password') : t('admin.field.password', {}, 'Password')}</label>
             <p><input type="password" id="password" name="password" class="text w-100" autocomplete="new-password"
               minlength={PASSWORD_MIN_LENGTH} required={!isEdit} /></p>
             <p class="description">{isEdit ? t('admin.description.passwordKeep', {}, 'Leave blank to keep the current password.') : t('admin.description.passwordStrength', { count: PASSWORD_MIN_LENGTH }, `Use at least ${PASSWORD_MIN_LENGTH} characters and avoid an easy-to-guess password.`)}</p>
           </li>
           <li>
-            <label for="confirm" class="typecho-label">{t('admin.field.confirmPassword', {}, 'Confirm password')}</label>
-            <p><input type="password" id="confirm" name="confirm" class="text w-100" autocomplete="new-password" minlength={PASSWORD_MIN_LENGTH} /></p>
+            <label for="confirm" class:list={['typecho-label', { required: !isEdit }]}>{t('admin.field.confirmPassword', {}, 'Confirm password')}</label>
+            <p><input type="password" id="confirm" name="confirm" class="text w-100" autocomplete="new-password" minlength={PASSWORD_MIN_LENGTH} required={!isEdit} /></p>
             <p class="description">{t('admin.description.passwordConfirm', {}, 'Enter the password again to confirm it.')}</p>
           </li>
         </ul>

@@ -1,33 +1,47 @@
 ---
 import Admin from '@/layouts/Admin.astro';
-import { createContext, requireAuth } from '@/lib/context';
+import { createContext, requirePermission } from '@/lib/context';
+import { hasPermission } from '@/lib/auth';
+import { loadUserWritingOptions } from '@/lib/options';
 import { buildGravatarUrl } from '@/lib/gravatar';
 import { eq, and, sql } from 'drizzle-orm';
 import { schema } from '@/db';
 import { PASSWORD_MIN_LENGTH } from '@/lib/constants';
 import { applyFilterSafely } from '@/lib/plugin';
+import { formatDate } from '@/lib/content';
+import { escapeHtml } from '@/lib/escape';
 
 const ctx = await createContext(Astro.locals, Astro.request);
-const authCheck = requireAuth(ctx);
+const authCheck = requirePermission(ctx, 'subscriber');
 if (authCheck) return authCheck;
 
 const { db, options, urls, user, csrfToken } = ctx;
+const canWrite = hasPermission(user!.group || 'visitor', 'contributor');
 
-// Stats share one D1 round trip; Gravatar hashing is independent CPU work.
-const [stats, gravatarUrl] = await Promise.all([
+// Stats share one D1 round trip; Gravatar hashing and writing prefs run in parallel.
+const [stats, gravatarUrl, writingOptions] = await Promise.all([
   db.batch([
     db.select({ count: sql<number>`count(*)` }).from(schema.contents)
       .where(and(eq(schema.contents.type, 'post'), eq(schema.contents.status, 'publish'), eq(schema.contents.authorId, user!.uid))),
     db.select({ count: sql<number>`count(*)` }).from(schema.comments)
       .innerJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
-      .where(eq(schema.contents.authorId, user!.uid)),
+      .where(and(eq(schema.contents.authorId, user!.uid), eq(schema.comments.status, 'approved'))),
     db.select({ count: sql<number>`count(*)` }).from(schema.metas)
       .where(eq(schema.metas.type, 'category')),
   ]),
   buildGravatarUrl(user!.mail, { size: 220, defaultImage: 'mp' }),
+  canWrite ? loadUserWritingOptions(db, user!.uid, options) : Promise.resolve(null),
 ]);
 const [postCount, commentCount, catCount] = stats;
 const profileBottomHtml = await applyFilterSafely(ctx, 'admin:profile:bottom', '', { options, urls, user, csrfToken, capabilityRuntime: ctx.capabilityRuntime });
+const profileStatsHtml = escapeHtml(ctx.i18n.t('admin.profile.stats', {
+  posts: '__TYPECHO_STAT_POSTS__',
+  comments: '__TYPECHO_STAT_COMMENTS__',
+  categories: '__TYPECHO_STAT_CATEGORIES__',
+}, 'You have {posts} posts, {comments} comments, in {categories} categories.'))
+  .replace('__TYPECHO_STAT_POSTS__', `<em>${Number(postCount[0]?.count || 0)}</em>`)
+  .replace('__TYPECHO_STAT_COMMENTS__', `<em>${Number(commentCount[0]?.count || 0)}</em>`)
+  .replace('__TYPECHO_STAT_CATEGORIES__', `<em>${Number(catCount[0]?.count || 0)}</em>`);
 ---
 <Admin title={ctx.i18n.t('admin.page.profile', {}, 'Profile')} options={options} urls={urls} user={user} activeMenu="profile" pluginCtx={ctx}>
   <div class="col-mb-12 col-tb-3">
@@ -38,13 +52,10 @@ const profileBottomHtml = await applyFilterSafely(ctx, 'admin:profile:bottom', '
     </p>
     <h2>{user!.screenName || user!.name}</h2>
     <p>{user!.name}</p>
-    <p>
-      {ctx.i18n.t('admin.profile.stats', {
-        posts: postCount[0]?.count || 0,
-        comments: commentCount[0]?.count || 0,
-        categories: catCount[0]?.count || 0,
-      }, 'You have {posts} posts, {comments} comments, in {categories} categories.')}
-    </p>
+    <p><Fragment set:html={profileStatsHtml} /></p>
+    {(user!.logged || 0) > 0 && (
+      <p>{ctx.i18n.t('admin.profile.lastLogin', { date: formatDate(user!.logged || 0, 'Y-m-d H:i', options.timezone, ctx.i18n.locale) }, 'Last signed in: {date}')}</p>
+    )}
   </div>
 
   <div class="col-mb-12 col-tb-6 col-tb-offset-1 admin-panel" role="form">
@@ -81,6 +92,56 @@ const profileBottomHtml = await applyFilterSafely(ctx, 'admin:profile:bottom', '
         </ul>
       </form>
     </section>
+
+    {canWrite && writingOptions && (
+      <>
+        <br />
+        <section id="writing-option">
+          <h3>{ctx.i18n.t('admin.profile.writingSettings', {}, 'Writing settings')}</h3>
+          <form method="post" action="/api/admin/profile">
+            <input type="hidden" name="_" value={csrfToken} />
+            <input type="hidden" name="do" value="writing" />
+            <ul class="typecho-option">
+              <li>
+                <label class="typecho-label">{ctx.i18n.t('admin.field.otherSettings', {}, 'Other settings')}</label>
+                <ul>
+                  <li>
+                    <input type="checkbox" id="writing-markdown" name="markdown" value="1" checked={!!writingOptions.markdown} />
+                    <label for="writing-markdown">{ctx.i18n.t('admin.profile.useMarkdown', {}, 'Use Markdown syntax for posts and pages')}</label>
+                  </li>
+                  <li>
+                    <input type="checkbox" id="writing-autoSave" name="autoSave" value="1" checked={!!writingOptions.autoSave} />
+                    <label for="writing-autoSave">{ctx.i18n.t('admin.profile.autoSave', {}, 'Automatically save drafts while writing')}</label>
+                  </li>
+                </ul>
+              </li>
+              <li>
+                <label class="typecho-label">{ctx.i18n.t('admin.profile.defaultPermissions', {}, 'Default permissions')}</label>
+                <ul>
+                  <li>
+                    <input type="checkbox" id="writing-allowComment" name="defaultAllowComment" value="1" checked={!!writingOptions.defaultAllowComment} />
+                    <label for="writing-allowComment">{ctx.i18n.t('admin.field.allowComment', {}, 'Allow comments')}</label>
+                  </li>
+                  <li>
+                    <input type="checkbox" id="writing-allowPing" name="defaultAllowPing" value="1" checked={!!writingOptions.defaultAllowPing} />
+                    <label for="writing-allowPing">{ctx.i18n.t('admin.field.allowPing', {}, 'Allow pings')}</label>
+                  </li>
+                  <li>
+                    <input type="checkbox" id="writing-allowFeed" name="defaultAllowFeed" value="1" checked={!!writingOptions.defaultAllowFeed} />
+                    <label for="writing-allowFeed">{ctx.i18n.t('admin.field.allowFeed', {}, 'Include in feeds')}</label>
+                  </li>
+                </ul>
+              </li>
+            </ul>
+            <ul class="typecho-option typecho-option-submit">
+              <li>
+                <button type="submit" class="btn primary">{ctx.i18n.t('admin.profile.saveWritingSettings', {}, 'Save writing settings')}</button>
+              </li>
+            </ul>
+          </form>
+        </section>
+      </>
+    )}
 
     <br />
 

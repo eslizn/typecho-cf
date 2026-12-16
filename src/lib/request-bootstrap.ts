@@ -62,21 +62,45 @@ export function markRequestAuthenticated(request: Request): void {
   authenticatedRequests.add(request);
 }
 
-/** Resolve Typecho `/page/N/` syntax without short-circuiting middleware. */
+/** Resolve Typecho pagination & comment-page URL syntaxes without short-circuiting middleware. */
 export function resolveRequestTarget(request: Request, locals: App.Locals): RequestTarget {
   const originalUrl = new URL(request.url);
   const effectiveUrl = new URL(originalUrl);
   const originalPath = originalUrl.pathname;
   const method = request.method.toUpperCase();
   const isReadMethod = method === 'GET' || method === 'HEAD';
-  const match = isReadMethod ? originalPath.match(/^(.*)\/page\/(\d+)\/?$/) : null;
   let routeTarget: string | undefined;
 
-  if (match) {
-    const basePath = match[1] || '';
-    (locals as App.Locals & { _page?: number })._page = parsePageNumber(match[2]);
-    effectiveUrl.pathname = basePath === '' ? '/' : `${basePath}/`;
-    routeTarget = `${effectiveUrl.pathname}${originalUrl.search}`;
+  if (isReadMethod) {
+    // 1. Upstream comment pagination: `.../comment-page-{N}/`
+    const commentPageMatch = originalPath.match(/^(.*)\/comment-page-([1-9]\d*)\/?$/);
+    if (commentPageMatch) {
+      const basePath = commentPageMatch[1] || '';
+      const commentPage = parsePageNumber(commentPageMatch[2]);
+      (locals as App.Locals & { _commentPage?: number })._commentPage = commentPage;
+      effectiveUrl.pathname = basePath === '' ? '/' : basePath;
+      effectiveUrl.searchParams.set('commentPage', String(commentPage));
+      routeTarget = `${effectiveUrl.pathname}${effectiveUrl.search}`;
+    } else {
+      // 2. Standard `/page/{N}/` syntax
+      const pageMatch = originalPath.match(/^(.*)\/page\/(\d+)\/?$/);
+      if (pageMatch) {
+        const basePath = pageMatch[1] || '';
+        (locals as App.Locals & { _page?: number })._page = parsePageNumber(pageMatch[2]);
+        effectiveUrl.pathname = basePath === '' ? '/' : `${basePath}/`;
+        routeTarget = `${effectiveUrl.pathname}${originalUrl.search}`;
+      } else {
+        // 3. Upstream Typecho archive pagination: `/category/{slug}/{N}/`, `/tag/{slug}/{N}/`,
+        //    `/author/{uid}/{N}/`, `/search/{q}/{N}/`
+        const upstreamArchiveMatch = originalPath.match(/^\/(category|tag|author|search)\/([^/]+)\/([1-9]\d*)\/?$/);
+        if (upstreamArchiveMatch) {
+          const [, kind, param, pageStr] = upstreamArchiveMatch;
+          (locals as App.Locals & { _page?: number })._page = parsePageNumber(pageStr);
+          effectiveUrl.pathname = `/${kind}/${param}/`;
+          routeTarget = `${effectiveUrl.pathname}${originalUrl.search}`;
+        }
+      }
+    }
   }
 
   return {

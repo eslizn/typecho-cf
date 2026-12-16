@@ -2,23 +2,91 @@ import type { APIRoute } from 'astro';
 import { schema, type Database } from '@/db';
 import { buildPermalink } from '@/lib/content';
 import { permalinkCategorySql } from '@/lib/permalink-category';
-import { renderCommentText, renderContent } from '@/lib/markdown';
-import { generateRss2, generateAtom, generateRss1, type FeedItem } from '@/lib/feed';
+import { renderCommentText, renderContent, stripHtmlTags } from '@/lib/markdown';
+import { type FeedItem } from '@/lib/feed';
 import { applyFilterSafely } from '@/lib/plugin';
-import { clampFeedItems, getFeedRuntime, renderFeedResponse } from '@/lib/feed-helpers';
-import { eq, and, desc, getTableColumns, lte, sql, or } from 'drizzle-orm';
+import {
+  clampFeedItems,
+  generateAuthorFeedResponse,
+  generateCategoryFeedResponse,
+  generateTagFeedResponse,
+  getFeedRuntime,
+  loadPostFeedEnrichment,
+  renderFeedDocument,
+  renderFeedResponse,
+  type FeedFormat,
+} from '@/lib/feed-helpers';
+import { parsePositiveInteger } from '@/lib/input';
+import { eq, and, desc, getTableColumns, lte, or } from 'drizzle-orm';
 import { publicFeedCondition, publishedPostCondition } from '@/lib/content-visibility';
 
-export const GET: APIRoute = async ({ request, locals, params }) => {
-  const { db, options, urls, pluginCtx, i18n, autoLocale } = await getFeedRuntime(locals, request);
+function parseFeedFormatPrefix(prefix: string | undefined): FeedFormat {
+  if (prefix === 'atom') return 'atom';
+  if (prefix === 'rss') return 'rss1';
+  return 'rss2';
+}
 
-  const type = params.type || '';
-  const isComments = type.includes('comments');
-  const isAtom = type.startsWith('atom');
-  const isRss1 = type.startsWith('rss');
+export const GET: APIRoute = async ({ request, locals, params }) => {
+  const runtime = await getFeedRuntime(locals, request);
+  const { db, options, urls, pluginCtx, i18n, autoLocale } = runtime;
+
+  const rawType = (params.type || '').replace(/^\/+|\/+$/g, '');
+
+  // Typecho sub-channel feed URLs: /feed/(atom|rss|rss2)?/(category|tag|author)/<id>
+  const subChannelMatch = rawType.match(/^(?:(atom|rss|rss2)\/)?(category|tag|author)\/([^/]+)$/);
+  if (subChannelMatch) {
+    const [, formatPrefix, kind, rawValue] = subChannelMatch;
+    const format = parseFeedFormatPrefix(formatPrefix);
+    const decodedValue = (() => {
+      try { return decodeURIComponent(rawValue); } catch { return rawValue; }
+    })();
+    const feedUrl = `${urls.siteUrl}/feed/${rawType}/`;
+    if (kind === 'category') {
+      return generateCategoryFeedResponse(runtime, request, decodedValue, format, feedUrl);
+    }
+    if (kind === 'tag') {
+      return generateTagFeedResponse(runtime, request, decodedValue, format, feedUrl);
+    }
+    const uid = parsePositiveInteger(decodedValue);
+    if (!uid) return new Response(i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 });
+    return generateAuthorFeedResponse(runtime, request, uid, format, feedUrl);
+  }
+
+  let isComments = false;
+  let format: FeedFormat;
+  switch (rawType) {
+    case '':
+    case 'rss2':
+      format = 'rss2';
+      break;
+    case 'rss':
+      format = 'rss1';
+      break;
+    case 'atom':
+      format = 'atom';
+      break;
+    case 'comments':
+    case 'comments/rss2':
+    case 'rss2/comments':
+      isComments = true;
+      format = 'rss2';
+      break;
+    case 'rss/comments':
+    case 'comments/rss':
+      isComments = true;
+      format = 'rss1';
+      break;
+    case 'atom/comments':
+    case 'comments/atom':
+      isComments = true;
+      format = 'atom';
+      break;
+    default:
+      return new Response(i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 });
+  }
 
   if (isComments) {
-    return generateCommentsFeed(request, db, options, urls, pluginCtx, i18n, autoLocale, isAtom, isRss1);
+    return generateCommentsFeed(request, db, options, urls, pluginCtx, i18n, autoLocale, format);
   }
 
   // Posts feed
@@ -38,101 +106,53 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
     .orderBy(desc(schema.contents.created))
     .limit(feedLimit);
 
-  // Fetch authors and categories in one D1 round trip (guarding empty authorIds
-  // so posts with authorId=0/null never generate invalid `IN ()` SQL).
-  const authorIds = [...new Set(posts.map((p) => p.authorId).filter((id): id is number => typeof id === 'number' && id > 0))];
-  const postIds = posts.map((p) => p.cid);
-  let authors: Array<{ uid: number; name: string | null; screenName: string | null }> = [];
-  let catData: Array<{ cid: number; name: string | null }> = [];
-  if (postIds.length > 0) {
-    const catQuery = db
-      .select({ cid: schema.relationships.cid, name: schema.metas.name })
-      .from(schema.relationships)
-      .innerJoin(schema.metas, eq(schema.relationships.mid, schema.metas.mid))
-      .where(
-        and(
-          sql`${schema.relationships.cid} IN (${sql.join(postIds.map(id => sql`${id}`), sql`, `)})`,
-          eq(schema.metas.type, 'category')
-        )
-      );
-    if (authorIds.length > 0) {
-      [authors, catData] = await db.batch([
-        db
-          .select({
-            uid: schema.users.uid,
-            name: schema.users.name,
-            screenName: schema.users.screenName,
-          })
-          .from(schema.users)
-          .where(sql`${schema.users.uid} IN (${sql.join(authorIds.map(id => sql`${id}`), sql`, `)})`),
-        catQuery,
-      ]);
-    } else {
-      catData = await catQuery;
-    }
-  }
-  const authorMap = new Map(authors.map((a) => [a.uid, a]));
-  const postCats = new Map<number, string[]>();
-  for (const row of catData) {
-    if (!postCats.has(row.cid)) postCats.set(row.cid, []);
-    if (row.name) postCats.get(row.cid)!.push(row.name);
-  }
+  const { authorMap, postCats } = await loadPostFeedEnrichment(db, posts);
 
   const config = {
     title: options.title,
     description: options.description,
     link: urls.siteUrl,
-    feedUrl: isAtom ? urls.feedAtomUrl : isRss1 ? urls.feedRssUrl : urls.feedUrl,
+    feedUrl: format === 'atom' ? urls.feedAtomUrl : format === 'rss1' ? urls.feedRssUrl : urls.feedUrl,
     i18n,
     lastBuildDate: posts[0] ? new Date((posts[0].created || 0) * 1000) : new Date(),
   };
 
   const items: FeedItem[] = [];
   for (const post of posts) {
-    const author = authorMap.get(post.authorId || 0);
     // G7-6: distinguish description (always the excerpt) from
     // content:encoded (full body, only when feedFullText is on). The
     // legacy code emitted the full body in both fields when feedFullText
     // was enabled, doubling the payload.
     const rendered = renderContent(post.text || '');
     const cats = postCats.get(post.cid) || [];
+    const link = buildPermalink(
+      post,
+      urls.siteUrl,
+      options.permalinkPattern as string | undefined,
+      undefined,
+      options.timezone,
+    );
     let item: FeedItem = {
       title: post.title || i18n.t('feed.untitled', {}, 'Untitled'),
-      link: buildPermalink(
-        post,
-        urls.siteUrl,
-        options.permalinkPattern as string | undefined,
-        undefined,
-        options.timezone,
-      ),
+      link,
       content: options.feedFullText ? rendered.html : '',
       excerpt: rendered.plainExcerpt,
       date: new Date((post.created || 0) * 1000),
-      author: author?.screenName || author?.name || undefined,
+      author: post.authorId ? authorMap.get(post.authorId) : undefined,
       categories: cats,
+      commentsNum: post.commentsNum ?? 0,
+      commentsUrl: `${link}#comments`,
     };
     // Apply feed:item filter — plugins can modify each feed item
     item = await applyFilterSafely(pluginCtx, 'feed:item', item, { i18n, capabilityRuntime: pluginCtx.capabilityRuntime });
     items.push(item);
   }
 
-  let xml: string;
-  let contentType: string;
-
-  if (isAtom) {
-    xml = generateAtom(config, items);
-    contentType = 'application/atom+xml; charset=utf-8';
-  } else if (isRss1) {
-    xml = generateRss1(config, items);
-    contentType = 'application/rdf+xml; charset=utf-8';
-  } else {
-    xml = generateRss2(config, items);
-    contentType = 'application/rss+xml; charset=utf-8';
-  }
+  const { xml, contentType } = renderFeedDocument(config, items, format);
 
   return renderFeedResponse(pluginCtx, xml, contentType, {
     requestUrl: new URL(request?.url || urls.feedUrl || urls.siteUrl || 'http://localhost/'),
-    type,
+    type: rawType,
     options,
     urls,
     i18n,
@@ -149,8 +169,7 @@ async function generateCommentsFeed(
   pluginCtx: Parameters<typeof applyFilterSafely>[0],
   i18n: import('@/lib/i18n').I18n,
   autoLocale: boolean,
-  isAtom: boolean,
-  isRss1: boolean
+  format: FeedFormat,
 ) {
   const feedLimit = clampFeedItems(options.feedItems);
   const whereConditions = [
@@ -175,7 +194,7 @@ async function generateCommentsFeed(
     title: i18n.t('feed.comments.title', { siteTitle: options.title }, `${options.title} - Recent comments`),
     description: i18n.t('feed.comments.description', { siteTitle: options.title }, `Recent comments on ${options.title}`),
     link: urls.siteUrl,
-    feedUrl: isAtom ? urls.commentsFeedAtomUrl : isRss1 ? urls.commentsFeedRssUrl : urls.commentsFeedUrl,
+    feedUrl: format === 'atom' ? urls.commentsFeedAtomUrl : format === 'rss1' ? urls.commentsFeedRssUrl : urls.commentsFeedUrl,
     i18n,
     lastBuildDate: recentRows[0] ? new Date((recentRows[0].comment.created || 0) * 1000) : new Date(),
   };
@@ -186,6 +205,8 @@ async function generateCommentsFeed(
   };
   const items: FeedItem[] = [];
   for (const { comment, content, category } of recentRows) {
+    const renderedComment = renderCommentText(comment.text || '', commentRenderOptions);
+    const plainExcerpt = stripHtmlTags(renderedComment).replace(/\s+/g, ' ').trim();
     let item: FeedItem = {
       title: i18n.t('feed.comment.title', { author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous') }, `${comment.author || 'Anonymous'}'s comment`),
       link: `${buildPermalink(
@@ -195,7 +216,8 @@ async function generateCommentsFeed(
         options.pagePattern as string | undefined,
         options.timezone,
       )}#comment-${comment.coid}`,
-      content: renderCommentText(comment.text || '', commentRenderOptions),
+      content: renderedComment,
+      excerpt: plainExcerpt,
       date: new Date((comment.created || 0) * 1000),
       author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous'),
     };
@@ -203,19 +225,7 @@ async function generateCommentsFeed(
     items.push(item);
   }
 
-  let xml: string;
-  let contentType: string;
-
-  if (isAtom) {
-    xml = generateAtom(config, items);
-    contentType = 'application/atom+xml; charset=utf-8';
-  } else if (isRss1) {
-    xml = generateRss1(config, items);
-    contentType = 'application/rdf+xml; charset=utf-8';
-  } else {
-    xml = generateRss2(config, items);
-    contentType = 'application/rss+xml; charset=utf-8';
-  }
+  const { xml, contentType } = renderFeedDocument(config, items, format);
 
   return renderFeedResponse(pluginCtx, xml, contentType, {
     requestUrl: new URL(request?.url || urls.commentsFeedUrl || urls.siteUrl || 'http://localhost/'),

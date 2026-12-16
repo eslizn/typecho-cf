@@ -49,5 +49,15 @@
   "theme.notFound.description": "The page you are looking for has been moved or deleted. Would you like to search?",
   "theme.footer.poweredBy": "Powered by",
   "theme.footer.poweredBySuffix": "",
-  "theme.password.protected": "Password protected"
+  "theme.password.protected": "Password protected",
+  "theme.content.passwordError": "Incorrect password. Please try again.",
+  "theme.comments.awaitingModeration": "Your comment is awaiting moderation.",
+  "theme.typecho-theme-minimal.config.logoUrl.label": "Site Logo URL",
+  "theme.typecho-theme-minimal.config.logoUrl.description": "Enter an image URL to display a logo in the site header instead of plain text.",
+  "theme.typecho-theme-minimal.config.sidebarBlock.label": "Sidebar Display",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowRecentPosts": "Show recent posts",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowRecentComments": "Show recent comments",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowCategory": "Show categories",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowArchive": "Show archives",
+  "theme.typecho-theme-minimal.config.sidebarBlock.option.ShowOther": "Show other links"
 }

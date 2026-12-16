@@ -133,6 +133,9 @@ function buildPagination(
     ? Math.min(Math.max(1, requestedPage ?? defaultPage), totalPages)
     : 1;
   const pages = visiblePages(currentPage, totalPages);
+  const urlPages = new Set<number>(pages);
+  urlPages.add(1);
+  urlPages.add(totalPages);
   return {
     enabled,
     currentPage,
@@ -140,7 +143,7 @@ function buildPagination(
     totalComments,
     pageSize,
     pages,
-    pageUrls: Object.fromEntries(pages.map(page => [page, pageUrl(requestUrl, page, defaultPage)])),
+    pageUrls: Object.fromEntries([...urlPages].map(page => [page, pageUrl(requestUrl, page, defaultPage)])),
     prevUrl: currentPage > 1 ? pageUrl(requestUrl, currentPage - 1, defaultPage) : null,
     nextUrl: currentPage < totalPages ? pageUrl(requestUrl, currentPage + 1, defaultPage) : null,
   };

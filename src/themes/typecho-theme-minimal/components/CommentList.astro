@@ -25,16 +25,28 @@ const maxDepth = Math.max(1, Number(commentOptions.maxNestingLevels) || 5);
 const canReply = commentOptions.threaded && commentOptions.allowComment && depth < maxDepth - 1;
 const canNest = commentOptions.threaded && depth < maxDepth - 1;
 ---
-{comments.map((node) => (
-  <li class="comment-body" id={`comment-${node.coid}`}>
+{comments.map((node, index) => {
+  const isTrackbackOrPingback = node.type === 'trackback' || node.type === 'pingback';
+  const isWaiting = node.status === 'waiting';
+  const liClasses = [
+    'comment-body',
+    depth > 0 ? 'comment-child' : 'comment-parent',
+    depth > 0 ? (depth % 2 === 1 ? 'comment-level-odd' : 'comment-level-even') : '',
+    index % 2 === 0 ? 'comment-odd' : 'comment-even',
+    node.isPostAuthor ? 'comment-by-author' : (node.isRegisteredUser ? 'comment-by-user' : ''),
+    isWaiting ? 'comment-awaiting' : '',
+  ].filter(Boolean);
+  return (
+  <li class={liClasses.join(' ')} id={`comment-${node.coid}`}>
     <div class="comment-author">
-      {commentOptions.showAvatar && (
+      {commentOptions.showAvatar && !isTrackbackOrPingback && (
         <img
           class="avatar"
           src={gravatarMap[node.coid] || `https://gravatar.com/avatar/?d=identicon&s=40`}
           alt={node.author}
           width="40"
           height="40"
+          loading="lazy"
         />
       )}
       <cite class="fn">
@@ -46,15 +58,22 @@ const canNest = commentOptions.threaded && depth < maxDepth - 1;
       </cite>
     </div>
     <div class="comment-meta">
-      <time datetime={new Date(node.created * 1000).toISOString()}>
-        {formatDate(node.created, commentOptions.dateFormat, commentOptions.timezone, i18n.locale)}
-      </time>
+      <a href={`${permalink}#comment-${node.coid}`}>
+        <time datetime={new Date(node.created * 1000).toISOString()}>
+          {formatDate(node.created, commentOptions.dateFormat, commentOptions.timezone, i18n.locale)}
+        </time>
+      </a>
+      {isWaiting && (
+        <em class="comment-awaiting-moderation">
+          {i18n.t('theme.comments.awaitingModeration', {}, 'Your comment is awaiting moderation.')}
+        </em>
+      )}
     </div>
     <div class="comment-content" set:html={node.text} />
-    {canReply && (
+    {canReply && !isWaiting && (
       <div class="comment-reply">
         <a href="#respond" data-coid={node.coid} class="comment-reply-link" rel="nofollow"
-          onclick={`return TypechoComment.reply('comment-${node.coid}', ${node.coid})`}>{i18n.t('theme.comments.reply', {}, 'Reply')}</a>
+          onclick={`return TypechoComment.reply('comment-${node.coid}', ${node.coid}, this)`}>{i18n.t('theme.comments.reply', {}, 'Reply')}</a>
       </div>
     )}
     {node.repliesUrl && (
@@ -75,4 +94,5 @@ const canNest = commentOptions.threaded && depth < maxDepth - 1;
       </div>
     )}
   </li>
-))}
+  );
+})}

@@ -1,0 +1,104 @@
+---
+import type { computeUrls } from '@/lib/options';
+import type { SidebarData } from '@/lib/sidebar';
+import type { UserRow } from '@/lib/context';
+import type { I18n } from '@/lib/i18n';
+
+interface Props {
+  sidebarData: SidebarData;
+  urls: ReturnType<typeof computeUrls>;
+  user: UserRow | null;
+  isLoggedIn: boolean;
+  themeConfig?: Record<string, unknown>;
+  i18n: I18n;
+}
+
+const {
+  sidebarData,
+  urls,
+  user,
+  isLoggedIn,
+  themeConfig = {},
+  i18n,
+} = Astro.props;
+
+const t = i18n.t.bind(i18n);
+const DEFAULT_BLOCKS = [
+  'ShowRecentPosts',
+  'ShowRecentComments',
+  'ShowCategory',
+  'ShowArchive',
+  'ShowOther',
+];
+const enabledBlocks = new Set(
+  Array.isArray(themeConfig.sidebarBlock)
+    ? themeConfig.sidebarBlock.map(String)
+    : DEFAULT_BLOCKS,
+);
+const show = (block: string) => enabledBlocks.has(block);
+---
+{sidebarData && (
+  <div class="col-mb-12 col-offset-1 col-3 kit-hidden-tb" id="secondary" role="complementary">
+    {show('ShowRecentPosts') && sidebarData.recentPosts && sidebarData.recentPosts.length > 0 && (
+      <section class="widget">
+        <h3 class="widget-title">{t('theme.sidebar.recentPosts', {}, 'Recent posts')}</h3>
+        <ul class="widget-list">
+          {sidebarData.recentPosts.map((p) => (
+            <li><a href={p.permalink}>{p.title}</a></li>
+          ))}
+        </ul>
+      </section>
+    )}
+    {show('ShowRecentComments') && sidebarData.recentComments && sidebarData.recentComments.length > 0 && (
+      <section class="widget">
+        <h3 class="widget-title">{t('theme.sidebar.recentComments', {}, 'Recent comments')}</h3>
+        <ul class="widget-list">
+          {sidebarData.recentComments.map((c) => (
+            <li><a href={c.permalink}>{c.author}</a>: {c.excerpt}</li>
+          ))}
+        </ul>
+      </section>
+    )}
+    {show('ShowCategory') && sidebarData.categories && sidebarData.categories.length > 0 && (
+      <section class="widget">
+        <h3 class="widget-title">{t('theme.sidebar.categories', {}, 'Categories')}</h3>
+        <ul class="widget-list">
+          {sidebarData.categories.map((cat) => (
+            <li style={cat.depth && cat.depth > 0 ? `margin-left: ${cat.depth * 15}px;` : undefined}>
+              <a href={cat.permalink}>{cat.name}</a>
+            </li>
+          ))}
+        </ul>
+      </section>
+    )}
+    {show('ShowArchive') && sidebarData.archives && sidebarData.archives.length > 0 && (
+      <section class="widget">
+        <h3 class="widget-title">{t('theme.sidebar.archives', {}, 'Archives')}</h3>
+        <ul class="widget-list">
+          {sidebarData.archives.map((archive) => (
+            <li><a href={archive.permalink}>{archive.date}</a></li>
+          ))}
+        </ul>
+      </section>
+    )}
+    {show('ShowOther') && (
+      <section class="widget">
+        <h3 class="widget-title">{t('theme.sidebar.other', {}, 'Other')}</h3>
+        <ul class="widget-list">
+          {isLoggedIn ? (
+            <>
+              <li class="last">
+                <a href={urls.adminUrl}>{t('theme.sidebar.admin', {}, 'Go to admin')} ({user?.screenName || user?.name})</a>
+              </li>
+              <li><form method="post" action={urls.logoutUrl} class="logout-form"><button type="submit">{t('theme.sidebar.logout', {}, 'Log out')}</button></form></li>
+            </>
+          ) : (
+            <li class="last"><a href={urls.loginUrl}>{t('theme.sidebar.login', {}, 'Log in')}</a></li>
+          )}
+          <li><a href={urls.feedUrl}>{t('theme.sidebar.postsRss', {}, 'Posts RSS')}</a></li>
+          <li><a href={urls.commentsFeedUrl}>{t('theme.sidebar.commentsRss', {}, 'Comments RSS')}</a></li>
+        </ul>
+      </section>
+    )}
+  </div>
+)}

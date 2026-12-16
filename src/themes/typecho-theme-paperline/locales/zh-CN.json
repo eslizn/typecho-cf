@@ -49,5 +49,7 @@
   "theme.notFound.description": "你想查看的页面已被转移或删除了, 要不要搜索看看:",
   "theme.footer.poweredBy": "由",
   "theme.footer.poweredBySuffix": " 驱动",
-  "theme.password.protected": "密码保护"
+  "theme.password.protected": "密码保护",
+  "theme.content.passwordError": "密码错误，请重试。",
+  "theme.comments.awaitingModeration": "您的评论正等待审核。"
 }

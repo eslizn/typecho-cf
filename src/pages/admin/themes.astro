@@ -57,9 +57,9 @@ if (Astro.request.method === 'POST') {
 const themes = getAvailableThemes(options.theme || 'typecho-theme-minimal');
 ---
 <Admin title={ctx.i18n.t('admin.page.themes', {}, 'Appearance')} options={options} urls={urls} user={user} activeMenu="themes" pluginCtx={ctx}>
-  <div class="col-mb-12" role="main">
+  <div class="col-mb-12">
     {message && (
-      <div class={`typecho-option-tabs notice typecho-dismissible admin-notice ${messageType === 'error' ? 'notice-error admin-notice--error' : 'notice-success admin-notice--success'}`}>
+      <div class={`notice typecho-dismissible admin-notice ${messageType === 'error' ? 'notice-error admin-notice--error' : 'notice-success admin-notice--success'}`}>
         <p>{message}</p>
         <button type="button" class="typecho-notice-close" aria-label={ctx.i18n.t('admin.action.closeNotice', {}, 'Close notice')}>&times;</button>
       </div>
@@ -84,7 +84,7 @@ const themes = getAvailableThemes(options.theme || 'typecho-theme-minimal');
             <div class="admin-theme-card__preview">
               {theme.manifest.screenshot ? (
                 <img
-                  src={theme.isDefault ? '/img/theme-default.png' : `/themes/${theme.id}/screenshot.${(theme.manifest.screenshot || 'png').split('.').pop()}`}
+                  src={`/themes/${theme.id}/screenshot.${(theme.manifest.screenshot || 'png').split('.').pop()}`}
                   alt={theme.manifest.name}
                   class="admin-theme-card__image"
                   onerror="this.classList.add('hidden');this.parentElement.querySelector('.theme-fallback').classList.remove('hidden')"

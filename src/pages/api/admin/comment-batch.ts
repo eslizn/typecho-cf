@@ -1,5 +1,6 @@
 import type { APIRoute } from 'astro';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
+import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import {
   applyCommentActions,
   deleteSpamCommentsForUser,
@@ -7,7 +8,7 @@ import {
   normalizeCommentAction,
   purgeCommentModerationCache,
 } from '@/lib/comment-moderation';
-import { readAdminFormOrError } from '@/lib/input';
+import { parsePositiveInteger, readAdminFormOrError, withQueryParams } from '@/lib/input';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
 import { i18nMessage } from '@/lib/i18n';
 import { textError } from '@/lib/http';
@@ -22,17 +23,24 @@ async function handler({ request, url }: { request: Request; url: URL }) {
 
   const action = url.searchParams.get('do') || '';
 
-  // Special action: delete all spam
+  // Special action: delete all spam (scoped to cid when filtering a single post)
   if (action === 'delete-spam') {
-    await deleteSpamCommentsForUser(auth.db, auth.user);
+    const cidFilter = parsePositiveInteger(url.searchParams.get('cid'));
+    await deleteSpamCommentsForUser(auth.db, auth.user, cidFilter);
     await purgeCommentModerationCache(auth.db);
 
     const referer = safeAdminRedirectUrl(
       request.headers.get('referer'),
       auth.options.siteUrl || '',
-      '/admin/manage-comments?status=spam',
+      withQueryParams('/admin/manage-comments', { status: 'spam', cid: cidFilter }),
     );
-    return new Response(null, { status: 302, headers: { Location: referer } });
+    return createAdminSuccessRedirect(
+      request,
+      auth.options,
+      auth.uid,
+      i18nMessage('admin.notice.deleted', 'Deleted successfully.'),
+      referer,
+    );
   }
 
   const normalizedAction = normalizeCommentAction(action);
@@ -73,5 +81,8 @@ async function handler({ request, url }: { request: Request; url: URL }) {
     auth.options.siteUrl || '',
     '/admin/manage-comments',
   );
-  return new Response(null, { status: 302, headers: { Location: referer } });
+  const flashMsg = normalizedAction === 'delete'
+    ? i18nMessage('admin.notice.deleted', 'Deleted successfully.')
+    : i18nMessage('admin.notice.updated', 'Updated successfully.');
+  return createAdminSuccessRedirect(request, auth.options, auth.uid, flashMsg, referer);
 }

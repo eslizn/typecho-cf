@@ -36,13 +36,19 @@ async function handler({ request, url }: { request: Request; url: URL }) {
     return new Response(null, { status: 302, headers: { Location: referer } });
   }
 
-  // Keep the acting administrator outside the selection. Recheck that their
-  // role is still current inside the atomic write batch, so a concurrent
-  // demotion cannot leave the site without an administrator.
-  const targets = [...new Set(uids)].filter(uid => uid > 0 && uid !== auth.uid);
+  // Keep the acting administrator and primary master user (MIN(uid)) outside
+  // the selection. Recheck both at the atomic write boundary so a concurrent
+  // demotion or deletion cannot remove the master user or leave the site
+  // without an administrator.
+  const [masterRow] = await auth.db
+    .select({ minUid: sql<number | null>`MIN(${schema.users.uid})` })
+    .from(schema.users);
+  const masterUid = masterRow?.minUid ?? null;
+  const targets = [...new Set(uids)].filter(uid => uid > 0 && uid !== auth.uid && uid !== masterUid);
   if (targets.length > 0) {
     const actorIsAdmin = and(eq(schema.users.uid, auth.uid), eq(schema.users.group, 'administrator'));
     const authorized = sql`EXISTS (SELECT 1 FROM ${schema.users} WHERE ${actorIsAdmin})`;
+    const notMaster = sql`${schema.users.uid} != (SELECT MIN(${schema.users.uid}) FROM ${schema.users})`;
     const statements: any[] = [
       auth.db.select({ uid: schema.users.uid }).from(schema.users).where(actorIsAdmin),
     ];
@@ -56,7 +62,7 @@ async function handler({ request, url }: { request: Request; url: URL }) {
           .where(and(sql`${schema.contents.authorId} IN (${idList})`, authorized)),
         auth.db.update(schema.comments).set({ authorId: auth.uid })
           .where(and(sql`${schema.comments.authorId} IN (${idList})`, authorized)),
-        auth.db.delete(schema.users).where(and(sql`${schema.users.uid} IN (${idList})`, authorized)),
+        auth.db.delete(schema.users).where(and(sql`${schema.users.uid} IN (${idList})`, authorized, notMaster)),
       );
     }
     const [actors] = await auth.db.batch(statements as [any, ...any[]]);
@@ -72,5 +78,12 @@ async function handler({ request, url }: { request: Request; url: URL }) {
     auth.options.siteUrl || '',
     '/admin/manage-users',
   );
-  return new Response(null, { status: 302, headers: { Location: referer } });
+  const { createAdminSuccessRedirect } = await import('@/lib/admin-flash');
+  return createAdminSuccessRedirect(
+    request,
+    auth.options,
+    auth.uid,
+    i18nMessage('admin.notice.deleted', 'Deleted successfully.'),
+    referer,
+  );
 }

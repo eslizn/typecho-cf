@@ -34,6 +34,9 @@ export const POST: APIRoute = async ({ request }) => {
     if (!name || !mail || !password) {
       return error(400, 'admin.user.incomplete', {}, 'Please complete all required fields.');
     }
+    if (name.length < 2 || name.length > 32) {
+      return error(400, 'admin.user.usernameLength', {}, 'Username must be between 2 and 32 characters.');
+    }
     if (password.length < PASSWORD_MIN_LENGTH) {
       return error(400, 'admin.user.passwordTooShort', { count: PASSWORD_MIN_LENGTH }, 'The password must be at least {count} characters.');
     }
@@ -41,12 +44,15 @@ export const POST: APIRoute = async ({ request }) => {
       return error(400, 'admin.user.passwordMismatch', {}, 'The two passwords do not match.');
     }
 
-    const [[[existingName], [existingMail]], hashedPassword] = await Promise.all([
+    const effectiveScreenName = screenName || name;
+    const [[[existingName], [existingMail], [existingScreenName]], hashedPassword] = await Promise.all([
       db.batch([
         db.select({ uid: schema.users.uid }).from(schema.users)
           .where(eq(schema.users.name, name)).limit(1),
         db.select({ uid: schema.users.uid }).from(schema.users)
           .where(eq(schema.users.mail, mail)).limit(1),
+        db.select({ uid: schema.users.uid }).from(schema.users)
+          .where(eq(schema.users.screenName, effectiveScreenName)).limit(1),
       ]),
       hashPassword(password),
     ]);
@@ -55,6 +61,9 @@ export const POST: APIRoute = async ({ request }) => {
     }
     if (existingMail) {
       return error(409, 'admin.user.emailTaken', {}, 'This email address is already in use.');
+    }
+    if (existingScreenName) {
+      return error(409, 'admin.user.screenNameTaken', {}, 'This nickname is already in use.');
     }
 
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) {
@@ -76,7 +85,7 @@ export const POST: APIRoute = async ({ request }) => {
       password: hashedPassword,
       mail,
       url: normalizedUrl,
-      screenName: screenName || name,
+      screenName: effectiveScreenName,
       created: now,
       activated: now,
       logged: 0,
@@ -84,17 +93,27 @@ export const POST: APIRoute = async ({ request }) => {
       authCode,
     });
 
-    return new Response(null, {
-      status: 302,
-      headers: { Location: '/admin/manage-users' },
-    });
+    const { createAdminSuccessRedirect } = await import('@/lib/admin-flash');
+    return createAdminSuccessRedirect(
+      request,
+      auth.options,
+      auth.uid,
+      i18nMessage('admin.notice.created', 'Created successfully.'),
+      '/admin/manage-users',
+    );
   }
 
   if (action === 'update' && uid) {
-    const [[existing], [existingMail]] = await db.batch([
+    const screenNameCondition = screenName
+      ? eq(schema.users.screenName, screenName)
+      : sql`${schema.users.screenName} = (SELECT ${schema.users.name} FROM ${schema.users} WHERE ${schema.users.uid} = ${uid} LIMIT 1)`;
+    const [[existing], [existingMail], [existingScreenName], [masterRow]] = await db.batch([
       db.select().from(schema.users).where(eq(schema.users.uid, uid)).limit(1),
       db.select({ uid: schema.users.uid }).from(schema.users)
         .where(and(eq(schema.users.mail, mail), ne(schema.users.uid, uid))).limit(1),
+      db.select({ uid: schema.users.uid }).from(schema.users)
+        .where(and(screenNameCondition, ne(schema.users.uid, uid))).limit(1),
+      db.select({ minUid: sql<number | null>`MIN(${schema.users.uid})` }).from(schema.users),
     ]);
     if (!existing) {
       return error(404, 'admin.user.notFound', {}, 'The user does not exist.');
@@ -109,6 +128,12 @@ export const POST: APIRoute = async ({ request }) => {
 
     if (existingMail) {
       return error(409, 'admin.user.emailTaken', {}, 'This email address is already in use.');
+    }
+    if (existingScreenName) {
+      return error(409, 'admin.user.screenNameTaken', {}, 'This nickname is already in use.');
+    }
+    if (group !== 'administrator' && masterRow?.minUid === uid && existing.group === 'administrator') {
+      return error(400, 'admin.user.masterAdminProtected', {}, 'The primary administrator cannot be demoted.');
     }
 
     let normalizedUrl: string | null = null;
@@ -138,21 +163,26 @@ export const POST: APIRoute = async ({ request }) => {
     }
 
     // Count at the write boundary: two administrators cannot both demote
-    // themselves after reading the same earlier count.
+    // themselves after reading the same earlier count, and the primary master
+    // administrator (MIN(uid)) cannot be demoted.
     const [updated] = await db.update(schema.users).set(updateData).where(and(
       eq(schema.users.uid, uid),
       group !== 'administrator'
-        ? sql`(${schema.users.group} IS NOT 'administrator' OR (SELECT COUNT(*) FROM ${schema.users} WHERE ${schema.users.group} = 'administrator') > 1)`
+        ? sql`(${schema.users.group} IS NOT 'administrator' OR (${schema.users.uid} != (SELECT MIN(${schema.users.uid}) FROM ${schema.users}) AND (SELECT COUNT(*) FROM ${schema.users} WHERE ${schema.users.group} = 'administrator') > 1))`
         : undefined,
     )).returning({ uid: schema.users.uid });
     if (!updated) {
       return error(400, 'admin.user.lastAdmin', {}, 'The last administrator cannot be demoted.');
     }
 
-    return new Response(null, {
-      status: 302,
-      headers: { Location: `/admin/user?uid=${uid}` },
-    });
+    const { createAdminSuccessRedirect } = await import('@/lib/admin-flash');
+    return createAdminSuccessRedirect(
+      request,
+      auth.options,
+      auth.uid,
+      i18nMessage('admin.notice.updated', 'Updated successfully.'),
+      `/admin/user?uid=${uid}`,
+    );
   }
 
   return error(400, 'admin.user.invalidAction', {}, 'Invalid action.');

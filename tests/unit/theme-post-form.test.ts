@@ -6,15 +6,20 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 describe('default post comment form', () => {
-  it('renders the anti-spam token hidden input when provided', () => {
-    const source = readFileSync(
+  it('injects the anti-spam token dynamically via CommentFormEnhancements instead of a static hidden input', () => {
+    const postSource = readFileSync(
       join(process.cwd(), 'src/themes/typecho-theme-minimal/components/Post.astro'),
       'utf-8',
     );
+    const enhancementSource = readFileSync(
+      join(process.cwd(), 'src/components/CommentFormEnhancements.astro'),
+      'utf-8',
+    );
 
-    expect(source).toContain('commentOptions.securityToken');
-    expect(source).toContain('name="_"');
-    expect(source).toContain('value={commentOptions.securityToken}');
+    expect(postSource).toContain('CommentFormEnhancements');
+    expect(postSource).toContain('securityToken={commentOptions.securityToken}');
+    expect(postSource).not.toContain('value={commentOptions.securityToken}');
+    expect(enhancementSource).toContain('buildCommentAntiSpamScript');
   });
 
   it('uses a theme translation for the comment email label in every bundled theme', () => {

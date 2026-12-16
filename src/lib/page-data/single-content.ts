@@ -1,13 +1,18 @@
-import { eq, and, desc, asc, lt, gt } from 'drizzle-orm';
-import { schema } from '@/db';
+import { eq, and, desc, asc, lt, gt, ne, or, isNull, inArray, sql } from 'drizzle-orm';
+import { schema, type Database } from '@/db';
 import { buildPermalink, buildCategoryLink, buildTagLink } from '@/lib/content';
+import { buildCategoryDirectoryMap } from '@/lib/category-tree';
 import { permalinkCategorySql } from '@/lib/permalink-category';
-import { renderMarkdownFiltered } from '@/lib/markdown';
-import { generateCommentToken, timeSafeEqual } from '@/lib/auth';
-import { loadCommentPage } from '@/lib/comment-page';
+import { renderMarkdownFiltered, stripHtmlTags } from '@/lib/markdown';
+import { generateCommentToken, hasPermission, timeSafeEqual } from '@/lib/auth';
+import { verifyContentPasswordCookie } from '@/lib/content-password';
+import { getUnapprovedCommentIds } from '@/lib/pending-comment';
+import { loadCommentPage, type CommentRow } from '@/lib/comment-page';
+import { INTERNAL_PLUGIN_FIELD_PREFIX } from '@/lib/constants';
+import { D1_SAFE_IN_LIST_SIZE } from '@/lib/d1-limits';
 import type { RequestContext } from '@/lib/context';
 import { doHook } from '@/lib/plugin';
-import { canViewContent, publishedPostCondition } from '@/lib/content-visibility';
+import { canViewContent, isCommentAutoClosed, publishedPostCondition } from '@/lib/content-visibility';
 import { escapeHtml } from '@/lib/escape';
 import type { ThemePostProps, ThemePageProps } from '@/lib/theme-props';
 import { buildCommentOptions, buildCommentTree, buildGravatarMap } from './comments';
@@ -19,6 +24,28 @@ import {
   type ContentRow,
   type ContentTermEntry,
 } from './common';
+
+function mapPublicCustomFields(
+  rows: Array<typeof schema.fields.$inferSelect>,
+): Record<string, string | number> {
+  const fields: Record<string, string | number> = {};
+  for (const row of rows) {
+    if (!row.name || row.name.startsWith(INTERNAL_PLUGIN_FIELD_PREFIX)) continue;
+    if (row.type === 'int') {
+      fields[row.name] = row.int_value ?? 0;
+    } else if (row.type === 'float') {
+      fields[row.name] = row.float_value ?? 0;
+    } else {
+      fields[row.name] = row.str_value ?? '';
+    }
+  }
+  return fields;
+}
+
+function buildMetaDescription(html: string, maxLength = 200): string {
+  const plain = stripHtmlTags(html).replace(/\s+/g, ' ').trim();
+  return plain.length > maxLength ? `${plain.slice(0, maxLength)}...` : plain;
+}
 
 // ─── Post detail ────────────────────────────────────────────────────────
 
@@ -41,6 +68,69 @@ export interface SingleContentOptions {
   permalink?: string;
   categories?: ContentTermEntry[];
   tags?: ContentTermEntry[];
+  cookieHeader?: string | null;
+  passwordError?: boolean;
+}
+
+async function resolvePasswordAccess(
+  ctx: RequestContext,
+  contentRow: ContentRow,
+  suppliedPassword: string | null,
+  singleOptions: SingleContentOptions,
+): Promise<{ hasPassword: boolean; passwordVerified: boolean; isPasswordLocked: boolean; passwordError: boolean }> {
+  const hasPassword = !!contentRow.password;
+  if (!hasPassword) {
+    return { hasPassword: false, passwordVerified: false, isPasswordLocked: false, passwordError: false };
+  }
+  const canBypass = !!ctx.isLoggedIn && !!ctx.user && (
+    ctx.user.uid === contentRow.authorId
+    || hasPermission(ctx.user.group || 'visitor', 'editor')
+  );
+  const verifiedByQuery = !!suppliedPassword && timeSafeEqual(suppliedPassword, contentRow.password as string);
+  const verifiedByCookie = !canBypass && !verifiedByQuery && !!singleOptions.cookieHeader && !!ctx.options.secret
+    ? await verifyContentPasswordCookie(
+        singleOptions.cookieHeader,
+        String(ctx.options.secret),
+        contentRow.cid,
+        contentRow.password as string,
+      )
+    : false;
+  const passwordVerified = canBypass || verifiedByQuery || verifiedByCookie;
+  const isPasswordLocked = !passwordVerified;
+  const passwordError = isPasswordLocked && (!!singleOptions.passwordError || (!!suppliedPassword && !verifiedByQuery));
+  return { hasPassword, passwordVerified, isPasswordLocked, passwordError };
+}
+
+export async function mergePendingComments(
+  db: Database,
+  cid: number,
+  rows: CommentRow[],
+  cookieHeader: string | null | undefined,
+  secret: string | undefined,
+  order: 'ASC' | 'DESC',
+): Promise<CommentRow[]> {
+  if (!cookieHeader || !secret) return rows;
+  const pendingCoids = await getUnapprovedCommentIds(cookieHeader, secret, cid);
+  if (pendingCoids.length === 0) return rows;
+  const existingIds = new Set(rows.map(row => row.coid));
+  const missingIds = pendingCoids.filter(id => !existingIds.has(id));
+  if (missingIds.length === 0) return rows;
+
+  const pendingRows = await db.select().from(schema.comments)
+    .where(and(
+      eq(schema.comments.cid, cid),
+      eq(schema.comments.status, 'waiting'),
+      inArray(schema.comments.coid, missingIds),
+    ));
+  if (pendingRows.length === 0) return rows;
+
+  const merged = [...rows, ...pendingRows];
+  merged.sort((a, b) => {
+    const timeDiff = (a.created || 0) - (b.created || 0);
+    if (timeDiff !== 0) return order === 'DESC' ? -timeDiff : timeDiff;
+    return order === 'DESC' ? b.coid - a.coid : a.coid - b.coid;
+  });
+  return merged;
 }
 
 export async function preparePostData(
@@ -86,18 +176,20 @@ export async function preparePostData(
   await doHook(ctx, 'archive:single', singleLifecycle);
 
   const displayContentRow = await filterContentRow(ctx, contentRow, 'single');
-  const displayTitle = await filterContentTitle(
+  const { hasPassword, passwordVerified, isPasswordLocked, passwordError } = await resolvePasswordAccess(
     ctx,
-    displayContentRow.title || getRequestI18n(ctx).t('core.content.untitled', {}, 'Untitled'),
-    displayContentRow,
+    contentRow,
+    suppliedPassword,
+    singleOptions,
   );
+  const displayTitle = isPasswordLocked
+    ? getRequestI18n(ctx).t('core.content.passwordProtectedTitle', {}, 'This content is password protected')
+    : await filterContentTitle(
+        ctx,
+        displayContentRow.title || getRequestI18n(ctx).t('core.content.untitled', {}, 'Untitled'),
+        displayContentRow,
+      );
 
-  // Password
-  const hasPassword = !!contentRow.password;
-  const passwordVerified = hasPassword
-    && !!suppliedPassword
-    && timeSafeEqual(suppliedPassword, contentRow.password as string);
-  const isPasswordLocked = hasPassword && !passwordVerified;
   const emptyCommentPage = {
     rows: [],
     pagination: {
@@ -113,6 +205,7 @@ export async function preparePostData(
     },
     replyLinks: undefined,
   };
+  const unprotectedPostCondition = or(isNull(schema.contents.password), eq(schema.contents.password, ''));
 
   // Keep all content-specific reads in one D1 round trip while the common
   // chrome data loads independently.
@@ -123,6 +216,7 @@ export async function preparePostData(
       relatedMetas,
       prevPostRows,
       nextPostRows,
+      fieldRows,
     ],
     commentPage,
   ] = await Promise.all([
@@ -146,54 +240,134 @@ export async function preparePostData(
       db
         .select({ cid: schema.contents.cid, title: schema.contents.title, slug: schema.contents.slug, type: schema.contents.type, created: schema.contents.created, category: permalinkCategorySql(options.permalinkPattern) })
         .from(schema.contents)
-        .where(and(publishedPostCondition(), lt(schema.contents.created, contentRow.created || 0)))
+        .where(and(publishedPostCondition(), unprotectedPostCondition, lt(schema.contents.created, contentRow.created || 0)))
         .orderBy(desc(schema.contents.created))
         .limit(1),
       db
         .select({ cid: schema.contents.cid, title: schema.contents.title, slug: schema.contents.slug, type: schema.contents.type, created: schema.contents.created, category: permalinkCategorySql(options.permalinkPattern) })
         .from(schema.contents)
-        .where(and(publishedPostCondition(), gt(schema.contents.created, contentRow.created || 0)))
+        .where(and(publishedPostCondition(), unprotectedPostCondition, gt(schema.contents.created, contentRow.created || 0)))
         .orderBy(asc(schema.contents.created))
         .limit(1),
+      db
+        .select()
+        .from(schema.fields)
+        .where(eq(schema.fields.cid, cidNum)),
     ]),
     isPasswordLocked
       ? Promise.resolve(emptyCommentPage)
       : loadCommentPage(db, cidNum, options, requestUrl, contentRow.commentsNum ?? null, options.cacheVersion),
   ]);
   const author = authorRows[0] ?? null;
-  const allComments = commentPage.rows;
+  const commentOrder = options.commentsOrder === 'DESC' ? 'DESC' : 'ASC';
+  const allComments = isPasswordLocked
+    ? []
+    : await mergePendingComments(
+        db,
+        cidNum,
+        commentPage.rows,
+        singleOptions.cookieHeader,
+        typeof options.secret === 'string' ? options.secret : undefined,
+        commentOrder,
+      );
 
   type MetaEntry = { mid: number; name: string | null; slug: string | null; type: string | null };
-  const categories = singleOptions.categories ?? (relatedMetas as MetaEntry[]).filter(m => m.type === 'category').map(m => ({
+  const postCategoryMetas = (relatedMetas as MetaEntry[]).filter(m => m.type === 'category');
+  const postTagMetas = (relatedMetas as MetaEntry[]).filter(m => m.type === 'tag');
+  const postPatternStr = typeof options.permalinkPattern === 'string' ? options.permalinkPattern : '';
+  const catPatternStr = typeof options.categoryPattern === 'string' ? options.categoryPattern : '';
+  let directoryMap: Map<number, string> | undefined;
+  if (
+    postCategoryMetas.length > 0
+    && (postPatternStr.includes('{directory}') || catPatternStr.includes('{directory}'))
+  ) {
+    const allCats = await db
+      .select({
+        mid: schema.metas.mid,
+        name: schema.metas.name,
+        slug: schema.metas.slug,
+        parent: schema.metas.parent,
+        order: schema.metas.order,
+      })
+      .from(schema.metas)
+      .where(eq(schema.metas.type, 'category'));
+    directoryMap = buildCategoryDirectoryMap(allCats);
+  }
+  const categories = singleOptions.categories ?? postCategoryMetas.map(m => ({
     name: m.name || '',
     slug: m.slug || '',
-    permalink: buildCategoryLink(m.slug || '', urls.siteUrl, options.categoryPattern as string | undefined, m.mid),
+    permalink: buildCategoryLink(m.slug || '', urls.siteUrl, options.categoryPattern as string | undefined, m.mid, directoryMap?.get(m.mid)),
   }));
-  const tags = singleOptions.tags ?? (relatedMetas as MetaEntry[]).filter(m => m.type === 'tag').map(m => ({
+  const tags = singleOptions.tags ?? postTagMetas.map(m => ({
     name: m.name || '',
     slug: m.slug || '',
     permalink: buildTagLink(m.slug || '', urls.siteUrl),
   }));
 
+  const fields = isPasswordLocked ? {} : mapPublicCustomFields(fieldRows);
+  let relatedPosts: Array<{ cid: number; title: string; permalink: string; created: number }> = [];
+  const tagMids = postTagMetas.map(m => m.mid).slice(0, D1_SAFE_IN_LIST_SIZE);
+  if (!isPasswordLocked && tagMids.length > 0 && contentRow.cid > 0) {
+    const relatedRows = await db
+      .select({
+        cid: schema.contents.cid,
+        title: schema.contents.title,
+        slug: schema.contents.slug,
+        type: schema.contents.type,
+        created: schema.contents.created,
+        category: permalinkCategorySql(options.permalinkPattern),
+      })
+      .from(schema.contents)
+      .innerJoin(schema.relationships, eq(schema.contents.cid, schema.relationships.cid))
+      .where(and(
+        inArray(schema.relationships.mid, tagMids),
+        ne(schema.contents.cid, contentRow.cid),
+        publishedPostCondition(),
+        unprotectedPostCondition,
+      ))
+      .groupBy(schema.contents.cid)
+      .orderBy(desc(sql`count(distinct ${schema.relationships.mid})`), desc(schema.contents.created))
+      .limit(5);
+    const untitled = getRequestI18n(ctx).t('core.content.untitled', {}, 'Untitled');
+    relatedPosts = relatedRows.map((row) => ({
+      cid: row.cid,
+      title: row.title || untitled,
+      permalink: buildPermalink(row, urls.siteUrl, options.permalinkPattern as string | undefined, undefined, options.timezone),
+      created: row.created || 0,
+    }));
+  }
+
   const commentTree = isPasswordLocked
     ? []
-    : await buildCommentTree(ctx, allComments, options, commentPage.replyLinks);
+    : await buildCommentTree(ctx, allComments, options, commentPage.replyLinks, contentRow.authorId);
   const gravatarMap = !isPasswordLocked && options.commentsAvatar
     ? await buildGravatarMap(allComments, options.commentsAvatarRating || 'G')
     : {};
 
+  const primaryCategoryMeta = postCategoryMetas.find(m => m.slug);
   const permalink = singleOptions.permalink ?? buildPermalink(
-    { cid: contentRow.cid, slug: contentRow.slug, type: contentRow.type, created: contentRow.created, category: categories.find(category => category.slug)?.slug },
+    {
+      cid: contentRow.cid,
+      slug: contentRow.slug,
+      type: contentRow.type,
+      created: contentRow.created,
+      category: categories.find(category => category.slug)?.slug,
+      directory: primaryCategoryMeta ? directoryMap?.get(primaryCategoryMeta.mid) : undefined,
+    },
     urls.siteUrl,
     options.permalinkPattern as string | undefined,
     undefined,
     options.timezone,
   );
 
-  const allowComment = contentRow.allowComment === '1';
-  const renderedContent = hasPassword && !passwordVerified
+  const allowComment = contentRow.allowComment === '1' && !isCommentAutoClosed(contentRow.created, options);
+  const allowPing = contentRow.allowPing === '1' && !isPasswordLocked && !isCommentAutoClosed(contentRow.created, options);
+  const allowFeed = contentRow.allowFeed === '1';
+  const renderedContent = isPasswordLocked
     ? `<p>${escapeHtml(getRequestI18n(ctx).t('core.content.passwordProtected', {}, 'This content is password protected. Enter the password to view it.'))}</p>`
     : await renderMarkdownFiltered(ctx, displayContentRow.text || '');
+  const metaDescription = isPasswordLocked ? '' : buildMetaDescription(renderedContent);
+  const metaKeywords = tags.map(tag => tag.name).filter(Boolean).join(',') || (options.keywords || '');
 
   // Generate CSRF token for comment form, bound to cid so that pages
   // visited via email/RSS without a referer still validate.
@@ -208,16 +382,23 @@ export async function preparePostData(
       title: displayTitle,
       permalink,
       content: renderedContent,
+      description: metaDescription,
+      keywords: metaKeywords,
       created: contentRow.created || 0,
       modified: contentRow.modified,
       commentsNum: contentRow.commentsNum || 0,
       allowComment,
+      allowPing,
+      allowFeed,
       hasPassword,
       passwordVerified,
+      passwordError,
     },
     author: author ? { uid: author.uid, name: author.name || '', screenName: author.screenName || author.name || '' } : null,
     categories,
     tags,
+    fields,
+    relatedPosts,
     comments: commentTree,
     commentPagination: commentPage.pagination,
     commentOptions: { ...buildCommentOptions(options, securityToken), allowComment },
@@ -271,11 +452,19 @@ export async function preparePageData(
   await doHook(ctx, 'archive:single', singleLifecycle);
 
   const displayPageRow = await filterContentRow(ctx, pageRow, 'single');
-  const displayTitle = await filterContentTitle(
+  const { hasPassword, passwordVerified, isPasswordLocked, passwordError } = await resolvePasswordAccess(
     ctx,
-    displayPageRow.title || getRequestI18n(ctx).t('core.content.untitled', {}, 'Untitled'),
-    displayPageRow,
+    pageRow,
+    suppliedPassword,
+    singleOptions,
   );
+  const displayTitle = isPasswordLocked
+    ? getRequestI18n(ctx).t('core.content.passwordProtectedTitle', {}, 'This content is password protected')
+    : await filterContentTitle(
+        ctx,
+        displayPageRow.title || getRequestI18n(ctx).t('core.content.untitled', {}, 'Untitled'),
+        displayPageRow,
+      );
 
   const permalink = singleOptions.permalink ?? buildPermalink(
     { cid: pageRow.cid, slug: pageRow.slug, type: pageRow.type, created: pageRow.created },
@@ -285,11 +474,6 @@ export async function preparePageData(
     options.timezone,
   );
 
-  const hasPassword = !!pageRow.password;
-  const passwordVerified = hasPassword
-    && !!suppliedPassword
-    && timeSafeEqual(suppliedPassword, pageRow.password as string);
-  const isPasswordLocked = hasPassword && !passwordVerified;
   const emptyCommentPage = {
     rows: [],
     pagination: {
@@ -306,25 +490,43 @@ export async function preparePageData(
     replyLinks: undefined,
   };
 
-  const [commentPage, common] = await Promise.all([
+  const [commentPage, common, fieldRows] = await Promise.all([
     isPasswordLocked
       ? Promise.resolve(emptyCommentPage)
       : loadCommentPage(db, pageRow.cid, options, requestUrl, pageRow.commentsNum ?? null, options.cacheVersion),
     loadCommon(ctx, requestUrl),
+    !isPasswordLocked && pageRow.cid > 0
+      ? db.select().from(schema.fields).where(eq(schema.fields.cid, pageRow.cid))
+      : Promise.resolve([]),
   ]);
-  const allComments = commentPage.rows;
+  const fields = isPasswordLocked ? {} : mapPublicCustomFields(fieldRows);
+  const commentOrder = options.commentsOrder === 'DESC' ? 'DESC' : 'ASC';
+  const allComments = isPasswordLocked
+    ? []
+    : await mergePendingComments(
+        db,
+        pageRow.cid,
+        commentPage.rows,
+        singleOptions.cookieHeader,
+        typeof options.secret === 'string' ? options.secret : undefined,
+        commentOrder,
+      );
 
   const commentTree = isPasswordLocked
     ? []
-    : await buildCommentTree(ctx, allComments, options, commentPage.replyLinks);
+    : await buildCommentTree(ctx, allComments, options, commentPage.replyLinks, pageRow.authorId);
   const gravatarMap = !isPasswordLocked && options.commentsAvatar
     ? await buildGravatarMap(allComments, options.commentsAvatarRating || 'G')
     : {};
-  const allowComment = pageRow.allowComment === '1';
+  const allowComment = pageRow.allowComment === '1' && !isCommentAutoClosed(pageRow.created, options);
+  const allowPing = pageRow.allowPing === '1' && !isPasswordLocked && !isCommentAutoClosed(pageRow.created, options);
+  const allowFeed = pageRow.allowFeed === '1';
 
-  const renderedContent = hasPassword && !passwordVerified
+  const renderedContent = isPasswordLocked
     ? `<p>${escapeHtml(getRequestI18n(ctx).t('core.content.passwordProtected', {}, 'This content is password protected. Enter the password to view it.'))}</p>`
     : await renderMarkdownFiltered(ctx, displayPageRow.text || '');
+  const metaDescription = isPasswordLocked ? '' : buildMetaDescription(renderedContent);
+  const metaKeywords = options.keywords || '';
 
   // Generate CSRF token for comment form, bound to cid so that pages
   // visited via email/RSS without a referer still validate.
@@ -339,12 +541,19 @@ export async function preparePageData(
       title: displayTitle,
       slug: cleanSlug,
       permalink,
+      template: pageRow.template ?? null,
       content: renderedContent,
+      description: metaDescription,
+      keywords: metaKeywords,
       created: pageRow.created || 0,
       allowComment,
+      allowPing,
+      allowFeed,
       hasPassword,
       passwordVerified,
+      passwordError,
     },
+    fields,
     comments: commentTree,
     commentPagination: commentPage.pagination,
     commentOptions: { ...buildCommentOptions(options, securityToken), allowComment },

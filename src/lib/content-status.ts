@@ -40,9 +40,7 @@ export function resolveContentWritePolicy(
     return { status: 'waiting', password: null };
   }
 
-  if (input.isDraft) {
-    // Editors keep Typecho-CF's draft workflow (a revision/draft row), while
-    // contributors are forced to `waiting` above.
+  if (input.isDraft && input.visibility === 'draft') {
     return { status: 'draft', password: input.password };
   }
 
@@ -50,8 +48,9 @@ export function resolveContentWritePolicy(
     return { status: input.visibility, password: null };
   }
 
-  // `password` publishes with the submitted password; empty/legacy values
-  // publish with no password. This matches Typecho's checkStatus branches.
+  // `password` keeps the submitted password; empty/legacy values
+  // default to `publish` with no password (drafts/revisions distinguish
+  // unpublished state via `type = 'post_draft' | 'revision'`).
   return {
     status: 'publish',
     password: input.visibility === 'password' ? input.password : null,

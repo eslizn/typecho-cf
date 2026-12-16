@@ -1,8 +1,11 @@
 import type { APIRoute } from 'astro';
 import { schema, type Database } from '@/db';
-import { type SiteOptions } from '@/lib/options';
+import { computeUrls, type SiteOptions } from '@/lib/options';
+import { buildPermalink } from '@/lib/content';
+import { dispatchOutboundPingbacks } from '@/lib/outbound-feedback';
 import { canManageResource, hasPermission } from '@/lib/auth';
 import { isAdminActionResponse, requireAdminAction } from '@/lib/admin-auth';
+import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { normalizeSlug, readAdminFormOrError } from '@/lib/input';
 import { defaultPageSlug, isNumericOnlySlug, writeWithUniqueContentSlug } from '@/lib/slug';
 import { applyFilter, doHook } from '@/lib/plugin';
@@ -41,8 +44,10 @@ function buildCustomFieldStatements(db: any, cid: number | SQL, formData: FormDa
   const fieldNames = formData.getAll('fieldNames[]')
     .map((v: any) => v.toString().trim())
     .filter((name) => !!name && !name.startsWith(INTERNAL_PLUGIN_FIELD_PREFIX));
+  const VALID_FIELD_TYPES = new Set(['str', 'int', 'float', 'json']);
   for (const name of fieldNames) {
-    const type = formData.get(`fieldTypes[${name}]`)?.toString() || 'str';
+    const rawType = formData.get(`fieldTypes[${name}]`)?.toString() || 'str';
+    const type = VALID_FIELD_TYPES.has(rawType) ? rawType : 'str';
     const rawValue = formData.get(`fieldValues[${name}]`)?.toString() || '';
 
     const fieldData: any = { cid, name, type, str_value: null, int_value: 0, float_value: 0 };
@@ -64,7 +69,7 @@ function buildCustomFieldStatements(db: any, cid: number | SQL, formData: FormDa
 }
 
 function parseTagNames(tags: string): string[] {
-  return [...new Set(tags.split(',').map((t) => t.trim()).filter(Boolean))];
+  return [...new Set(tags.split(/[,，]/).map((t) => t.trim()).filter(Boolean))];
 }
 
 interface TagPlan {
@@ -163,16 +168,19 @@ function buildContentMetaCountStatements(
   categoryIds: number[],
   tagPlan: TagPlan[],
   resultingType: string,
+  resultingStatus: string,
 ): any[] {
   if (resultingType === 'revision') return [];
 
+  const countsCurrentRow = resultingType === 'post' && resultingStatus === 'publish';
   const countExpression = sql`(
     SELECT COUNT(*)
     FROM ${schema.relationships}
     INNER JOIN ${schema.contents} ON ${schema.relationships.cid} = ${schema.contents.cid}
     WHERE ${schema.relationships.mid} = ${schema.metas.mid}
       AND ${schema.relationships.cid} <> ${cid}
-      AND ${schema.contents.type} <> 'revision'
+      AND ${schema.contents.type} = 'post'
+      AND ${schema.contents.status} = 'publish'
   )`;
   const oldTargetCondition = sql`${schema.metas.mid} IN (
     SELECT ${schema.relationships.mid}
@@ -185,7 +193,7 @@ function buildContentMetaCountStatements(
     newTargetCondition: SQL | null,
     includeOldTargets: boolean,
   ) => {
-    const contributes = newTargetCondition
+    const contributes = countsCurrentRow && newTargetCondition
       ? sql`CASE WHEN ${newTargetCondition} THEN 1 ELSE 0 END`
       : sql`0`;
     const conditions: SQL[] = [eq(schema.metas.type, type)];
@@ -283,7 +291,55 @@ async function purgeContentAndRelatedCache(
   await invalidateSiteCache(db);
 }
 
-export const POST: APIRoute = async ({ request }) => {
+function scheduleOutboundPingbacks(
+  locals: App.Locals | undefined,
+  options: SiteOptions,
+  content: {
+    cid: number;
+    slug?: string | null;
+    type?: string | null;
+    status?: string | null;
+    created?: number | null;
+    text?: string | null;
+    allowPing?: string | null;
+    password?: string | null;
+  },
+  now: number,
+): void {
+  if (content.type !== 'post' && content.type !== 'page') return;
+  if (content.status !== 'publish') return;
+  if (content.allowPing !== '1') return;
+  if (content.password) return;
+  if ((content.created ?? 0) > now) return;
+  const siteUrl = computeUrls(options).siteUrl;
+  if (!siteUrl) return;
+
+  const sourceUrl = buildPermalink(
+    {
+      cid: content.cid,
+      slug: content.slug ?? null,
+      type: content.type,
+      created: content.created ?? now,
+    },
+    siteUrl,
+    options.permalinkPattern as string | undefined,
+    options.pagePattern as string | undefined,
+    options.timezone,
+  );
+  const run = () => dispatchOutboundPingbacks({
+    sourceUrl,
+    contentText: content.text || '',
+    siteUrl,
+  });
+  const cfCtx = locals?.cfContext ?? locals?.runtime?.ctx;
+  if (cfCtx && typeof cfCtx.waitUntil === 'function') {
+    cfCtx.waitUntil(run().catch(() => {}));
+  } else if (import.meta.env?.MODE !== 'test') {
+    void run().catch(() => {});
+  }
+}
+
+export const POST: APIRoute = async ({ request, locals }) => {
   const admin = await requireAdminAction(request, 'contributor');
   if (isAdminActionResponse(admin)) return admin;
   const db = admin.db;
@@ -295,7 +351,10 @@ export const POST: APIRoute = async ({ request }) => {
 
   const formData = await readAdminFormOrError(request, undefined, admin.i18n);
   if (formData instanceof Response) return formData;
-  const action = formData.get('do')?.toString() || 'create';
+  const queryAction = new URL(request.url).searchParams.get('do');
+  const action = queryAction === 'deleteDraft'
+    ? 'deleteDraft'
+    : (formData.get('do')?.toString() || 'create');
   const typeInput = formData.get('type')?.toString() || 'post';
   const VALID_TYPES = ['post', 'page'];
   const type = (VALID_TYPES.includes(typeInput) ? typeInput : 'post') as 'post' | 'page';
@@ -359,7 +418,9 @@ export const POST: APIRoute = async ({ request }) => {
       if (isPageContentType(existing.type) && !isEditor) {
         return error(403, 'core.error.forbidden', {}, 'Forbidden');
       }
-      if (existing.status === 'publish') return error(400, 'admin.content.autosaveNotAllowed', {}, 'Autosave is not allowed for published content.');
+      if (existing.status === 'publish' && (existing.type === 'post' || existing.type === 'page')) {
+        return error(400, 'admin.content.autosaveNotAllowed', {}, 'Autosave is not allowed for published content.');
+      }
       if (!canManageResource(auth.user, existing)) return error(403, 'core.error.forbidden', {}, 'Forbidden');
       const patch: Record<string, unknown> = {
         title: title || existing.title,
@@ -417,7 +478,19 @@ export const POST: APIRoute = async ({ request }) => {
     categoryIds = [...new Set(writable)];
   }
 
+  const resolveDefaultCategoryIfEmpty = async (kind: 'post' | 'page') => {
+    if (kind !== 'post' || categoryIds.length > 0) return;
+    const defaultCatId = Number(options.defaultCategory) || 0;
+    if (defaultCatId <= 0) return;
+    const defaultCat = await db.query.metas.findFirst({
+      columns: { mid: true },
+      where: and(eq(schema.metas.mid, defaultCatId), eq(schema.metas.type, 'category')),
+    });
+    if (defaultCat) categoryIds = [defaultCat.mid];
+  };
+
   if (action === 'create') {
+    await resolveDefaultCategoryIfEmpty(type);
     if (type === 'page' && slugInput && isNumericOnlySlug(slugInput)) {
       return error(400, 'admin.content.pageSlugNumericNotAllowed', {}, 'Page slugs cannot be numbers only.');
     }
@@ -502,27 +575,32 @@ export const POST: APIRoute = async ({ request }) => {
             if (tagPlan.length > 0) {
               createStatements.push(...buildTagMetaStatements(db, tagPlan));
             }
+            const countsTowardMeta = contentType === 'post' && finalPolicy.status === 'publish';
             if (categoryIds.length > 0) {
               createStatements.push(...buildContentCategoryStatements(db, candidateCid, categoryIds));
-              for (const chunk of chunkArray(categoryIds, D1_SAFE_IN_LIST_SIZE)) {
-                createStatements.push(
-                  db.update(schema.metas)
-                    .set({ count: sql`${schema.metas.count} + 1` })
-                    .where(inArray(schema.metas.mid, chunk)),
-                );
+              if (countsTowardMeta) {
+                for (const chunk of chunkArray(categoryIds, D1_SAFE_IN_LIST_SIZE)) {
+                  createStatements.push(
+                    db.update(schema.metas)
+                      .set({ count: sql`${schema.metas.count} + 1` })
+                      .where(inArray(schema.metas.mid, chunk)),
+                  );
+                }
               }
             }
             if (tagPlan.length > 0) {
               createStatements.push(...buildTagRelationshipStatements(db, candidateCid, tagPlan));
-              for (const chunk of chunkArray(tagPlan.map((tag) => tag.slug), D1_SAFE_IN_LIST_SIZE)) {
-                createStatements.push(
-                  db.update(schema.metas)
-                    .set({ count: sql`${schema.metas.count} + 1` })
-                    .where(and(
-                      eq(schema.metas.type, 'tag'),
-                      inArray(schema.metas.slug, chunk),
-                    )),
-                );
+              if (countsTowardMeta) {
+                for (const chunk of chunkArray(tagPlan.map((tag) => tag.slug), D1_SAFE_IN_LIST_SIZE)) {
+                  createStatements.push(
+                    db.update(schema.metas)
+                      .set({ count: sql`${schema.metas.count} + 1` })
+                      .where(and(
+                        eq(schema.metas.type, 'tag'),
+                        inArray(schema.metas.slug, chunk),
+                      )),
+                  );
+                }
               }
             }
 
@@ -555,12 +633,21 @@ export const POST: APIRoute = async ({ request }) => {
     });
 
     await purgeContentAndRelatedCache(db, options, newCid, finishData as typeof schema.contents.$inferSelect);
+    if (!isDraft) {
+      scheduleOutboundPingbacks(locals, options, finishData as typeof schema.contents.$inferSelect, now);
+    }
 
     const editUrl = type === 'page' ? `/admin/write-page?cid=${newCid}` : `/admin/write-post?cid=${newCid}`;
-    return new Response(null, {
-      status: 302,
-      headers: { Location: editUrl },
-    });
+    const listUrl = type === 'page' ? '/admin/manage-pages' : '/admin/manage-posts';
+    return createAdminSuccessRedirect(
+      request,
+      options,
+      auth.uid,
+      isDraft
+        ? i18nMessage('admin.notice.saved', 'Saved successfully.')
+        : i18nMessage('admin.notice.published', 'Published successfully.'),
+      isDraft ? editUrl : listUrl,
+    );
   }
 
   if (action === 'update' && cid) {
@@ -583,6 +670,7 @@ export const POST: APIRoute = async ({ request }) => {
     if (existingBaseType === 'page' && !isEditor) {
       return error(403, 'core.error.forbidden', {}, 'Forbidden');
     }
+    await resolveDefaultCategoryIfEmpty(existingBaseType);
     if (existingBaseType === 'page' && slugInput && isNumericOnlySlug(slugInput)) {
       return error(400, 'admin.content.pageSlugNumericNotAllowed', {}, 'Page slugs cannot be numbers only.');
     }
@@ -626,7 +714,7 @@ export const POST: APIRoute = async ({ request }) => {
       const revisionBaseline: Record<string, unknown> = {
         title,
         slug: resolvedInputSlug,
-        created: existing.created || updateCreated,
+        created: updateCreated,
         modified: now,
         text,
         order,
@@ -690,7 +778,13 @@ export const POST: APIRoute = async ({ request }) => {
       await doHook(pluginCtx, existingBaseType === 'page' ? 'page:afterSave' : 'post:afterSave', {
         ...revisionData, cid: revisionCid, parent: cid,
       }, { capabilityRuntime: pluginCtx.capabilityRuntime });
-      return new Response(null, { status: 302, headers: { Location: `/admin/write-${existingBaseType}?cid=${cid}` } });
+      return createAdminSuccessRedirect(
+        request,
+        options,
+        auth.uid,
+        i18nMessage('admin.notice.saved', 'Saved successfully.'),
+        `/admin/write-${existingBaseType}?cid=${cid}`,
+      );
     }
     const protectedType = isDraft ? `${existingBaseType}_draft` : existingBaseType;
     // Give the write filter the same status/password the create path exposes,
@@ -761,6 +855,7 @@ export const POST: APIRoute = async ({ request }) => {
           categoryIds,
           tagPlan,
           String(contentData.type || ''),
+          String(contentData.status || ''),
         ),
       ];
       updateStatements.push(db.delete(schema.relationships).where(eq(schema.relationships.cid, cid)));
@@ -793,12 +888,55 @@ export const POST: APIRoute = async ({ request }) => {
       ...existing,
       ...contentData,
     });
+    if (!isDraft) {
+      scheduleOutboundPingbacks(locals, options, finishData as typeof schema.contents.$inferSelect, now);
+    }
 
     const editUrl = existingBaseType === 'page' ? `/admin/write-page?cid=${cid}` : `/admin/write-post?cid=${cid}`;
-    return new Response(null, {
-      status: 302,
-      headers: { Location: editUrl },
+    const listUrl = existingBaseType === 'page' ? '/admin/manage-pages' : '/admin/manage-posts';
+    return createAdminSuccessRedirect(
+      request,
+      options,
+      auth.uid,
+      isDraft
+        ? i18nMessage('admin.notice.saved', 'Saved successfully.')
+        : i18nMessage('admin.notice.published', 'Published successfully.'),
+      isDraft ? editUrl : listUrl,
+    );
+  }
+
+  if (action === 'deleteDraft' && cid) {
+    const existing = await db.query.contents.findFirst({
+      where: eq(schema.contents.cid, cid),
     });
+    if (!existing || !isWritableContentType(existing.type)) {
+      return error(404, 'admin.content.notFound', {}, 'Not Found');
+    }
+    if (!canManageResource(auth.user, existing)) {
+      return error(403, 'core.error.forbidden', {}, 'Forbidden');
+    }
+    const existingBaseType = isPageContentType(existing.type) ? 'page' : 'post';
+    if (existingBaseType === 'page' && !isEditor) {
+      return error(403, 'core.error.forbidden', {}, 'Forbidden');
+    }
+    const revisions = await db.select({ cid: schema.contents.cid }).from(schema.contents)
+      .where(and(eq(schema.contents.type, 'revision'), eq(schema.contents.parent, cid)));
+    const revisionCids = revisions.map(revision => revision.cid);
+    if (revisionCids.length > 0) {
+      await db.batch([
+        db.delete(schema.relationships).where(inArray(schema.relationships.cid, revisionCids)),
+        db.delete(schema.fields).where(inArray(schema.fields.cid, revisionCids)),
+        db.delete(schema.contents).where(inArray(schema.contents.cid, revisionCids)),
+      ]);
+    }
+    const editUrl = existingBaseType === 'page' ? `/admin/write-page?cid=${cid}` : `/admin/write-post?cid=${cid}`;
+    return createAdminSuccessRedirect(
+      request,
+      options,
+      auth.uid,
+      i18nMessage('admin.notice.deleted', 'Deleted successfully.'),
+      editUrl,
+    );
   }
 
   if (action === 'delete' && cid) {
@@ -828,10 +966,8 @@ export const POST: APIRoute = async ({ request }) => {
       .where(and(eq(schema.contents.type, 'revision'), eq(schema.contents.parent, cid)));
     const deleteCids = [cid, ...revisions.map(revision => revision.cid)];
     const deleteStatements: any[] = [];
-    // Compute final counters from current relationships, excluding the
-    // content and revision rows this atomic batch removes. The affected-mid
-    // subquery is live at execution time, so concurrent edits cannot leave a
-    // stale preflight decrement behind.
+    // Compute final counters from current published-post relationships, excluding
+    // the content and revision rows this atomic batch removes.
     deleteStatements.push(db.update(schema.metas)
       .set({
         count: sql`(
@@ -840,7 +976,8 @@ export const POST: APIRoute = async ({ request }) => {
           INNER JOIN ${schema.contents} ON ${schema.relationships.cid} = ${schema.contents.cid}
           WHERE ${schema.relationships.mid} = ${schema.metas.mid}
             AND ${schema.relationships.cid} NOT IN (${sql.join(deleteCids.map(id => sql`${id}`), sql`, `)})
-            AND ${schema.contents.type} <> 'revision'
+            AND ${schema.contents.type} = 'post'
+            AND ${schema.contents.status} = 'publish'
         )`,
       })
       .where(and(
@@ -860,6 +997,13 @@ export const POST: APIRoute = async ({ request }) => {
       db.delete(schema.fields).where(inArray(schema.fields.cid, deleteCids)),
       db.delete(schema.contents).where(inArray(schema.contents.cid, deleteCids)),
     );
+    if (isPage && options.frontPage === `page:${cid}`) {
+      deleteStatements.push(
+        db.update(schema.options)
+          .set({ value: 'recent' })
+          .where(and(eq(schema.options.name, 'frontPage'), eq(schema.options.user, 0))),
+      );
+    }
     await db.batch(deleteStatements as [any, ...any[]]);
 
     // Purge cache AFTER the row is gone. If we bump cacheVersion before
@@ -874,10 +1018,13 @@ export const POST: APIRoute = async ({ request }) => {
     });
 
     const redirectTo = isPage ? '/admin/manage-pages' : '/admin/manage-posts';
-    return new Response(null, {
-      status: 302,
-      headers: { Location: redirectTo },
-    });
+    return createAdminSuccessRedirect(
+      request,
+      options,
+      auth.uid,
+      i18nMessage('admin.notice.deleted', 'Deleted successfully.'),
+      redirectTo,
+    );
   }
 
   return error(400, 'admin.error.invalidAction', {}, 'Invalid action.');

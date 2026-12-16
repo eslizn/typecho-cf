@@ -11,6 +11,7 @@ export interface PermalinkValues {
   cid?: string | number | null;
   slug?: string | null;
   category?: string | null;
+  directory?: string | null;
   mid?: string | number | null;
   year?: string | number | null;
   month?: string | number | null;
@@ -18,9 +19,9 @@ export interface PermalinkValues {
 }
 
 const TOKENS: Record<PermalinkPatternKind, readonly string[]> = {
-  post: ['cid', 'slug', 'category', 'year', 'month', 'day'],
+  post: ['cid', 'slug', 'category', 'directory', 'year', 'month', 'day'],
   page: ['cid', 'slug'],
-  category: ['mid', 'slug'],
+  category: ['mid', 'slug', 'directory'],
 };
 
 const CAPTURES: Record<string, string> = {
@@ -28,6 +29,7 @@ const CAPTURES: Record<string, string> = {
   mid: '\\d+',
   slug: '[^/]+',
   category: '[^/]+',
+  directory: '[^/]+(?:/[^/]+)*',
   year: '\\d{4}',
   month: '\\d{1,2}',
   day: '\\d{1,2}',
@@ -47,7 +49,7 @@ function isValidPattern(pattern: string, kind: PermalinkPatternKind): boolean {
   if (kind === 'post' || kind === 'page') {
     return tokens.includes('cid') || tokens.includes('slug');
   }
-  return tokens.includes('mid') || tokens.includes('slug');
+  return tokens.includes('mid') || tokens.includes('slug') || tokens.includes('directory');
 }
 
 /** Render and match use the same token grammar, preventing one-way URLs. */

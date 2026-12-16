@@ -82,13 +82,19 @@ describe('compact reference definitions', () => {
 
 describe('renderContentExcerpt', () => {
   it('returns full rendered HTML when no <!--more--> present', () => {
-    const html = renderContentExcerpt('hello **world**');
+    const html = renderContentExcerpt('<!--markdown-->hello **world**');
     expect(html).toContain('<strong>world</strong>');
     expect(html).not.toContain('more');
   });
 
+  it('uses autop() for non-markdown content without <!--markdown--> prefix', () => {
+    const html = renderContentExcerpt('hello **world**\nline2');
+    expect(html).not.toContain('<strong>world</strong>');
+    expect(html).toContain('<p>hello **world**<br />line2</p>');
+  });
+
   it('truncates at <!--more--> and appends read-more link', () => {
-    const html = renderContentExcerpt('intro<!--more-->rest', '继续阅读', '/post/1/');
+    const html = renderContentExcerpt('<!--markdown-->intro<!--more-->rest', '继续阅读', '/post/1/');
     expect(html).toContain('intro');
     expect(html).not.toContain('rest');
     expect(html).toContain('继续阅读');
@@ -98,7 +104,7 @@ describe('renderContentExcerpt', () => {
   it('resolves reference-style links defined AFTER <!--more-->', () => {
     // Critical regression test: link def is on the "rest" side of <!--more-->.
     // The excerpt must still render [click][ref] as a proper anchor.
-    const src = '[click][ref]<!--more-->\n\n[ref]: https://example.org "Example"';
+    const src = '<!--markdown-->[click][ref]<!--more-->\n\n[ref]: https://example.org "Example"';
     const html = renderContentExcerpt(src, 'more', '/p/');
     expect(html).toContain('href="https://example.org"');
     expect(html).toContain('click');
@@ -107,14 +113,14 @@ describe('renderContentExcerpt', () => {
   });
 
   it('resolves reference-style links defined BEFORE <!--more-->', () => {
-    const src = '[ref]: https://example.net\n\nbefore [click][ref]<!--more-->after';
+    const src = '<!--markdown-->[ref]: https://example.net\n\nbefore [click][ref]<!--more-->after';
     const html = renderContentExcerpt(src, 'more', '/p/');
     expect(html).toContain('href="https://example.net"');
     expect(html).not.toContain('after');
   });
 
   it('handles multiple <!--more--> markers (only first split matters)', () => {
-    const html = renderContentExcerpt('a<!--more-->b<!--more-->c', 'more', '/p/');
+    const html = renderContentExcerpt('<!--markdown-->a<!--more-->b<!--more-->c', 'more', '/p/');
     expect(html).toContain('>a<');
     expect(html).not.toContain('>b<');
     expect(html).not.toContain('>c<');
@@ -124,6 +130,18 @@ describe('renderContentExcerpt', () => {
     const html = renderContentExcerpt('<!--markdown-->**bold**<!--more-->rest');
     expect(html).toContain('<strong>bold</strong>');
     expect(html).not.toContain('<!--markdown-->');
+  });
+
+  it('renders Markdown footnotes and protects display math blocks', () => {
+    const md = '<!--markdown-->Claim[^1] and math:\n\n$$\na_1 + b_2 < c\n$$\n\n[^1]: Note with **bold**.';
+    const html = renderMarkdown(md);
+    expect(html).toContain('id="fnref-1"');
+    expect(html).toContain('href="#fn-1"');
+    expect(html).toContain('class="footnotes"');
+    expect(html).toContain('id="fn-1"');
+    expect(html).toContain('<strong>bold</strong>');
+    expect(html).toContain('a_1 + b_2 &lt; c');
+    expect(html).not.toContain('<em>1 + b</em>');
   });
 });
 

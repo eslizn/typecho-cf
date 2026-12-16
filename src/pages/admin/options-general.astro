@@ -40,10 +40,11 @@ const timezoneGroups = TIMEZONE_REGIONS.map((region) => ({
   <div class="col-mb-12 col-tb-8 col-tb-offset-2" role="form">
     <form method="post" action="/api/admin/options">
       <input type="hidden" name="_" value={csrfToken} />
+      <input type="hidden" name="_page" value="/admin/options-general" />
       <ul class="typecho-option">
         <li>
-          <label for="title" class="typecho-label">{ctx.i18n.t('admin.field.siteTitle', {}, 'Site title')}</label>
-          <p><input type="text" id="title" name="title" class="text w-100" value={options.title} /></p>
+          <label for="title" class="typecho-label required">{ctx.i18n.t('admin.field.siteTitle', {}, 'Site title')}</label>
+          <p><input type="text" id="title" name="title" class="text w-100" value={options.title} required /></p>
           <p class="description">{ctx.i18n.t('admin.description.siteTitle', {}, 'The site name appears in page titles.')}</p>
         </li>
         <li>

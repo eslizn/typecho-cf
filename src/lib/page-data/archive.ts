@@ -7,9 +7,10 @@ import { chunkArray, D1_SAFE_IN_LIST_SIZE } from '@/lib/d1-limits';
 import { paginate } from '@/lib/pagination';
 import type { RequestContext } from '@/lib/context';
 import { applyFilter, doHook } from '@/lib/plugin';
-import { publishedPostCondition } from '@/lib/content-visibility';
-import { getMonthBounds } from '@/lib/timezone';
-import { formatArchiveMonth } from '@/lib/sidebar';
+import { visiblePostCondition } from '@/lib/content-visibility';
+import { buildCategoryDirectoryMap, getCategoryDescendantMids } from '@/lib/category-tree';
+import { getDayBounds, getMonthBounds, getYearBounds } from '@/lib/timezone';
+import { formatArchiveDay, formatArchiveMonth, formatArchiveYear } from '@/lib/sidebar';
 import type { ThemeArchiveProps, ThemeIndexProps } from '@/lib/theme-props';
 import {
   fetchAuthors,
@@ -31,6 +32,11 @@ import {
 interface ArchiveParams {
   archiveTitle: string;
   archiveType: 'index' | 'category' | 'tag' | 'author' | 'search' | 'date';
+  archiveDescription?: string;
+  archiveKeywords?: string;
+  archiveFeedUrl?: string;
+  archiveFeedRssUrl?: string;
+  archiveFeedAtomUrl?: string;
   baseUrl: string;
   hookPoint: 'archive:index' | 'archive:category' | 'archive:tag' | 'archive:author' | 'archive:search' | 'archive:date';
   hookParams: Record<string, string | number | undefined>;
@@ -38,6 +44,10 @@ interface ArchiveParams {
   extraWhere?: ReturnType<typeof sql>;
   /** If set, INNER JOIN relationships and filter on this meta ID */
   joinMid?: number;
+  /** If set with multiple IDs (e.g. category + descendants), deduplicate via EXISTS */
+  joinMids?: number[];
+  /** Optional precomputed category mid -> directory map when {directory} permalinks are active */
+  categoryDirectoryMap?: Map<number, string>;
   authorOverride?: AuthorMap;
   /** FTS5 MATCH expression; set only for search (see prepareSearchData). */
   ftsMatch?: string | null;
@@ -155,23 +165,38 @@ async function prepareArchiveData(
   const commonPromise = loadCommon(ctx, requestUrl);
 
   // G7-5: every archive (index, category, tag, author, search) hides
-  // posts whose `created` is in the future. The legacy code only
-  // filtered the index page, leaking scheduled posts via category/tag
-  // archives.
+  // posts whose `created` is in the future. Logged-in authors can also see
+  // their own `private` posts (never cached into the anonymous count map).
+  const viewerUid = ctx.isLoggedIn && ctx.user?.uid ? ctx.user.uid : null;
   const baseConditions = [
-    publishedPostCondition(),
+    visiblePostCondition(viewerUid),
   ];
   if (params.extraWhere) baseConditions.push(params.extraWhere);
   if (pluginWhere) baseConditions.push(pluginWhere);
   if (params.ftsMatch) {
     baseConditions.push(sql`${contentsFtsTableRef} MATCH ${params.ftsMatch}`);
   }
+  const multiMids = params.joinMids && params.joinMids.length > 1 ? params.joinMids : null;
+  const singleJoinMid = !multiMids
+    ? (params.joinMids?.length === 1 ? params.joinMids[0] : params.joinMid)
+    : undefined;
+  if (multiMids) {
+    const midChunks = chunkArray(multiMids, D1_SAFE_IN_LIST_SIZE);
+    const existsClauses = midChunks.map((chunk) =>
+      sql`EXISTS (
+        SELECT 1 FROM ${schema.relationships}
+        WHERE ${schema.relationships.cid} = ${schema.contents.cid}
+          AND ${inArray(schema.relationships.mid, chunk)}
+      )`,
+    );
+    baseConditions.push(existsClauses.length === 1 ? existsClauses[0] : sql`(${sql.join(existsClauses, sql` OR `)})`);
+  }
 
-  const hasJoin = params.joinMid !== undefined;
+  const hasJoin = singleJoinMid !== undefined;
   const hasFts = !!params.ftsMatch;
 
   const countWhere = hasJoin
-    ? and(eq(schema.relationships.mid, params.joinMid!), ...baseConditions)
+    ? and(eq(schema.relationships.mid, singleJoinMid!), ...baseConditions)
     : and(...baseConditions);
 
   const applyJoins = (q: any): any => {
@@ -225,11 +250,12 @@ async function prepareArchiveData(
   // (type, status, created) index keeps plain archive counts index-only.
   // Cache by cacheVersion + archive identity to avoid repeating count(*)
   // on every page view within an isolate.
-  // A plugin-provided SQL condition is not represented by the normal archive
-  // identity key. Skip the isolate count cache in that case rather than
-  // returning a count produced for a different filtered result set.
-  const useCountCache = !pluginWhere;
-  const countCacheKey = `${options.cacheVersion}\0${params.archiveType}\0${params.countKey || params.baseUrl}\0${params.joinMid ?? ''}\0${params.ftsMatch || ''}`;
+  // A plugin-provided SQL condition or logged-in viewer (who may see private
+  // posts) is not represented by the anonymous archive identity key. Skip the
+  // isolate count cache in those cases.
+  const useCountCache = !pluginWhere && !viewerUid;
+  const joinCacheFragment = multiMids ? multiMids.join(',') : (singleJoinMid ?? '');
+  const countCacheKey = `${options.cacheVersion}\0${params.archiveType}\0${params.countKey || params.baseUrl}\0${joinCacheFragment}\0${params.ftsMatch || ''}`;
   const cachedCount = useCountCache ? readCachedArchiveCount(countCacheKey) : undefined;
   const countStatement = cachedCount === undefined
     ? applyJoins(
@@ -347,20 +373,60 @@ async function prepareArchiveData(
     }
   }
   authorMap ??= await fetchAuthors(db, authorIds);
+  const postPatternStr = typeof options.permalinkPattern === 'string' ? options.permalinkPattern : '';
+  const catPatternStr = typeof options.categoryPattern === 'string' ? options.categoryPattern : '';
+  let directoryMap = params.categoryDirectoryMap;
+  if (!directoryMap && postIds.length > 0 && (postPatternStr.includes('{directory}') || catPatternStr.includes('{directory}'))) {
+    const allCats = await db
+      .select({
+        mid: schema.metas.mid,
+        name: schema.metas.name,
+        slug: schema.metas.slug,
+        parent: schema.metas.parent,
+        order: schema.metas.order,
+      })
+      .from(schema.metas)
+      .where(eq(schema.metas.type, 'category'));
+    directoryMap = buildCategoryDirectoryMap(allCats);
+  }
   const categoryMap = mapPostCategories(
     categoryRows,
     urls.siteUrl,
     options.categoryPattern as string | undefined,
+    directoryMap,
   );
+  const primaryDirectoryByCid = new Map<number, string>();
+  if (directoryMap) {
+    for (const row of categoryRows) {
+      if (!primaryDirectoryByCid.has(row.cid)) {
+        const dir = directoryMap.get(row.mid);
+        if (dir) primaryDirectoryByCid.set(row.cid, dir);
+      }
+    }
+  }
 
   return {
     ...common,
     archiveTitle: params.archiveTitle,
     archiveType: params.archiveType,
+    archiveDescription: params.archiveDescription,
+    archiveKeywords: params.archiveKeywords,
+    archiveFeedUrl: params.archiveFeedUrl,
+    archiveFeedRssUrl: params.archiveFeedRssUrl,
+    archiveFeedAtomUrl: params.archiveFeedAtomUrl,
     posts: await Promise.all(rawPosts.map(p =>
-      toPostListItem(ctx, p, authorMap, categoryMap, urls.siteUrl, options.permalinkPattern as string | undefined)
+      toPostListItem(
+        ctx,
+        p,
+        authorMap,
+        categoryMap,
+        urls.siteUrl,
+        options.permalinkPattern as string | undefined,
+        primaryDirectoryByCid.get(p.cid),
+      )
     )),
     pagination: pg,
+    outOfRange: requestedPage > pg.totalPages,
   };
 }
 
@@ -383,6 +449,22 @@ export async function prepareIndexData(
   });
 }
 
+export async function prepareBlogArchiveData(
+  ctx: RequestContext,
+  requestUrl: string,
+  locals: Record<string, unknown>,
+  url: URL,
+): Promise<ThemeIndexProps> {
+  return prepareArchiveData(ctx, requestUrl, locals, url, {
+    archiveTitle: '',
+    archiveType: 'index',
+    baseUrl: ctx.urls.siteUrl + '/blog/',
+    hookPoint: 'archive:index',
+    hookParams: {},
+    countKey: 'blog',
+  });
+}
+
 // ─── Archive (category / tag / author / search) ─────────────────────────
 
 export async function prepareCategoryData(
@@ -400,6 +482,20 @@ export async function prepareCategoryData(
     : preloadedCategory;
   if (!category) return new Response(getRequestI18n(ctx).t('core.error.notFound', {}, 'Not Found'), { status: 404 });
 
+  const allCategories = await ctx.db
+    .select({
+      mid: schema.metas.mid,
+      name: schema.metas.name,
+      slug: schema.metas.slug,
+      parent: schema.metas.parent,
+      order: schema.metas.order,
+    })
+    .from(schema.metas)
+    .where(eq(schema.metas.type, 'category'));
+  const descendantMids = getCategoryDescendantMids(allCategories, category.mid);
+  const directoryMap = buildCategoryDirectoryMap(allCategories);
+
+  const encodedSlug = encodeURIComponent(category.slug || slug);
   return prepareArchiveData(ctx, requestUrl, locals, url, {
     archiveTitle: getRequestI18n(ctx).t(
       'core.archive.categoryTitle',
@@ -407,10 +503,22 @@ export async function prepareCategoryData(
       'Posts in category {category}',
     ),
     archiveType: 'category',
-    baseUrl: buildCategoryLink(slug, ctx.urls.siteUrl, ctx.options.categoryPattern as string | undefined, category.mid),
+    archiveDescription: category.description || ctx.options.description || '',
+    archiveKeywords: category.name || ctx.options.keywords || '',
+    archiveFeedUrl: `${ctx.urls.siteUrl}/feed/category/${encodedSlug}/`,
+    archiveFeedRssUrl: `${ctx.urls.siteUrl}/feed/rss/category/${encodedSlug}/`,
+    archiveFeedAtomUrl: `${ctx.urls.siteUrl}/feed/atom/category/${encodedSlug}/`,
+    baseUrl: buildCategoryLink(
+      slug,
+      ctx.urls.siteUrl,
+      ctx.options.categoryPattern as string | undefined,
+      category.mid,
+      directoryMap.get(category.mid),
+    ),
     hookPoint: 'archive:category',
     hookParams: { slug, mid: category.mid },
-    joinMid: category.mid,
+    joinMids: descendantMids,
+    categoryDirectoryMap: directoryMap,
   });
 }
 
@@ -429,6 +537,7 @@ export async function prepareTagData(
     : preloadedTag;
   if (!tag) return new Response(getRequestI18n(ctx).t('core.error.notFound', {}, 'Not Found'), { status: 404 });
 
+  const encodedSlug = encodeURIComponent(tag.slug || slug);
   return prepareArchiveData(ctx, requestUrl, locals, url, {
     archiveTitle: getRequestI18n(ctx).t(
       'core.archive.tagTitle',
@@ -436,6 +545,11 @@ export async function prepareTagData(
       'Posts tagged {tag}',
     ),
     archiveType: 'tag',
+    archiveDescription: tag.description || ctx.options.description || '',
+    archiveKeywords: tag.name || ctx.options.keywords || '',
+    archiveFeedUrl: `${ctx.urls.siteUrl}/feed/tag/${encodedSlug}/`,
+    archiveFeedRssUrl: `${ctx.urls.siteUrl}/feed/rss/tag/${encodedSlug}/`,
+    archiveFeedAtomUrl: `${ctx.urls.siteUrl}/feed/atom/tag/${encodedSlug}/`,
     baseUrl: buildTagLink(slug, ctx.urls.siteUrl),
     hookPoint: 'archive:tag',
     hookParams: { slug, mid: tag.mid },
@@ -457,19 +571,46 @@ export async function prepareAuthorData(
   if (!author) return new Response(getRequestI18n(ctx).t('core.error.notFound', {}, 'Not Found'), { status: 404 });
 
   const authorMap: AuthorMap = new Map([[author.uid, author]]);
+  const displayName = author.screenName || author.name || getRequestI18n(ctx).t('core.archive.unknown', {}, 'Unknown');
 
   return prepareArchiveData(ctx, requestUrl, locals, url, {
     archiveTitle: getRequestI18n(ctx).t(
       'core.archive.authorTitle',
-      { author: author.screenName || author.name || getRequestI18n(ctx).t('core.archive.unknown', {}, 'Unknown') },
+      { author: displayName },
       'Posts by {author}',
     ),
     archiveType: 'author',
+    archiveDescription: ctx.options.description || '',
+    archiveKeywords: displayName || ctx.options.keywords || '',
+    archiveFeedUrl: `${ctx.urls.siteUrl}/feed/author/${uidNum}/`,
+    archiveFeedRssUrl: `${ctx.urls.siteUrl}/feed/rss/author/${uidNum}/`,
+    archiveFeedAtomUrl: `${ctx.urls.siteUrl}/feed/atom/author/${uidNum}/`,
     baseUrl: buildAuthorLink(uidNum, ctx.urls.siteUrl),
     hookPoint: 'archive:author',
     hookParams: { uid: uidNum },
     extraWhere: eq(schema.contents.authorId, uidNum),
     authorOverride: authorMap,
+  });
+}
+
+export async function prepareYearData(
+  ctx: RequestContext,
+  year: number,
+  requestUrl: string,
+  locals: Record<string, unknown>,
+  url: URL,
+): Promise<ThemeArchiveProps | Response> {
+  const { start, end } = getYearBounds(year, ctx.options.timezone);
+  if (start === null || end === null) {
+    return new Response(null, { status: 404 });
+  }
+  return prepareArchiveData(ctx, requestUrl, locals, url, {
+    archiveTitle: formatArchiveYear(year, getRequestI18n(ctx).locale),
+    archiveType: 'date',
+    baseUrl: buildDateLink(year, undefined, undefined, ctx.urls.siteUrl),
+    hookPoint: 'archive:date',
+    hookParams: { year },
+    extraWhere: and(gte(schema.contents.created, start), lt(schema.contents.created, end)),
   });
 }
 
@@ -491,6 +632,29 @@ export async function prepareMonthData(
     baseUrl: buildDateLink(year, month, undefined, ctx.urls.siteUrl),
     hookPoint: 'archive:date',
     hookParams: { year, month },
+    extraWhere: and(gte(schema.contents.created, start), lt(schema.contents.created, end)),
+  });
+}
+
+export async function prepareDayData(
+  ctx: RequestContext,
+  year: number,
+  month: number,
+  day: number,
+  requestUrl: string,
+  locals: Record<string, unknown>,
+  url: URL,
+): Promise<ThemeArchiveProps | Response> {
+  const { start, end } = getDayBounds(year, month, day, ctx.options.timezone);
+  if (start === null || end === null) {
+    return new Response(null, { status: 404 });
+  }
+  return prepareArchiveData(ctx, requestUrl, locals, url, {
+    archiveTitle: formatArchiveDay(year, month, day, getRequestI18n(ctx).locale),
+    archiveType: 'date',
+    baseUrl: buildDateLink(year, month, day, ctx.urls.siteUrl),
+    hookPoint: 'archive:date',
+    hookParams: { year, month, day },
     extraWhere: and(gte(schema.contents.created, start), lt(schema.contents.created, end)),
   });
 }

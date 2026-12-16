@@ -288,8 +288,16 @@ async function readOptionsRows(db: Database): Promise<SiteOptions> {
     .where(eq(schema.options.user, 0));
 
   const opts: Record<string, string | number | null | undefined> = { ...defaultOptions };
+  const rawNames = new Set<string>();
   for (const row of rows) {
     opts[row.name] = row.value;
+    rawNames.add(row.name);
+  }
+  // Imported PHP Typecho databases store `commentsRequireUrl` (camelCase),
+  // whereas Typecho-CF writes `commentsRequireURL`. Fall back when only the
+  // upstream key is present so migrated installs keep their setting.
+  if (!rawNames.has('commentsRequireURL') && rawNames.has('commentsRequireUrl')) {
+    opts.commentsRequireURL = opts.commentsRequireUrl;
   }
 
   // Parse numeric values
@@ -497,6 +505,75 @@ export async function setOptionsBatch(
   invalidateOptionsSnapshot();
 }
 
+export interface UserWritingOptions {
+  markdown: number;
+  autoSave: number;
+  defaultAllowComment: number;
+  defaultAllowPing: number;
+  defaultAllowFeed: number;
+}
+
+export const USER_WRITING_OPTION_KEYS = [
+  'markdown',
+  'autoSave',
+  'defaultAllowComment',
+  'defaultAllowPing',
+  'defaultAllowFeed',
+] as const;
+
+/**
+ * Load per-user writing preferences (`typecho_options.user = uid`) overlaid on
+ * top of site-wide defaults.
+ */
+export async function loadUserWritingOptions(
+  db: Database,
+  uid: number,
+  siteOptions: SiteOptions,
+): Promise<UserWritingOptions> {
+  const result: UserWritingOptions = {
+    markdown: Number(siteOptions.markdown ?? 1) ? 1 : 0,
+    autoSave: Number(siteOptions.autoSave ?? 0) ? 1 : 0,
+    defaultAllowComment: Number(siteOptions.defaultAllowComment ?? 1) ? 1 : 0,
+    defaultAllowPing: Number(siteOptions.defaultAllowPing ?? 1) ? 1 : 0,
+    defaultAllowFeed: Number(siteOptions.defaultAllowFeed ?? 1) ? 1 : 0,
+  };
+  if (!uid || uid <= 0) return result;
+  const rows = await db
+    .select()
+    .from(schema.options)
+    .where(eq(schema.options.user, uid));
+  const allowed = new Set<string>(USER_WRITING_OPTION_KEYS);
+  for (const row of rows) {
+    if (!allowed.has(row.name)) continue;
+    const key = row.name as keyof UserWritingOptions;
+    result[key] = row.value === '1' ? 1 : 0;
+  }
+  return result;
+}
+
+/**
+ * Persist per-user options (`typecho_options.user = uid`) without bumping the
+ * global public edge-cache version.
+ */
+export async function setUserOptionsBatch(
+  db: Database,
+  uid: number,
+  entries: Record<string, string>,
+): Promise<void> {
+  const keys = Object.keys(entries);
+  if (!uid || uid <= 0 || keys.length === 0) return;
+  const statements: any[] = keys.map((name) =>
+    db
+      .insert(schema.options)
+      .values({ name, user: uid, value: entries[name] })
+      .onConflictDoUpdate({
+        target: [schema.options.user, schema.options.name],
+        set: { value: entries[name] },
+      }),
+  );
+  await executeOptionBatch(db, statements);
+}
+
 /**
  * Compute derived URLs from options
  */
@@ -506,6 +583,7 @@ export function computeUrls(opts: SiteOptions) {
     siteUrl,
     adminUrl: `${siteUrl}/admin/`,
     loginUrl: `${siteUrl}/admin/login`,
+    registerUrl: `${siteUrl}/admin/register`,
     logoutUrl: `${siteUrl}/api/users/logout`,
     profileUrl: `${siteUrl}/admin/profile`,
     feedUrl: `${siteUrl}/feed`,

@@ -228,3 +228,8 @@ export function withQueryParams(
   }
   return `${url.pathname}${url.search}${url.hash}`;
 }
+
+/** Escape SQL LIKE wildcards (`\`, `%`, `_`) for use with `ESCAPE '\\'`. */
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}

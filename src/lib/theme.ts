@@ -48,6 +48,8 @@ export interface ThemeManifest {
    * schema as plugin config). Stored as JSON in options table under "theme:<id>".
    */
   config?: Record<string, ConfigField>;
+  /** Custom page template names discovered under components/pages/*.astro */
+  pageTemplates?: string[];
 }
 
 export interface ThemeInfo {

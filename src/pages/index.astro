@@ -1,12 +1,12 @@
 ---
 import { themeTemplates } from 'virtual:theme-templates';
 import { createContext } from '@/lib/context';
-import { prepareIndexData } from '@/lib/page-data';
-import { buildPermalink, getRedirectPathIfDifferent } from '@/lib/content';
+import { prepareIndexData, prepareNotFoundData, preparePageData } from '@/lib/page-data';
 import { nowSeconds } from '@/lib/content-visibility';
 import { schema } from '@/db';
 import { and, eq } from 'drizzle-orm';
 import { THEME_PREVIEW_QUERY_PARAM, THEME_PREVIEW_OPTION } from '@/lib/theme-preview';
+import type { ThemePageProps } from '@/lib/theme-props';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const { db, options, urls } = ctx;
@@ -27,44 +27,87 @@ if (searchQuery) {
   return Astro.redirect(`/search/${encodeURIComponent(searchQuery)}/${previewQuery}`);
 }
 
-// Custom front page
-if (options.frontPage && options.frontPage !== 'recent') {
-  if (options.frontPage.startsWith('page:')) {
-    const pageCid = parseInt(options.frontPage.split(':')[1] || '0', 10);
-    if (pageCid > 0) {
-      const frontPage = await db.query.contents.findFirst({
-        where: and(
-          eq(schema.contents.cid, pageCid),
-          eq(schema.contents.type, 'page'),
-        ),
-      });
+const activeTheme = options.theme || 'typecho-theme-minimal';
+const templates = themeTemplates[activeTheme] ?? {};
+const defaultTemplates = themeTemplates['typecho-theme-minimal']!;
+const IndexComponent = templates.Index ?? defaultTemplates.Index!;
+let PageComponent = templates.Page ?? defaultTemplates.Page!;
+const NotFoundComponent = templates.NotFound ?? defaultTemplates.NotFound!;
 
-      if (
-        frontPage
-        && (frontPage.status === 'publish' || frontPage.status === 'hidden')
-        && (frontPage.created ?? 0) <= nowSeconds()
-      ) {
-        const targetUrl = buildPermalink(
-          { cid: frontPage.cid, slug: frontPage.slug, type: frontPage.type, created: frontPage.created },
-          urls.siteUrl,
-          undefined,
-          options.pagePattern as string | undefined,
-          options.timezone,
+const requestedPageRaw = (Astro.locals as App.Locals & { _page?: number })._page ?? Astro.url.searchParams.get('page');
+const requestedPage = requestedPageRaw
+  ? (typeof requestedPageRaw === 'number' ? requestedPageRaw : parseInt(requestedPageRaw, 10) || 1)
+  : 1;
+
+// Custom static front page rendered in-place at / (HTTP 200)
+let frontPageData: ThemePageProps | null = null;
+let notFoundData = null;
+if (options.frontPage && options.frontPage !== 'recent' && options.frontPage.startsWith('page:')) {
+  const pageCid = parseInt(options.frontPage.split(':')[1] || '0', 10);
+  if (pageCid > 0) {
+    const frontPage = await db.query.contents.findFirst({
+      where: and(
+        eq(schema.contents.cid, pageCid),
+        eq(schema.contents.type, 'page'),
+      ),
+    });
+
+    if (
+      frontPage
+      && (frontPage.status === 'publish' || frontPage.status === 'hidden')
+      && (frontPage.created ?? 0) <= nowSeconds()
+    ) {
+      if (requestedPage > 1) {
+        Astro.response.status = 404;
+        notFoundData = await prepareNotFoundData(ctx, Astro.request.url);
+      } else {
+        const publicUrl = new URL(Astro.request.url);
+        const commentPageFromPath = (Astro.locals as App.Locals & { _commentPage?: number })._commentPage;
+        if (commentPageFromPath) {
+          publicUrl.pathname = publicUrl.pathname.replace(/\/comment-page-\d+\/?$/, '') || '/';
+          publicUrl.searchParams.set('commentPage', String(commentPageFromPath));
+        }
+        const prepared = await preparePageData(
+          ctx,
+          frontPage.slug || String(frontPage.cid),
+          publicUrl.href,
+          publicUrl.searchParams.get('password'),
+          frontPage,
+          {
+            permalink: `${urls.siteUrl}/`,
+            cookieHeader: Astro.request.headers.get('cookie'),
+            passwordError: publicUrl.searchParams.get('password_error') === '1',
+          },
         );
-        const redirectPath = getRedirectPathIfDifferent(Astro.request.url, targetUrl);
-        if (redirectPath) return Astro.redirect(redirectPath);
+        if (!(prepared instanceof Response)) {
+          frontPageData = prepared;
+          const tplName = frontPage.template?.trim();
+          if (tplName && templates.pageTemplates && Object.prototype.hasOwnProperty.call(templates.pageTemplates, tplName)) {
+            PageComponent = templates.pageTemplates[tplName]!;
+          }
+          if (prepared.page.allowPing && urls.siteUrl) {
+            Astro.response.headers.set('X-Pingback', `${urls.siteUrl}/api/pingback`);
+          }
+        }
       }
     }
   }
 }
 
-// Prepare data
-const data = await prepareIndexData(ctx, Astro.request.url, Astro.locals, Astro.url);
-
-// Select theme component
-const activeTheme = options.theme || 'typecho-theme-minimal';
-const templates = themeTemplates[activeTheme] ?? {};
-const defaultTemplates = themeTemplates['typecho-theme-minimal']!;
-const IndexComponent = templates.Index ?? defaultTemplates.Index!;
+// Prepare recent posts list only when not rendering a static front page or 404
+let indexData = (!frontPageData && !notFoundData)
+  ? await prepareIndexData(ctx, Astro.request.url, Astro.locals, Astro.url)
+  : null;
+if (indexData?.outOfRange) {
+  Astro.response.status = 404;
+  notFoundData = await prepareNotFoundData(ctx, Astro.request.url);
+  indexData = null;
+}
 ---
-<IndexComponent {...data} />
+{notFoundData ? (
+  <NotFoundComponent {...notFoundData} />
+) : frontPageData ? (
+  <PageComponent {...frontPageData} />
+) : (
+  <IndexComponent {...indexData!} />
+)}

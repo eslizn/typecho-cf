@@ -2,11 +2,15 @@
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { canUseContentEditor } from '@/lib/admin-auth';
-import { desc, eq, and } from 'drizzle-orm';
+import { desc, eq, and, isNull, or } from 'drizzle-orm';
 import { schema } from '@/db';
-import { buildPermalink } from '@/lib/content';
+import { loadUserWritingOptions } from '@/lib/options';
+import { buildPermalink, formatDate } from '@/lib/content';
 import { applyFilterSafely } from '@/lib/plugin';
 import { escapeHtml, safeJsonForScript } from '@/lib/escape';
+import { formatDateTimeLocal } from '@/lib/timezone';
+import { isImageAttachmentMeta } from '@/lib/upload';
+import { getActiveTheme } from '@/lib/theme';
 import EditorScript from '@/components/admin/EditorScript.astro';
 
 const ctx = await createContext(Astro.locals, Astro.request);
@@ -17,13 +21,28 @@ if (!canUseContentEditor(ctx.user!, null, 'editor')) {
 }
 
 const { db, options, urls, user, csrfToken } = ctx;
+const writingOptions = await loadUserWritingOptions(db, user!.uid, options);
 const cid = Astro.url.searchParams.get('cid');
 type ContentRow = typeof schema.contents.$inferSelect;
 interface AttachmentItem { cid: number; title: string | null; url: string; size: number; isImage: boolean; }
 let page: ContentRow | null = null;
 let isEdit = false;
+let revisionModified: number | null = null;
 let customFields: { name: string; type: string; value: string }[] = [];
 let attachments: AttachmentItem[] = [];
+
+const mapAttachments = (rows: ContentRow[]): AttachmentItem[] => rows.map(row => {
+  let meta: Record<string, unknown> = {};
+  try { meta = JSON.parse(row.text || '{}'); } catch {}
+  const rawUrl = (meta.url as string) || (meta.path ? '/' + String(meta.path).replace(/^\//, '') : '');
+  return {
+    cid: row.cid,
+    title: row.title,
+    url: rawUrl,
+    size: Number(meta.size) || 0,
+    isImage: isImageAttachmentMeta(meta),
+  };
+});
 
 const cidNum = cid ? parseInt(cid, 10) : 0;
 if (cidNum > 0) {
@@ -48,6 +67,7 @@ if (cidNum > 0) {
       orderBy: [desc(schema.contents.modified), desc(schema.contents.cid)],
     });
     if (revision) {
+      revisionModified = revision.modified || revision.created || 0;
       page = { ...page, ...revision, cid: page.cid, type: 'revision' };
       fieldRows = await db.select().from(schema.fields).where(eq(schema.fields.cid, revision.cid));
     }
@@ -63,21 +83,23 @@ if (cidNum > 0) {
              : f.type === 'float' ? String(f.float_value || 0)
              : (f.str_value || ''),
       }));
-    attachments = attachmentRows.map(row => {
-      let meta: Record<string, unknown> = {};
-      try { meta = JSON.parse(row.text || '{}'); } catch {}
-      return {
-        cid: row.cid,
-        title: row.title,
-        url: (meta.url as string) || '',
-        size: (meta.size as number) || 0,
-        isImage: ((meta.type as string) || '').startsWith('image/'),
-      };
-    });
+    attachments = mapAttachments(attachmentRows);
   }
+} else {
+  const unattachedRows = await db.select().from(schema.contents)
+    .where(and(
+      eq(schema.contents.type, 'attachment'),
+      eq(schema.contents.authorId, user!.uid),
+      or(eq(schema.contents.parent, 0), isNull(schema.contents.parent)),
+    ))
+    .orderBy(schema.contents.created);
+  attachments = mapAttachments(unattachedRows);
 }
 
-const isMarkdown = !page || (page.text && page.text.indexOf('<!--markdown-->') >= 0);
+const isMarkdown = page
+  ? !!(page.text && page.text.startsWith('<!--markdown-->'))
+  : !!writingOptions.markdown;
+const canAutoSave = !!writingOptions.autoSave && (!page || page.type === 'page_draft');
 
 // Build preview URL (preserve base type 'page' even when editing a revision)
 const previewUrl = isEdit && page
@@ -130,7 +152,14 @@ const editorMessagesJson = safeJsonForScript({
   stringType: t('admin.option.character', {}, 'String'),
   integerType: t('admin.option.integer', {}, 'Integer'),
   decimalType: t('admin.option.decimal', {}, 'Decimal'),
+  jsonType: t('admin.option.json', {}, 'JSON'),
+  attachments: t('admin.field.attachments', {}, 'Attachments'),
+  edit: t('admin.action.edit', {}, 'Edit'),
   delete: t('admin.action.delete', {}, 'Delete'),
+  deleteDraftConfirm: t('editor.deleteDraftConfirm', {}, 'Are you sure you want to delete this draft?'),
+  unsavedChanges: t('editor.unsavedChanges', {}, 'Your changes have not been saved. Are you sure you want to leave?'),
+  autoSave: canAutoSave,
+  autoSavedAt: t('editor.autoSavedAt', { time: '{time}' }, 'Saved at {time}'),
   insertFile: t('editor.insertFile', {}, 'Click to insert file'),
   uploadDrop: t('editor.uploadDrop', {}, 'Drop files here'),
   chooseFileUpload: t('editor.chooseFileUpload', {}, 'or choose a file to upload'),
@@ -151,8 +180,13 @@ const editorMessagesJson = safeJsonForScript({
 >
   <form action="/api/admin/content" method="post" name="write_page">
     <input type="hidden" name="_" value={csrfToken} />
-    <div class="col-mb-12 col-tb-9" role="main">
-      {isEdit && (page.type === 'page_draft' || page.type === 'revision') && (
+    <div class="col-mb-12 col-tb-9">
+      {isEdit && revisionModified !== null ? (
+        <cite class="edit-draft-notice">
+          {t('admin.notice.editingRevision', { time: formatDate(revisionModified, 'Y-m-d H:i', options.timezone, ctx.i18n.locale) }, 'You are editing a revision saved at {time}.')}
+          {' '}<button type="submit" formaction="/api/admin/content?do=deleteDraft" formnovalidate id="btn-delete-draft" class="btn-link">{t('admin.action.deleteDraft', {}, 'Delete it')}</button>
+        </cite>
+      ) : isEdit && page?.type === 'page_draft' && (
         <cite class="edit-draft-notice">{t('admin.notice.editingDraft', {}, 'You are editing an unpublished draft.')}</cite>
       )}
 
@@ -180,7 +214,7 @@ const editorMessagesJson = safeJsonForScript({
 
       <p class="submit clearfix">
         <span class="left">
-          <button type="button" id="btn-cancel-preview" class="btn">{t('admin.action.cancel', {}, 'Cancel')}</button>
+          <span id="auto-save-message"></span>
         </span>
         <span class="right">
           <input type="hidden" name="do" value={isEdit ? 'update' : 'create'} />
@@ -201,6 +235,15 @@ const editorMessagesJson = safeJsonForScript({
       </ul>
 
       <div id="tab-advance" class="tab-content">
+        <section class="typecho-post-option">
+          <label for="schedule-date" class="typecho-label">{t('admin.field.date', {}, 'Publication date')}</label>
+          <p class="admin-date-actions">
+            <input type="datetime-local" id="schedule-date" name="date" data-site-timezone={options.timezone} value={page?.created ? formatDateTimeLocal(page.created, options.timezone) : ''} class="text" />
+            <button type="button" class="btn btn-xs" id="schedule-now">{t('admin.action.now', {}, 'Now')}</button>
+            <button type="button" class="btn btn-xs" onclick="this.form.date.value=''">{t('admin.action.clear', {}, 'Clear')}</button>
+          </p>
+        </section>
+
         <section class="typecho-post-option">
           <label for="order" class="typecho-label">{t('admin.field.order', {}, 'Order')}</label>
           <p><input type="text" id="order" name="order" value={String(page?.order || 0)} class="w-100" /></p>
@@ -224,8 +267,21 @@ const editorMessagesJson = safeJsonForScript({
           <section class="typecho-post-option">
             <label for="template" class="typecho-label">{t('admin.field.customTemplate', {}, 'Custom template')}</label>
             <p>
-              <input type="text" id="template" name="template" class="text w-100"
-                value={page?.template || ''} placeholder={t('admin.field.customTemplate', {}, 'Custom template')} />
+              {(() => {
+                const availableTemplates = getActiveTheme(options.theme || 'typecho-theme-minimal').manifest.pageTemplates ?? [];
+                const currentTemplate = (page?.template || '').trim();
+                const templateOptions = currentTemplate && !availableTemplates.includes(currentTemplate)
+                  ? [...availableTemplates, currentTemplate]
+                  : availableTemplates;
+                return (
+                  <select id="template" name="template" class="w-100">
+                    <option value="">{t('admin.option.defaultTemplate', {}, 'Default template')}</option>
+                    {templateOptions.map((tpl) => (
+                      <option value={tpl} selected={currentTemplate === tpl}>{tpl}</option>
+                    ))}
+                  </select>
+                );
+              })()}
             </p>
             <p class="description">{t('admin.description.pageTemplate', {}, 'When a custom template is specified, the page is rendered with that template.')}</p>
           </section>
@@ -235,17 +291,17 @@ const editorMessagesJson = safeJsonForScript({
             <ul>
               <li>
                 <input id="allowComment" name="allowComment" type="checkbox" value="1"
-                  checked={page ? page.allowComment === '1' : true} />
+                  checked={page ? page.allowComment === '1' : !!writingOptions.defaultAllowComment} />
                 <label for="allowComment">{t('admin.field.allowComment', {}, 'Allow comments')}</label>
               </li>
               <li>
                 <input id="allowPing" name="allowPing" type="checkbox" value="1"
-                  checked={page ? page.allowPing === '1' : true} />
+                  checked={page ? page.allowPing === '1' : !!writingOptions.defaultAllowPing} />
                 <label for="allowPing">{t('admin.field.allowPing', {}, 'Allow pings')}</label>
               </li>
               <li>
                 <input id="allowFeed" name="allowFeed" type="checkbox" value="1"
-                  checked={page ? page.allowFeed === '1' : true} />
+                  checked={page ? page.allowFeed === '1' : !!writingOptions.defaultAllowFeed} />
                 <label for="allowFeed">{t('admin.field.allowFeed', {}, 'Include in feeds')}</label>
               </li>
             </ul>
@@ -254,7 +310,7 @@ const editorMessagesJson = safeJsonForScript({
           {writePageAdvanceOptionHtml && <Fragment set:html={writePageAdvanceOptionHtml} />}
         </div>
 
-        <div id="custom-field" class:list={[{ fold: customFields.length === 0 }]}>
+        <div id="custom-field" class:list={['typecho-post-option', { fold: customFields.length === 0 }]}>
           <label class="typecho-label">
             <a href="#custom-field-toggle" id="custom-field-toggle">{t('admin.field.customFields', {}, 'Custom fields')}</a>
           </label>
@@ -276,6 +332,7 @@ const editorMessagesJson = safeJsonForScript({
                       <option value="str" selected={f.type === 'str'}>{t('admin.option.character', {}, 'String')}</option>
                       <option value="int" selected={f.type === 'int'}>{t('admin.option.integer', {}, 'Integer')}</option>
                       <option value="float" selected={f.type === 'float'}>{t('admin.option.decimal', {}, 'Decimal')}</option>
+                      <option value="json" selected={f.type === 'json'}>{t('admin.option.json', {}, 'JSON')}</option>
                     </select>
                   </td>
                   <td><textarea name={`fieldValues[${f.name}]`} class="text w-100 mono" rows="2">{f.value}</textarea></td>
@@ -293,7 +350,7 @@ const editorMessagesJson = safeJsonForScript({
       <div id="tab-files" class="tab-content hidden">
         <div id="upload-panel" class="p" data-cid={isEdit ? String(page.cid) : '0'} data-csrf={csrfToken}>
           <div class="upload-area" draggable="true">
-            <p>{t('editor.uploadDrop', {}, 'Drop files here')}<br />{t('editor.chooseFileUpload', {}, 'or choose a file to upload')}</p>
+            <p>{t('editor.uploadDrop', {}, 'Drop files here')}<br /><a href="#" class="upload-file">{t('editor.chooseFileUpload', {}, 'or choose a file to upload')}</a></p>
             <input type="file" id="file-input" multiple class="hidden" />
           </div>
           <ul id="file-list">
@@ -303,6 +360,7 @@ const editorMessagesJson = safeJsonForScript({
                 <a class="insert" title={t('editor.insertFile', {}, 'Click to insert file')} href="#">{att.title || t('admin.form.noName', {}, 'Unnamed')}</a>
                 <div class="info">
                   {formatAttachmentSize(att.size)}
+                  {' '}<a class="file" target="_blank" href={`/admin/media?cid=${att.cid}`} title={t('admin.action.edit', {}, 'Edit')}><i class="i-edit"></i></a>
                   {' '}<a class="delete" href="#" title={t('admin.action.delete', {}, 'Delete')}><i class="i-delete"></i></a>
                 </div>
               </li>
@@ -315,5 +373,5 @@ const editorMessagesJson = safeJsonForScript({
 
   <Fragment slot="footer">
     <EditorScript messagesJson={editorMessagesJson} />
-    </Fragment>
+  </Fragment>
 </Admin>

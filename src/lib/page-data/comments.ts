@@ -33,6 +33,16 @@ async function filterCommentRow(ctx: RequestContext, comment: CommentRow): Promi
   };
 }
 
+const COMMENT_RENDER_BATCH_SIZE = 25;
+
+async function mapInBatches<T, R>(items: readonly T[], batchSize: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    results.push(...await Promise.all(items.slice(i, i + batchSize).map(fn)));
+  }
+  return results;
+}
+
 export async function buildCommentTree(
   ctx: RequestContext,
   allComments: CommentRow[],
@@ -40,19 +50,18 @@ export async function buildCommentTree(
   replyLinks?: Record<number, string>,
   contentAuthorId?: number | null,
 ): Promise<CommentNode[]> {
-  const displayComments = await Promise.all(allComments.map(comment => filterCommentRow(ctx, comment)));
+  const displayComments = await mapInBatches(allComments, COMMENT_RENDER_BATCH_SIZE, comment => filterCommentRow(ctx, comment));
   const map = new Map<number, CommentNode>();
   const roots: CommentNode[] = [];
 
-  // Render every body in parallel: the markdown pass plus the
-  // comment:markdown / comment:rendered plugin filters used to run serially
-  // inside this loop, so a 100-comment page paid the whole chain end to end.
-  const renderedTexts = await Promise.all(displayComments.map((c) =>
+  // Render in bounded concurrent batches so unpaginated posts with hundreds of
+  // comments don't spawn unbounded simultaneous plugin hook executions.
+  const renderedTexts = await mapInBatches(displayComments, COMMENT_RENDER_BATCH_SIZE, (c) =>
     renderCommentTextFiltered(ctx, c.text || '', {
       markdown: !!options.commentsMarkdown,
       htmlTagAllowed: options.commentsHTMLTagAllowed,
     })
-  ));
+  );
 
   displayComments.forEach((c, index) => {
     const commentAuthorId = typeof c.authorId === 'number' ? c.authorId : 0;

@@ -74,6 +74,7 @@ export interface AiHttpConfig {
 export interface AiConfig {
   providers: AiProviderConfig[];
   http: AiHttpConfig;
+  streamInitialTimeoutSeconds?: number;
 }
 
 export type AiBinary = Uint8Array | ArrayBuffer | ReadableStream<Uint8Array>;
@@ -291,6 +292,12 @@ export type AiChatCapabilityFactory = CapabilityFactory<AiChatGenerationService>
 export type AiRuntimeContext = CapabilityRuntimeContext;
 
 export const AI_CONFIG_FIELDS: Record<string, PluginConfigField> = {
+  streamInitialTimeoutSeconds: {
+    type: 'text',
+    label: 'Stream first-chunk timeout (seconds)',
+    default: '15',
+    description: 'Per-attempt timeout in seconds while waiting for upstream response headers or the first streaming chunk (1-120).',
+  },
   http: {
     type: 'object',
     label: 'HTTP compatibility endpoint',

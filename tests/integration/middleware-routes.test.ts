@@ -6,7 +6,7 @@
  */
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { createTestDb, type TestDatabase } from '../helpers';
-import { resetIsolateBoot } from '@/lib/isolate-boot';
+import { resetIsolateBoot, RUNTIME_SCHEMA_VERSION } from '@/lib/isolate-boot';
 
 let testDb: TestDatabase;
 
@@ -17,7 +17,7 @@ function createD1Stub(_db: TestDatabase) {
   const stmt = {
     first: (sql?: string) => Promise.resolve(
       typeof sql === 'string' && sql.includes('runtimeSchemaVersion')
-        ? { value: '20261117' }
+        ? { value: RUNTIME_SCHEMA_VERSION }
         : { name: 'typecho_options' } as any,
     ),
     all: () => Promise.resolve({
@@ -37,7 +37,7 @@ function createD1Stub(_db: TestDatabase) {
       ...stmt,
       first: () => Promise.resolve(
         sql.includes('runtimeSchemaVersion')
-          ? { value: '20261117' }
+          ? { value: RUNTIME_SCHEMA_VERSION }
           : { name: 'typecho_options' } as any,
       ),
       bind() { return this; },
@@ -279,6 +279,31 @@ describe('Middleware: no redirect loops when DB is ready', () => {
       expect(response.headers.get('Cache-Control')).toBe('private, no-store');
       expect(match.mock.calls.map(([key]) => String(key instanceof Request ? key.url : key)).join()).not.toContain(cacheTarget);
       expect(put.mock.calls.map(([key]) => String(key instanceof Request ? key.url : key)).join()).not.toContain(cacheTarget);
+    } finally {
+      match.mockRestore();
+      put.mockRestore();
+    }
+  });
+
+  it.each([
+    { label: 'password_error query', url: '/archives/123/?password_error=1', cookie: '' },
+    { label: 'content password cookie', url: '/archives/123/', cookie: '__typecho_protect_password=123%3A' + 'a'.repeat(32) },
+    { label: 'unapproved comment cookie', url: '/archives/123/', cookie: '__typecho_unapproved_comment=123%3A1%3A9999999999%3A' + 'b'.repeat(32) },
+  ])('emits private, no-store and skips edge cache for $label', async ({ url, cookie }) => {
+    const headers: Record<string, string> = {};
+    if (cookie) headers.cookie = cookie;
+    const request = new Request(`${SITE}${url}`, { method: 'GET', headers });
+    const next = vi.fn(async () => new Response('visitor view', { headers: { 'Cache-Control': 'public, max-age=300' } }));
+    const match = vi.spyOn(caches.default, 'match');
+    const put = vi.spyOn(caches.default, 'put');
+    match.mockClear();
+    put.mockClear();
+    try {
+      const response = await onRequest({ request, locals: {} } as any, next) as Response;
+      expect(next).toHaveBeenCalledOnce();
+      expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(match.mock.calls.map(([key]) => String(key instanceof Request ? key.url : key)).join()).not.toContain('/archives/123/');
+      expect(put.mock.calls.map(([key]) => String(key instanceof Request ? key.url : key)).join()).not.toContain('/archives/123/');
     } finally {
       match.mockRestore();
       put.mockRestore();

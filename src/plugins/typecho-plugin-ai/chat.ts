@@ -51,6 +51,8 @@ const IMAGE_INPUT_TOKENS = 1_024;
 const AUDIO_INPUT_TOKENS = 1_024;
 const TOKEN_ESTIMATOR_ENCODER = new TextEncoder();
 
+const TEXT_DECODER = new TextDecoder();
+
 export interface AiChatServiceOptions {
   fetcher?: typeof fetch;
   limits?: AiRequestLimits;
@@ -65,7 +67,11 @@ export function createAiChatService(
 ): AiChatGenerationService {
   const fetcher = options.fetcher ?? fetch;
   const limits = options.limits ?? AI_REQUEST_LIMITS;
-  const initialTimeoutMs = limits.initialTimeoutMs ?? limits.timeoutMs;
+  const initialTimeoutMs = options.limits?.initialTimeoutMs ?? (
+    options.limits
+      ? limits.timeoutMs
+      : (config.streamInitialTimeoutSeconds ?? (AI_REQUEST_LIMITS.initialTimeoutMs / 1_000)) * 1_000
+  );
   const retryBackoffMs = options.retryBackoffMs ?? DEFAULT_RETRY_BACKOFF_MS;
 
   return {
@@ -109,14 +115,14 @@ export function createAiChatService(
 
         const candidate = selection.candidate;
         const boundedRequest = hasOutputLimit ? clampOutputTokenLimits(request, outputLimit(candidate.model)) : request;
-        const preparationDeadline = Date.now() + initialTimeoutMs;
+        const preparationDeadline = Date.now() + limits.timeoutMs;
         const upstreamMessages = await convertMessages(boundedRequest.messages, limits.maxMediaBytes, runtime.signal, preparationDeadline);
         const upstreamRequest = withDefaultStreamUsage(boundedRequest);
         const encodedBody = encodeRequestBody(upstreamRequest, candidate, upstreamMessages, limits.requestBodyBytes);
 
         if (boundedRequest.stream === true) {
           return createRetryingChatStream(
-            async retryCount => {
+            async (retryCount, attemptSignal) => {
               if (retryCount > 0) reporter.reportPhase('requesting');
               const attemptStartedAt = Date.now();
               const responseDeadline = attemptStartedAt + initialTimeoutMs;
@@ -127,7 +133,7 @@ export function createAiChatService(
                 upstreamMessages,
                 encodedBody,
                 true,
-                runtime,
+                attemptSignal,
                 fetcher,
                 responseDeadline,
                 limits.requestBodyBytes,
@@ -135,16 +141,23 @@ export function createAiChatService(
               if (!response.body) {
                 throw new AiCapabilityError(AI_ERROR_CODES.upstreamServerError, 'The upstream returned an empty stream.');
               }
+              let deliveredInAttempt = false;
               return createChatStream(
                 response.body,
                 candidate,
                 limits.responseBodyBytes,
                 limits.maxMediaBytes,
-                runtime.signal,
+                attemptSignal,
                 streamDeadline,
                 {
-                  onChunk: reporter.reportChunk,
+                  onChunk: chunk => {
+                    deliveredInAttempt = true;
+                    reporter.reportChunk(chunk);
+                  },
                   onComplete: reporter.complete,
+                  onError: () => {
+                    if (deliveredInAttempt) reporter.fail();
+                  },
                 },
               );
             },
@@ -159,14 +172,14 @@ export function createAiChatService(
         while (true) {
           try {
             if (retryCount > 0) reporter.reportPhase('requesting');
-            const deadline = Date.now() + initialTimeoutMs;
+            const deadline = Date.now() + limits.timeoutMs;
             const response = await openUpstreamResponse(
               candidate,
               upstreamRequest,
               upstreamMessages,
               encodedBody,
               false,
-              runtime,
+              runtime.signal,
               fetcher,
               deadline,
               limits.requestBodyBytes,
@@ -197,21 +210,21 @@ async function openUpstreamResponse(
   messages: AiChatMessage[],
   body: string,
   stream: boolean,
-  runtime: AiRuntimeContext,
+  signal: AbortSignal,
   fetcher: typeof fetch,
   deadline: number,
   maxRequestBodyBytes: number,
 ): Promise<Response> {
-  let response = await fetchUpstream(candidate, body, stream, runtime, fetcher, deadline);
+  let response = await fetchUpstream(candidate, body, stream, signal, fetcher, deadline);
   if (
     !response.ok
     && stream
     && request.stream_options?.include_usage === true
-    && await providerRejectedStreamUsage(response, runtime, deadline)
+    && await providerRejectedStreamUsage(response, signal, deadline)
   ) {
     const fallbackRequest = withoutStreamUsage(request);
     const fallbackBody = encodeRequestBody(fallbackRequest, candidate, messages, maxRequestBodyBytes);
-    response = await fetchUpstream(candidate, fallbackBody, true, runtime, fetcher, deadline);
+    response = await fetchUpstream(candidate, fallbackBody, true, signal, fetcher, deadline);
   }
   if (!response.ok) throw await upstreamError(response);
   return response;
@@ -245,7 +258,7 @@ async function waitBeforeRetry(delayMs: number, signal: AbortSignal): Promise<vo
 }
 
 function createRetryingChatStream(
-  open: (retryCount: number) => Promise<ReadableStream<AiChatStreamChunk>>,
+  open: (retryCount: number, signal: AbortSignal) => Promise<ReadableStream<AiChatStreamChunk>>,
   signal: AbortSignal,
   firstChunkTimeoutMs: number,
   retryBackoffMs: readonly number[],
@@ -254,10 +267,12 @@ function createRetryingChatStream(
   let cancelled = false;
   let settled = false;
   let activeReader: ReadableStreamDefaultReader<AiChatStreamChunk> | undefined;
+  const streamAbort = new AbortController();
 
   return new ReadableStream<AiChatStreamChunk>({
     async start(controller) {
       const abortController = (): void => {
+        if (!streamAbort.signal.aborted) streamAbort.abort(signal.reason);
         if (cancelled || settled) return;
         settled = true;
         onFinalError();
@@ -270,6 +285,10 @@ function createRetryingChatStream(
           );
         } catch { /* the consumer may have cancelled */ }
       };
+      if (signal.aborted) {
+        abortController();
+        return;
+      }
       signal.addEventListener('abort', abortController, { once: true });
       let deliveredChunk = false;
       try {
@@ -281,8 +300,8 @@ function createRetryingChatStream(
           }
           let reader: ReadableStreamDefaultReader<AiChatStreamChunk> | undefined;
           try {
-            const stream = await open(retryCount);
-            if (cancelled || signal.aborted) {
+            const stream = await open(retryCount, streamAbort.signal);
+            if (cancelled || signal.aborted || streamAbort.signal.aborted) {
               await stream.cancel().catch(() => {});
               if (signal.aborted) abortController();
               return;
@@ -292,7 +311,7 @@ function createRetryingChatStream(
             let firstRead = true;
             while (true) {
               const next = firstRead
-                ? await readWithDeadline(reader, Date.now() + firstChunkTimeoutMs, signal, aiTimeoutError())
+                ? await readWithDeadline(reader, Date.now() + firstChunkTimeoutMs, streamAbort.signal, aiTimeoutError())
                 : await reader.read();
               firstRead = false;
               if (next.done) {
@@ -316,8 +335,8 @@ function createRetryingChatStream(
               abortController();
               return;
             }
-            if (!deliveredChunk && canRetry(error, signal, retryCount)) {
-              await waitBeforeRetry(retryDelayMs(retryBackoffMs, retryCount), signal);
+            if (!deliveredChunk && canRetry(error, streamAbort.signal, retryCount)) {
+              await waitBeforeRetry(retryDelayMs(retryBackoffMs, retryCount), streamAbort.signal);
               if (cancelled) return;
               if (signal.aborted) {
                 abortController();
@@ -343,6 +362,7 @@ function createRetryingChatStream(
     cancel() {
       cancelled = true;
       settled = true;
+      if (!streamAbort.signal.aborted) streamAbort.abort();
       void activeReader?.cancel().catch(() => {});
     },
   });
@@ -644,7 +664,7 @@ function encodeRequestBody(
   maxBytes: number,
 ): string {
   const encoded = JSON.stringify(buildUpstreamBody(request, candidate, messages));
-  if (new TextEncoder().encode(encoded).byteLength > maxBytes) {
+  if (TOKEN_ESTIMATOR_ENCODER.encode(encoded).byteLength > maxBytes) {
     throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, 'The AI request body is too large.');
   }
   return encoded;
@@ -652,20 +672,20 @@ function encodeRequestBody(
 
 async function providerRejectedStreamUsage(
   response: Response,
-  runtime: AiRuntimeContext,
+  signal: AbortSignal,
   deadline: number,
 ): Promise<boolean> {
   if (response.status !== 400 && response.status !== 422) return false;
   try {
     const bytes = await readBoundedBytes(response.body, {
       maxBytes: 8192,
-      signal: runtime.signal,
+      signal,
       deadline,
       declaredLength: response.headers.get('content-length'),
       tooLarge: () => new AiCapabilityError(AI_ERROR_CODES.upstreamClientError, 'The upstream error is too large.'),
     });
     if (!bytes) return false;
-    return /include_usage|stream_options/i.test(new TextDecoder().decode(bytes));
+    return /include_usage|stream_options/i.test(TEXT_DECODER.decode(bytes));
   } catch {
     return false;
   }
@@ -675,11 +695,11 @@ async function fetchUpstream(
   candidate: AiModelCandidate,
   body: string,
   stream: boolean,
-  runtime: AiRuntimeContext,
+  signal: AbortSignal,
   fetcher: typeof fetch,
   deadline: number,
 ): Promise<Response> {
-  if (runtime.signal.aborted) {
+  if (signal.aborted) {
     throw new AiCapabilityError(AI_ERROR_CODES.upstreamTimeout, 'The upstream request timed out.');
   }
   const controller = new AbortController();
@@ -703,7 +723,7 @@ async function fetchUpstream(
     controller.abort();
     rejectAbort?.();
   };
-  runtime.signal.addEventListener('abort', abort, { once: true });
+  signal.addEventListener('abort', abort, { once: true });
   try {
     const headers = new Headers({
       'Content-Type': 'application/json',
@@ -723,7 +743,7 @@ async function fetchUpstream(
     ]);
   } catch (error) {
     if (error instanceof AiCapabilityError) throw error;
-    if (controller.signal.aborted || runtime.signal.aborted) {
+    if (controller.signal.aborted || signal.aborted) {
       throw new AiCapabilityError(AI_ERROR_CODES.upstreamTimeout, 'The upstream request timed out.');
     }
     throw new AiCapabilityError(
@@ -734,7 +754,7 @@ async function fetchUpstream(
     );
   } finally {
     if (timer !== undefined) clearTimeout(timer);
-    runtime.signal.removeEventListener('abort', abort);
+    signal.removeEventListener('abort', abort);
   }
 }
 
@@ -820,7 +840,7 @@ function validateMessage(message: AiChatMessage, maxTextBytes: number): void {
     throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, 'Invalid function call.');
   }
   if (typeof message.content === 'string') {
-    if (new TextEncoder().encode(message.content).byteLength > maxTextBytes) {
+    if (TOKEN_ESTIMATOR_ENCODER.encode(message.content).byteLength > maxTextBytes) {
       throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, 'Message content is too large.');
     }
   } else if (Array.isArray(message.content)) {
@@ -829,7 +849,7 @@ function validateMessage(message: AiChatMessage, maxTextBytes: number): void {
         throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, 'Unsupported content part.');
       }
       if (part.type === 'text') {
-        if (typeof part.text !== 'string' || new TextEncoder().encode(part.text).byteLength > maxTextBytes) {
+        if (typeof part.text !== 'string' || TOKEN_ESTIMATOR_ENCODER.encode(part.text).byteLength > maxTextBytes) {
           throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, 'Message text part is invalid or too large.');
         }
       } else if (part.type === 'image_url') {
@@ -882,7 +902,7 @@ function isValidToolCall(value: unknown, maxTextBytes: number): value is AiToolC
   if (value.type !== undefined && value.type !== 'function') return false;
   if (!isRecord(value.function) || typeof value.function.name !== 'string' || !value.function.name.trim()) return false;
   return typeof value.function.arguments === 'string'
-    && new TextEncoder().encode(value.function.arguments).byteLength <= maxTextBytes;
+    && TOKEN_ESTIMATOR_ENCODER.encode(value.function.arguments).byteLength <= maxTextBytes;
 }
 
 function isValidFunctionCall(value: unknown, maxTextBytes: number): value is AiFunctionCall {
@@ -891,7 +911,7 @@ function isValidFunctionCall(value: unknown, maxTextBytes: number): value is AiF
     && !!value.name.trim()
     && value.name.length <= 256
     && typeof value.arguments === 'string'
-    && new TextEncoder().encode(value.arguments).byteLength <= maxTextBytes;
+    && TOKEN_ESTIMATOR_ENCODER.encode(value.arguments).byteLength <= maxTextBytes;
 }
 
 function isValidToolChoice(value: unknown): value is AiChatRequest['tool_choice'] {
@@ -933,7 +953,7 @@ async function readJsonBounded(
   }
   if (!bytes) return null;
   try {
-    return JSON.parse(new TextDecoder().decode(bytes));
+    return JSON.parse(TEXT_DECODER.decode(bytes));
   } catch {
     throw new AiCapabilityError(AI_ERROR_CODES.upstreamServerError, 'The upstream returned malformed JSON.', 502, false);
   }
@@ -946,7 +966,7 @@ function isStringOrStringArray(value: unknown): value is string | string[] {
 
 function jsonByteLength(value: unknown): number {
   try {
-    return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+    return TOKEN_ESTIMATOR_ENCODER.encode(JSON.stringify(value)).byteLength;
   } catch {
     throw new AiCapabilityError(AI_ERROR_CODES.invalidRequest, 'Request contains a non-serializable value.');
   }

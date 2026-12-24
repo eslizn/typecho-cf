@@ -119,4 +119,37 @@ describe('password reset flow', () => {
     expect((await testDb.query.passwordResetRequests.findFirst())?.tokenHash).toBe(tokenHash);
     expect((await testDb.query.users.findFirst())?.authCode).toBe('existing-session-code');
   });
+
+  it('rejects missing Origin/Referer and cross-origin reset requests with 403', async () => {
+    const user = await seedUser();
+    const token = generateResetToken();
+    const tokenHash = await hashResetToken(token);
+    const now = Math.floor(Date.now() / 1000);
+    await testDb.insert(schema.passwordResetRequests).values({
+      email: user.mail!,
+      lastSentAt: now,
+      uid: user.uid,
+      tokenHash,
+      expiresAt: now + 3600,
+    });
+
+    const missing = await resetPassword({
+      request: new Request('https://example.com/api/users/reset-password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token, password: 'new-password', confirm: 'new-password' }),
+      }),
+    } as any);
+    expect(missing.status).toBe(403);
+
+    const cross = await resetPassword({
+      request: new Request('https://example.com/api/users/reset-password', {
+        method: 'POST',
+        headers: { origin: 'https://evil.example', 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token, password: 'new-password', confirm: 'new-password' }),
+      }),
+    } as any);
+    expect(cross.status).toBe(403);
+    expect((await testDb.query.passwordResetRequests.findFirst())?.tokenHash).toBe(tokenHash);
+  });
 });

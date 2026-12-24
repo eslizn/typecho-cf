@@ -2,7 +2,9 @@ import type { APIRoute } from 'astro';
 import { schema } from '@/db';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
 import { invalidateSiteCache } from '@/lib/cache';
-import { readAdminFormOrError } from '@/lib/input';
+import { readCachedAdminFormData } from '@/lib/auth';
+import { REQUEST_BODY_LIMITS } from '@/lib/constants';
+import { InputError, inputErrorResponse } from '@/lib/input';
 import { chunkArray, D1_MAX_BOUND_PARAMS } from '@/lib/d1-limits';
 import { and, eq, sql } from 'drizzle-orm';
 import { i18nMessage } from '@/lib/i18n';
@@ -22,8 +24,13 @@ async function handler({ request, url }: { request: Request; url: URL }) {
   // Get selected uids from form body
   let uids: number[] = [];
   if (request.method === 'POST') {
-    const formData = await readAdminFormOrError(request, undefined, auth.i18n);
-    if (formData instanceof Response) return formData;
+    let formData: FormData;
+    try {
+      formData = await readCachedAdminFormData(request, REQUEST_BODY_LIMITS.adminForm);
+    } catch (err) {
+      if (err instanceof InputError) return inputErrorResponse(err, auth.i18n);
+      throw err;
+    }
     uids = formData.getAll('uid[]').map(v => parseInt(v.toString(), 10)).filter(Boolean);
   }
 
@@ -62,6 +69,8 @@ async function handler({ request, url }: { request: Request; url: URL }) {
           .where(and(sql`${schema.contents.authorId} IN (${idList})`, authorized)),
         auth.db.update(schema.comments).set({ authorId: auth.uid })
           .where(and(sql`${schema.comments.authorId} IN (${idList})`, authorized)),
+        auth.db.delete(schema.options)
+          .where(and(sql`${schema.options.user} IN (${idList})`, authorized)),
         auth.db.delete(schema.users).where(and(sql`${schema.users.uid} IN (${idList})`, authorized, notMaster)),
       );
     }

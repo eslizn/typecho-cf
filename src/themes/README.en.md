@@ -147,6 +147,8 @@ Identical to plugin config: `text`, `textarea`, `select`, `radio`, `checkbox`, `
 - `optionsSource` — dynamic option source, only valid for `select`. Supports `"r2Bindings"` (reads runtime R2 binding names) or `{ capability, ownerPluginId?, minVersion? }` (reads a list published by another plugin's capability, which must implement `listOptions()`; renders empty when unavailable)
 - `optionDisabled` — disables specific option values (for `select` / `radio` / option-based `checkbox`) and drops them on save
 - `itemFields` — nested field definitions, valid for `object` and `repeatable` (recursive nesting supported)
+- `collapsible` / `summaryFields` / `summaryFormat` / `summaryAsTitle` / `statusField` — `repeatable` card view: collapsible rows (`joined` uses ` · `, `parenthesized` renders `first(rest)`), `summaryAsTitle` replaces the `Label #N` title, and `statusField` displays a header status badge
+- `tokens` — read-only secret list (`[{ id, token }]`), generated client-side with `crypto.getRandomValues`, max 20 entries (16–128 chars of `A-Za-z0-9_-`); saving more than 20 fails instead of truncating, and values are not masked
 
 **Boolean select / checkbox**: `select` option values are stored as raw strings (themes have no runtime hook, so there is no `plugin:config:beforeSave`-style `parseBoolean` conversion — convert in your template when needed); a `checkbox` without `options` is a boolean toggle stored as `"1"` / `"0"`.
 
@@ -181,14 +183,20 @@ All template component Props types are defined in the main project at `src/lib/t
 ```typescript
 interface ThemeBaseProps {
   options: SiteOptions;          // Site config (timezone uses an IANA ID)
-  urls: {                        // Computed URL set
+  urls: {                        // Computed URL set (return value of computeUrls)
     siteUrl: string;
     adminUrl: string;
     loginUrl: string;
+    registerUrl: string;
     logoutUrl: string;
     profileUrl: string;
     feedUrl: string;
+    feedRssUrl: string;
+    feedAtomUrl: string;
     commentsFeedUrl: string;
+    commentsFeedRssUrl: string;
+    commentsFeedAtomUrl: string;
+    themeUrl: (file: string) => string;
   };
   user: UserRow | null;          // Currently logged-in user (null = anonymous)
   isLoggedIn: boolean;
@@ -210,7 +218,10 @@ interface ThemeBaseProps {
 ```typescript
 interface ThemeIndexProps extends ThemeBaseProps {
   posts: PostListItem[];         // Post list
-  pagination: PaginationInfo;    // Pagination info (currentPage, totalPages, hasPrev, hasNext)
+  pagination: PaginationInfo;    // Pagination info (currentPage, totalPages, hasPrev, hasNext, pageUrls, prevUrl, nextUrl)
+  archiveTitle?: string;
+  archiveType?: string;
+  outOfRange?: boolean;
 }
 ```
 
@@ -223,16 +234,23 @@ interface ThemePostProps extends ThemeBaseProps {
     title: string;
     permalink: string;
     content: string;             // Rendered HTML (processed through Hook filters)
+    description?: string;        // Plain-text excerpt for <meta name="description">
+    keywords?: string;           // Comma-separated keywords for <meta name="keywords">
     created: number;             // Unix timestamp (seconds)
     modified: number | null;
     commentsNum: number;
     allowComment: boolean;
+    allowPing?: boolean;
+    allowFeed?: boolean;
     hasPassword: boolean;        // Whether the post is password-protected
     passwordVerified: boolean;   // Whether the visitor supplied the correct password
+    passwordError?: boolean;     // Whether a password unlock attempt just failed
   };
   author: { uid: number; name: string; screenName: string } | null;
   categories: Array<{ name: string; slug: string; permalink: string }>;
   tags: Array<{ name: string; slug: string; permalink: string }>;
+  fields?: Record<string, string | number>;  // Public custom fields (excludes internal _plugin:*)
+  relatedPosts?: Array<{ cid: number; title: string; permalink: string; created: number }>;
   comments: CommentNode[];
   commentPagination: CommentPagination;
   commentOptions: CommentOptions;
@@ -251,12 +269,19 @@ interface ThemePageProps extends ThemeBaseProps {
     title: string;
     slug: string;
     permalink: string;
+    template?: string | null;    // Optional custom page template name
     content: string;             // Rendered HTML
+    description?: string;
+    keywords?: string;
     created: number;
     allowComment: boolean;
+    allowPing?: boolean;
+    allowFeed?: boolean;
     hasPassword: boolean;
     passwordVerified: boolean;
+    passwordError?: boolean;
   };
+  fields?: Record<string, string | number>;
   comments: CommentNode[];
   commentPagination: CommentPagination;
   commentOptions: CommentOptions;
@@ -270,8 +295,14 @@ interface ThemePageProps extends ThemeBaseProps {
 interface ThemeArchiveProps extends ThemeBaseProps {
   archiveTitle: string;          // e.g. "Posts in category: Technology"
   archiveType: 'category' | 'tag' | 'author' | 'search' | 'index' | 'date';
+  archiveDescription?: string;
+  archiveKeywords?: string;
+  archiveFeedUrl?: string;
+  archiveFeedRssUrl?: string;
+  archiveFeedAtomUrl?: string;
   posts: PostListItem[];
   pagination: PaginationInfo;
+  outOfRange?: boolean;
 }
 ```
 
@@ -306,6 +337,10 @@ interface CommentNode {
   text: string;                  // Rendered HTML
   created: number;
   repliesUrl?: string;
+  type?: string;
+  status?: string;
+  isPostAuthor?: boolean;
+  isRegisteredUser?: boolean;
   children: CommentNode[];       // Nested replies
 }
 
@@ -359,7 +394,7 @@ const { options, posts, pagination, urls, isLoggedIn, user, pluginCtx, i18n } = 
   </main>
 
   {pagination.hasNext && (
-    <a href={`/?page=${pagination.currentPage + 1}`}>Next Page</a>
+    <a href={pagination.nextUrl ?? `/page/${pagination.currentPage + 1}/`}>Next Page</a>
   )}
 </Base>
 ```
@@ -410,4 +445,4 @@ pnpm run build
 - All 5 template components including a nested comment list (`CommentList.astro`)
 - Full use of `ThemePostProps` (password protection, nested comment replies, prev/next navigation)
 - `sidebarData` rendering (recent posts, recent comments, categories, archives)
-- Plugin client-side code integration (`getClientSnippet`)
+- Automatic plugin client-side snippet injection via system `Base.astro` (`getClientSnippets`)

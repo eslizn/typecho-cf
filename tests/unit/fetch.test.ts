@@ -85,4 +85,33 @@ describe('fetchWithTimeout', () => {
 
     vi.unstubAllGlobals();
   });
+
+  it('removes the external abort listener after the request settles', async () => {
+    const controller = new AbortController();
+    const removeSpy = vi.spyOn(controller.signal, 'removeEventListener');
+    vi.stubGlobal('fetch', async () => new Response('ok'));
+    try {
+      const resp = await fetchWithTimeout('https://example.com', { signal: controller.signal }, 10_000);
+      expect(await resp.text()).toBe('ok');
+      expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+    } finally {
+      removeSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('maps plain Error AbortError instances to timeoutMessage', async () => {
+    const abortErr = new Error('aborted');
+    abortErr.name = 'AbortError';
+    vi.stubGlobal('fetch', async () => {
+      throw abortErr;
+    });
+    try {
+      await expect(
+        fetchWithTimeout('https://example.com', undefined, 5000, 'timed out'),
+      ).rejects.toThrow('timed out');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

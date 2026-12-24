@@ -30,6 +30,16 @@ describe('package scripts', () => {
     expect(pkg.scripts['deploy:ci']).not.toContain('build');
   });
 
+  it('ensures worker-configuration.d.ts is generated before lint runs', () => {
+    const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8'));
+    expect(pkg.scripts.lint).toContain('worker-configuration.d.ts');
+    expect(pkg.scripts.lint).toContain('wrangler');
+    expect(pkg.scripts.lint).toContain('eslint');
+    expect(pkg.scripts.lint.indexOf('worker-configuration.d.ts')).toBeLessThan(
+      pkg.scripts.lint.indexOf('eslint '),
+    );
+  });
+
   it('keeps operational commands under ops instead of top-level scripts', () => {
     const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf-8'));
     for (const removed of [

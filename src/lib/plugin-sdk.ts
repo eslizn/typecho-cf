@@ -76,6 +76,7 @@ export {
 export {
   createCapabilityRuntimeContext,
   getCapabilityActivationGeneration,
+  getCapabilityPrimaryDb,
   resolveCapability,
 } from './capability';
 export { getClientIp } from './client-ip';

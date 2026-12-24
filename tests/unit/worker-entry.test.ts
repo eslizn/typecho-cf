@@ -3,7 +3,7 @@ import { DEFAULT_TASK_QUEUE_NAME, MAX_QUEUE_DELAY_SECONDS } from '@/plugins/type
 
 const mocks = vi.hoisted(() => {
   class TablesMissingError extends Error {}
-  const runtime = { initialized: true, options: {} as Record<string, unknown> };
+  const runtime = { initialized: true, options: { installed: '1' } as Record<string, unknown> };
   const registry = { loaded: false };
   const primaryDb = {};
   const db = {};
@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => {
     primaryDb,
     getDb: vi.fn(() => db),
     getPrimaryDb: vi.fn(() => primaryDb),
-    ensureTablesReady: vi.fn<() => Promise<void>>(),
+    ensureDatabaseReady: vi.fn<() => Promise<void>>(),
     createTaskRuntime: vi.fn(async () => runtime),
     consumeTaskBatch: vi.fn(),
     runScheduledTasks: vi.fn(),
@@ -30,7 +30,7 @@ vi.mock('virtual:typecho-plugin-registry', () => {
 vi.mock('@/db', () => ({ getDb: mocks.getDb, getPrimaryDb: mocks.getPrimaryDb }));
 vi.mock('@/lib/isolate-boot', () => ({
   TablesMissingError: mocks.TablesMissingError,
-  ensureTablesReady: mocks.ensureTablesReady,
+  ensureDatabaseReady: mocks.ensureDatabaseReady,
 }));
 vi.mock('@/lib/tasks/runtime', () => ({
   consumeTaskBatch: mocks.consumeTaskBatch,
@@ -63,7 +63,7 @@ describe('Worker entry', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.runtime.options = {};
+    mocks.runtime.options = { installed: '1' };
   });
 
   it('exports the fetch, scheduled and queue handlers after loading the virtual registry', async () => {
@@ -80,7 +80,7 @@ describe('Worker entry', () => {
     const event = { scheduledTime: 123_000, cron: '* * * * *' } as ScheduledController;
     await worker.scheduled(event, env, context);
 
-    expect(mocks.ensureTablesReady).toHaveBeenCalledWith(env.DB);
+    expect(mocks.ensureDatabaseReady).toHaveBeenCalledWith(env.DB);
     expect(mocks.createTaskRuntime).toHaveBeenCalledWith({ db: mocks.db, primaryDb: mocks.primaryDb, env });
     expect(mocks.runScheduledTasks).toHaveBeenCalledWith(event.scheduledTime, mocks.runtime);
   });
@@ -107,7 +107,7 @@ describe('Worker entry', () => {
   it('skips Cron work before the site has been installed', async () => {
     const worker = (await import('@/worker')).default;
     const event = { scheduledTime: 123_000, cron: '* * * * *' } as ScheduledController;
-    mocks.ensureTablesReady.mockRejectedValueOnce(new mocks.TablesMissingError());
+    mocks.ensureDatabaseReady.mockRejectedValueOnce(new mocks.TablesMissingError());
 
     await worker.scheduled(event, env, context);
 
@@ -118,7 +118,7 @@ describe('Worker entry', () => {
   it('retries Queue deliveries before the site has been installed', async () => {
     const worker = (await import('@/worker')).default;
     const { batch } = messageBatch();
-    mocks.ensureTablesReady.mockRejectedValueOnce(new mocks.TablesMissingError());
+    mocks.ensureDatabaseReady.mockRejectedValueOnce(new mocks.TablesMissingError());
 
     await worker.queue(batch, env, context);
 
@@ -149,6 +149,7 @@ describe('Worker entry', () => {
   it('uses the plugin-configured queue name for drift warnings', async () => {
     const worker = (await import('@/worker')).default;
     mocks.runtime.options = {
+      installed: '1',
       'plugin:typecho-plugin-queue': JSON.stringify({ queueName: 'custom-queue' }),
     };
     const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);

@@ -1,11 +1,13 @@
-import { eq } from 'drizzle-orm';
+import { eq, getTableColumns } from 'drizzle-orm';
 import { schema } from '@/db';
+import { resolveSafeMediaUrl } from '@/lib/attachment';
 import { buildPermalink } from '@/lib/content';
-import { canViewContent, isCommentAutoClosed } from '@/lib/content-visibility';
-import { generateCommentToken, hasPermission } from '@/lib/auth';
+import { canViewContent } from '@/lib/content-visibility';
+import { hasPermission } from '@/lib/auth';
 import { verifyContentPasswordCookie } from '@/lib/content-password';
 import { loadCommentPage } from '@/lib/comment-page';
 import { escapeHtml } from '@/lib/escape';
+import { permalinkCategorySql } from '@/lib/permalink-category';
 import { isImageAttachmentMeta } from '@/lib/upload';
 import { doHook } from '@/lib/plugin';
 import type { RequestContext } from '@/lib/context';
@@ -17,20 +19,10 @@ import { mergePendingComments, type SingleContentOptions } from './single-conten
 function parseAttachmentMeta(text: string | null | undefined): Record<string, unknown> {
   try {
     const parsed = JSON.parse(text || '{}');
-    return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : {};
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
   } catch {
     return {};
   }
-}
-
-function resolveSafeAttachmentUrl(meta: Record<string, unknown>): string {
-  const rawUrl = typeof meta.url === 'string' ? meta.url.trim() : '';
-  if (rawUrl && (/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith('/'))) {
-    return rawUrl;
-  }
-  const rawPath = typeof meta.path === 'string' ? meta.path.trim().replace(/^\/+/, '') : '';
-  if (rawPath) return `/${rawPath}`;
-  return '';
 }
 
 export async function prepareAttachmentData(
@@ -53,11 +45,14 @@ export async function prepareAttachmentData(
     return new Response(i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 });
   }
 
-  let parentRow: ContentRow | null = null;
+  let parentRow: (ContentRow & { category?: string | null }) | null = null;
   if (attachmentRow.parent && attachmentRow.parent > 0) {
-    parentRow = (await db.query.contents.findFirst({
-      where: eq(schema.contents.cid, attachmentRow.parent),
-    })) ?? null;
+    const [foundParent] = await db
+      .select({ ...getTableColumns(schema.contents), category: permalinkCategorySql(options.permalinkPattern) })
+      .from(schema.contents)
+      .where(eq(schema.contents.cid, attachmentRow.parent))
+      .limit(1);
+    parentRow = foundParent ?? null;
     if (parentRow && !canViewContent(parentRow, { isLoggedIn, uid: user?.uid })) {
       return new Response(i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 });
     }
@@ -106,7 +101,7 @@ export async function prepareAttachmentData(
   );
 
   const meta = parseAttachmentMeta(displayRow.text);
-  const fileUrl = resolveSafeAttachmentUrl(meta);
+  const fileUrl = resolveSafeMediaUrl(meta);
   const isImage = isImageAttachmentMeta(meta);
   const fileName = typeof meta.name === 'string' && meta.name.trim() ? meta.name.trim() : displayTitle;
   const description = typeof meta.description === 'string' ? meta.description.trim() : '';
@@ -126,7 +121,13 @@ export async function prepareAttachmentData(
   }
   if (parentRow && (parentRow.type === 'post' || parentRow.type === 'page')) {
     const parentPermalink = buildPermalink(
-      { cid: parentRow.cid, slug: parentRow.slug, type: parentRow.type, created: parentRow.created },
+      {
+        cid: parentRow.cid,
+        slug: parentRow.slug,
+        type: parentRow.type,
+        created: parentRow.created,
+        category: parentRow.category,
+      },
       urls.siteUrl,
       options.permalinkPattern as string | undefined,
       options.pagePattern as string | undefined,
@@ -157,10 +158,10 @@ export async function prepareAttachmentData(
   const gravatarMap = options.commentsAvatar
     ? await buildGravatarMap(allComments, options.commentsAvatarRating || 'G')
     : {};
-  const allowComment = attachmentRow.allowComment === '1' && !isCommentAutoClosed(attachmentRow.created, options);
-  const securityToken = options.commentsAntiSpam
-    ? await generateCommentToken(options.secret as string, attachmentRow.cid)
-    : '';
+  // Attachment comments are rejected by /api/comment, so keep the form disabled
+  // while still displaying any historical comments imported from legacy Typecho.
+  const allowComment = false;
+  const securityToken = '';
 
   return {
     ...common,

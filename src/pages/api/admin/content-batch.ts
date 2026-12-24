@@ -158,7 +158,7 @@ async function handler({ request, url }: { request: Request; url: URL }) {
       decrementStmts.push(
         auth.db.update(schema.metas)
           .set({
-            count: sql`MAX(0, ${schema.metas.count} - (
+            count: sql`MAX(0, COALESCE(${schema.metas.count}, 0) - (
               SELECT COUNT(*) FROM ${schema.relationships}
               INNER JOIN ${schema.contents} ON ${schema.relationships.cid} = ${schema.contents.cid}
               WHERE ${schema.relationships.mid} = ${schema.metas.mid}

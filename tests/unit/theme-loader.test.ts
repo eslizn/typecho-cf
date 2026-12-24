@@ -215,4 +215,43 @@ describe('theme loader local file dependencies', () => {
     expect(code).toContain(`components/pages/links.astro`);
     expect(code).toContain(`pageTemplates: { "archives":`);
   });
+
+  it('skips themes whose id or stylesheet attempts path traversal', () => {
+    const root = mkdtempSync(join(tmpdir(), 'typecho-theme-loader-'));
+    temporaryRoots.push(root);
+
+    const badCssDir = join(root, 'src', 'themes', 'bad-css');
+    mkdirSync(badCssDir, { recursive: true });
+    writeFileSync(join(badCssDir, 'package.json'), JSON.stringify({
+      name: 'bad-css',
+      keywords: ['typecho', 'theme'],
+    }));
+    writeFileSync(join(badCssDir, 'theme.json'), JSON.stringify({
+      id: 'bad-css',
+      name: 'Bad CSS',
+      stylesheet: '../escape.css',
+    }));
+    writeFileSync(join(root, 'src', 'themes', 'escape.css'), 'body {}');
+
+    const badIdDir = join(root, 'src', 'themes', 'bad-id');
+    mkdirSync(badIdDir, { recursive: true });
+    writeFileSync(join(badIdDir, 'package.json'), JSON.stringify({
+      name: 'bad-id',
+      keywords: ['typecho', 'theme'],
+    }));
+    writeFileSync(join(badIdDir, 'theme.json'), JSON.stringify({
+      id: '../escape',
+      name: 'Bad ID',
+    }));
+    writeFileSync(join(badIdDir, 'style.css'), 'body {}');
+
+    writeFileSync(join(root, 'package.json'), JSON.stringify({
+      dependencies: {
+        'bad-css': 'file:src/themes/bad-css',
+        'bad-id': 'file:src/themes/bad-id',
+      },
+    }));
+
+    expect(discoverThemes(root)).toEqual([]);
+  });
 });

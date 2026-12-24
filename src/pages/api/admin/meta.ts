@@ -251,10 +251,16 @@ async function handler({ request, url }: { request: Request; locals: App.Locals;
         );
       }
       if (fallbackMid > 0 && orphanCids.length > 0) {
-        for (const chunk of chunkArray(orphanCids, 45)) {
+        for (const chunk of chunkArray(orphanCids, D1_SAFE_IN_LIST_SIZE - 3)) {
           deleteStatements.push(
             db.insert(schema.relationships)
-              .values(chunk.map((cidVal) => ({ cid: cidVal, mid: fallbackMid })))
+              .select((qb) => qb.select({
+                cid: schema.contents.cid,
+                mid: sql<number>`${fallbackMid}`.as('mid'),
+              }).from(schema.contents).where(and(
+                inArray(schema.contents.cid, chunk),
+                sql`EXISTS (SELECT 1 FROM ${schema.metas} WHERE ${schema.metas.mid} = ${fallbackMid} AND ${schema.metas.type} = 'category')`,
+              )))
               .onConflictDoNothing(),
           );
         }
@@ -343,10 +349,16 @@ async function handler({ request, url }: { request: Request; locals: App.Locals;
     }
 
     const mergeStatements: any[] = [];
-    for (const chunk of chunkArray([...affectedCids], 45)) {
+    for (const chunk of chunkArray([...affectedCids], D1_SAFE_IN_LIST_SIZE - 3)) {
       mergeStatements.push(
         db.insert(schema.relationships)
-          .values(chunk.map((cidVal) => ({ cid: cidVal, mid: mergeMid })))
+          .select((qb) => qb.select({
+            cid: schema.contents.cid,
+            mid: sql<number>`${mergeMid}`.as('mid'),
+          }).from(schema.contents).where(and(
+            inArray(schema.contents.cid, chunk),
+            sql`EXISTS (SELECT 1 FROM ${schema.metas} WHERE ${schema.metas.mid} = ${mergeMid} AND ${schema.metas.type} = ${type})`,
+          )))
           .onConflictDoNothing(),
       );
     }

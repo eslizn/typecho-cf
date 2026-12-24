@@ -27,5 +27,6 @@
   "plugin.typecho-plugin-antispam.reason.expired": "页面已过期，请刷新后重新提交",
   "plugin.typecho-plugin-antispam.reason.honeypot": "检测到垃圾评论特征",
   "plugin.typecho-plugin-antispam.reason.linksNotAllowed": "评论中不允许包含链接",
-  "plugin.typecho-plugin-antispam.reason.tooManyLinks": "评论中链接数量超过限制（最多 {count} 个）"
+  "plugin.typecho-plugin-antispam.reason.tooManyLinks": "评论中链接数量超过限制（最多 {count} 个）",
+  "plugin.typecho-plugin-antispam.error.timeRangeInvalid": "最短提交时间必须是非负整数，且不能大于最长有效时间"
 }

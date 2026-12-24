@@ -43,12 +43,17 @@ export interface AiRequestLimits {
   maxMediaBytes: number;
 }
 
+export const AI_STREAM_INITIAL_TIMEOUT_SECONDS_DEFAULT = 15;
+export const AI_STREAM_INITIAL_TIMEOUT_SECONDS_MIN = 1;
+export const AI_STREAM_INITIAL_TIMEOUT_SECONDS_MAX = 120;
+const TEXT_DECODER = new TextDecoder();
+
 export const AI_REQUEST_LIMITS = {
-  // Keep the long-lived stream budget separate from the short first-response
-  // budget. The latter lets callers fail over quickly without cutting off a
-  // stream that has already started producing useful output.
+  // Keep the long-lived stream budget separate from the first-response budget.
+  // The latter lets streaming callers fail over without cutting off a stream
+  // that has already started producing output; non-streaming calls use timeoutMs.
   timeoutMs: 120_000,
-  initialTimeoutMs: 3_000,
+  initialTimeoutMs: AI_STREAM_INITIAL_TIMEOUT_SECONDS_DEFAULT * 1_000,
   requestBodyBytes: 2 * 1024 * 1024,
   responseBodyBytes: 8 * 1024 * 1024,
   maxMessages: 100,
@@ -117,9 +122,30 @@ export function applyDiscoveredModelLimits(
   }
 }
 
+function parseStreamInitialTimeoutSeconds(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const text = typeof raw === 'number' ? String(raw) : typeof raw === 'string' ? raw.trim() : '';
+  if (!/^\d+$/.test(text)) return undefined;
+  const parsed = Number(text);
+  if (
+    !Number.isSafeInteger(parsed)
+    || parsed < AI_STREAM_INITIAL_TIMEOUT_SECONDS_MIN
+    || parsed > AI_STREAM_INITIAL_TIMEOUT_SECONDS_MAX
+  ) return undefined;
+  return parsed;
+}
+
 /** Reject invalid raw limit input before normalization can silently drop it. */
 export function validateRawModelLimits(raw: unknown): void {
   if (!isRecord(raw)) return;
+  if (raw.streamInitialTimeoutSeconds !== undefined && raw.streamInitialTimeoutSeconds !== null && raw.streamInitialTimeoutSeconds !== '') {
+    if (parseStreamInitialTimeoutSeconds(raw.streamInitialTimeoutSeconds) === undefined) {
+      throw new AiConfigValidationError(
+        `Stream first-chunk timeout must be an integer between ${AI_STREAM_INITIAL_TIMEOUT_SECONDS_MIN} and ${AI_STREAM_INITIAL_TIMEOUT_SECONDS_MAX} seconds.`,
+        'stream-initial-timeout-invalid',
+      );
+    }
+  }
   const providers = Array.isArray(raw.providers) ? raw.providers : [];
   for (const provider of providers) {
     if (!isRecord(provider)) continue;
@@ -163,9 +189,12 @@ export function normalizeAiConfig(raw: unknown): AiConfig {
     ))
     : [];
   const httpSource = isRecord(source.http) ? source.http : {};
+  const streamInitialTimeoutSeconds = parseStreamInitialTimeoutSeconds(source.streamInitialTimeoutSeconds)
+    ?? AI_STREAM_INITIAL_TIMEOUT_SECONDS_DEFAULT;
 
   return {
     providers,
+    streamInitialTimeoutSeconds,
     http: {
       enabled: parseBoolean(httpSource.enabled, false),
       basePath: normalizeBasePath(httpSource.basePath),
@@ -294,7 +323,6 @@ export function validateAiConfigLocally(config: AiConfig): void {
   }
   if (config.http.enabled) {
     for (const entry of config.http.tokens) {
-      // Pending rows carry an empty token until the save boundary fills them.
       if (!entry.token || CONFIG_TOKEN_PATTERN.test(entry.token)) continue;
       throw new AiConfigValidationError(
         'Access tokens must be 16-128 characters using letters, digits, underscore, or hyphen.',
@@ -562,7 +590,7 @@ async function readJsonBounded(
     onTimeout: () => new AiConfigValidationError('Upstream model validation timed out.'),
   });
   if (!bytes) return null;
-  const text = new TextDecoder().decode(bytes);
+  const text = TEXT_DECODER.decode(bytes);
   try {
     return text ? JSON.parse(text) : null;
   } catch {
@@ -712,10 +740,12 @@ export function isValidHttpBasePath(path: string): boolean {
     || path.includes('?')
     || path.includes('#')
     || path.includes('\\')
+    || /[\u0000-\u0020\u007f]/.test(path)
     || isReservedHttpBasePath(path)
   ) return false;
   try {
     const decoded = decodeURIComponent(path);
+    if (/[\u0000-\u0020\u007f]/.test(decoded)) return false;
     return !decoded.split('/').some(segment => segment === '.' || segment === '..');
   } catch {
     return false;
@@ -727,7 +757,7 @@ export function isReservedHttpBasePath(path: string): boolean {
   const reserved = [
     '/admin', '/api', '/install', '/feed', '/contents', '/category', '/tag',
     '/author', '/search', '/usr', '/themes', '/css', '/js', '/img', '/vendor',
-    '/plugin-assets', '/sitemap.xml', '/robots.txt',
+    '/plugin-assets', '/sitemap', '/sitemap.xml', '/robots.txt',
   ];
   return reserved.some(prefix => path === prefix || path.startsWith(`${prefix}/`));
 }

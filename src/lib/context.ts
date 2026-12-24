@@ -193,14 +193,29 @@ async function buildContext(locals: InternalLocals, request: Request): Promise<R
       ctx.user = result.user;
       ctx.isLoggedIn = true;
       markRequestAuthenticated(request);
-      if (requestPath && (requestPath === '/admin' || requestPath.startsWith('/admin/') || requestPath.startsWith('/api/admin/'))) {
+      const requestPathname = requestPath ? requestPath.split('?', 1)[0] : '';
+      if (
+        requestPathname === '/admin'
+        || requestPathname.startsWith('/admin/')
+        || requestPathname.startsWith('/api/admin/')
+      ) {
         const now = Math.floor(Date.now() / 1000);
         if (now - (result.user.activated ?? 0) >= 300) {
           try {
-            await primaryDb.update(schema.users)
-              .set({ activated: now })
-              .where(eq(schema.users.uid, result.user.uid));
+            const heartbeat = Promise.resolve(
+              primaryDb.update(schema.users)
+                .set({ activated: now })
+                .where(eq(schema.users.uid, result.user.uid)),
+            ).then(() => undefined).catch(() => undefined);
             ctx.user = { ...result.user, activated: now };
+            const cfContext = (locals as InternalLocals & {
+              cfContext?: { waitUntil(promise: Promise<unknown>): void };
+            }).cfContext;
+            if (typeof cfContext?.waitUntil === 'function') {
+              cfContext.waitUntil(heartbeat);
+            } else {
+              await heartbeat;
+            }
           } catch {
             // Best-effort heartbeat; never fail a request if the DB is read-only or mocked.
           }

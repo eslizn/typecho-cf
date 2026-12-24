@@ -1,7 +1,7 @@
 import { loadPluginConfig } from 'typecho/plugin-sdk';
 import { getDb, getPrimaryDb } from '@/db';
 import { DEFAULT_QUEUE_PROVIDER_ID } from '@/lib/default-queue-provider';
-import { ensureTablesReady, TablesMissingError } from '@/lib/isolate-boot';
+import { ensureDatabaseReady, TablesMissingError } from '@/lib/isolate-boot';
 import { consumeTaskBatch, createTaskRuntime } from '@/lib/tasks/runtime';
 import { runScheduledTasks } from '@/lib/tasks/scheduler';
 import { MAX_QUEUE_DELAY_SECONDS } from './binding';
@@ -12,21 +12,31 @@ const QUEUE_RUNTIME_RETRY_DELAY_SECONDS = 60;
 
 async function loadWorkerTaskRuntime(env: Env) {
   try {
-    await ensureTablesReady(env.DB);
+    await ensureDatabaseReady(env.DB);
   } catch (error) {
     if (error instanceof TablesMissingError) return null;
     throw error;
   }
-  return createTaskRuntime({
+  const runtime = await createTaskRuntime({
     db: getDb(env.DB),
     primaryDb: getPrimaryDb(env.DB),
     env: env as unknown as Readonly<Record<string, unknown>>,
   });
+  if (!runtime.options.installed) return null;
+  return runtime;
 }
 
 export const scheduled: ExportedHandlerScheduledHandler<Env> = async (controller, env) => {
-  const runtime = await loadWorkerTaskRuntime(env);
-  if (runtime) await runScheduledTasks(controller.scheduledTime, runtime);
+  try {
+    const runtime = await loadWorkerTaskRuntime(env);
+    if (runtime) await runScheduledTasks(controller.scheduledTime, runtime);
+  } catch (error) {
+    console.warn({
+      event: 'task.scheduled_failed',
+      errorType: error instanceof Error ? error.name : typeof error,
+      error: error instanceof Error ? error.message.slice(0, 200) : undefined,
+    });
+  }
 };
 
 export const queue: ExportedHandlerQueueHandler<Env> = async (batch, env) => {
@@ -67,7 +77,7 @@ export const queue: ExportedHandlerQueueHandler<Env> = async (batch, env) => {
     ack: () => message.ack(),
     retry: ({ delaySeconds } = {}) => {
       message.retry(delaySeconds === undefined ? undefined : {
-        delaySeconds: Math.min(delaySeconds, MAX_QUEUE_DELAY_SECONDS),
+        delaySeconds: Math.max(0, Math.min(delaySeconds, MAX_QUEUE_DELAY_SECONDS)),
       });
     },
   })), DEFAULT_QUEUE_PROVIDER_ID, runtime);

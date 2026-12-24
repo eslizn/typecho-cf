@@ -105,11 +105,27 @@ function normalizeSiteUrl(raw: string): string {
 const RESERVED_PERMALINK_ROOTS = new Set([
   'admin',
   'api',
-  'feed',
-  'usr',
-  'install',
+  'attachment',
+  'author',
+  'blog',
+  'category',
   'contents',
+  'feed',
+  'install',
+  'search',
+  'sitemap',
+  'tag',
+  'usr',
 ]);
+
+/** Extract the numeric cid when frontPage is set to `page:<cid>`, otherwise null. */
+export function parseFrontPageCid(frontPage: string | undefined): number | null {
+  if (!frontPage) return null;
+  const match = /^page:([1-9]\d*)$/.exec(frontPage.trim());
+  if (!match) return null;
+  const cid = Number(match[1]);
+  return Number.isSafeInteger(cid) ? cid : null;
+}
 
 function parseDecimal(field: string, raw: string, min: number, max: number): number {
   const trimmed = raw.trim();

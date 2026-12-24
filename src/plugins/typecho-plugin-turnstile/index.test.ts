@@ -109,30 +109,51 @@ describe('typecho-plugin-turnstile', () => {
     expect(snippet.bodyHtml).not.toContain('container.hidden = true');
   });
 
-  it('registers comment, login, and snippet hooks', () => {
+  it('registers comment, login, register, and snippet hooks', () => {
     const hooks = collectHooks();
 
     expect([...hooks.keys()].sort()).toEqual([
       'admin:login:form',
       'admin:login:head',
+      'admin:register:form',
+      'admin:register:head',
       'comment:beforeSave',
       'csp:directives',
       'frontend:footer',
       'frontend:head',
       'user:login:before',
+      'user:register:before',
     ]);
   });
 
-  it('registers the CSP sources required by Turnstile and Cloudflare browser insights', () => {
+  it('registers the CSP sources required by Turnstile only when sitekey is configured', () => {
     const hooks = collectHooks();
     const extendCsp = hooks.get('csp:directives')!;
+
+    const untouched = extendCsp({
+      'default-src': ["'self'"],
+      'script-src': ["'self'"],
+      'connect-src': ["'self'"],
+      'frame-src': [],
+    }, { options: options({}) });
+    expect(untouched['script-src']).toEqual(["'self'"]);
+    expect(untouched['frame-src']).toEqual([]);
+
+    const withoutOptions = extendCsp({
+      'default-src': ["'self'"],
+      'script-src': ["'self'"],
+      'connect-src': ["'self'"],
+      'frame-src': [],
+    });
+    expect(withoutOptions['script-src']).toContain('https://challenges.cloudflare.com');
+    expect(withoutOptions['frame-src']).toContain('https://challenges.cloudflare.com');
 
     const directives = extendCsp({
       'default-src': ["'self'"],
       'script-src': ["'self'"],
       'connect-src': ["'self'"],
       'frame-src': [],
-    });
+    }, { options: options({ sitekey: 'site-key' }) });
 
     expect(directives['script-src']).toContain('https://challenges.cloudflare.com');
     expect(directives['script-src']).toContain('https://static.cloudflareinsights.com');
@@ -142,17 +163,49 @@ describe('typecho-plugin-turnstile', () => {
     expect(directives['frame-src']).toContain('https://challenges.cloudflare.com');
   });
 
-  it('rejects login when Turnstile token is missing', async () => {
+  it('rejects reserved input names and uses requestSubmit with re-entrancy guard', () => {
+    const snippet = getClientSnippet(options({ sitekey: 'site-key', input: '_', appearance: 'execute' }));
+    expect(snippet.bodyHtml).toContain('data-response-field-name="cf-turnstile-response"');
+    expect(snippet.headHtml).toContain('requestSubmit');
+    expect(snippet.headHtml).toContain('__typechoTurnstileSubmitting');
+  });
+
+  it('rejects login and registration when Turnstile token is missing or hostname mismatches', async () => {
     const hooks = collectHooks();
     const login = hooks.get('user:login')!;
+    const register = hooks.get('user:register:before')!;
 
-    const result = await login({}, {
+    const missingLogin = await login({}, {
       options: options({ sitekey: 'site-key', secret: 'secret' }),
       formData: new FormData(),
       request: new Request('https://example.com/admin/login'),
     });
+    expect(missingLogin).toMatchObject({ _rejected: '请完成人机验证' });
 
-    expect(result).toMatchObject({ _rejected: '请完成人机验证' });
+    const missingRegister = await register({}, {
+      options: options({ sitekey: 'site-key', secret: 'secret' }),
+      formData: new FormData(),
+      request: new Request('https://example.com/api/users/register'),
+    });
+    expect(missingRegister).toMatchObject({ _rejected: '请完成人机验证' });
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: 'false' }))));
+    const fd = new FormData();
+    fd.set('cf-turnstile-response', 'token');
+    const stringFalse = await login({}, {
+      options: options({ sitekey: 'site-key', secret: 'secret' }),
+      formData: fd,
+      request: new Request('https://example.com/admin/login'),
+    });
+    expect(stringFalse).toMatchObject({ _rejected: '人机验证失败' });
+
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: true, hostname: 'evil.example' }))));
+    const badHost = await register({}, {
+      options: options({ sitekey: 'site-key', secret: 'secret' }),
+      formData: fd,
+      request: new Request('https://example.com/api/users/register'),
+    });
+    expect(badHost).toMatchObject({ _rejected: '人机验证失败' });
   });
 
   it('skips comment verification for logged-in users', async () => {
@@ -173,7 +226,7 @@ describe('typecho-plugin-turnstile', () => {
   });
 
   it('passes login when Turnstile verification succeeds', async () => {
-    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: true })));
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ success: true, hostname: 'example.com' })));
     vi.stubGlobal('fetch', fetchMock);
 
     const hooks = collectHooks();
@@ -197,5 +250,15 @@ describe('typecho-plugin-turnstile', () => {
         body: expect.stringContaining('remoteip=203.0.113.5'),
       }),
     );
+  });
+
+  it('injects register-form snippet through admin:register hooks', () => {
+    const hooks = collectHooks();
+    const head = hooks.get('admin:register:head')!;
+    const form = hooks.get('admin:register:form')!;
+    const opts = options({ sitekey: 'site-key', appearance: 'execute' });
+
+    expect(head('', { options: opts })).toContain('challenges.cloudflare.com/turnstile/v0/api.js');
+    expect(form('', { options: opts })).toContain('typecho-turnstile-register-form');
   });
 });

@@ -104,6 +104,8 @@ export function normalizeAudio(value: Record<string, unknown>, maxMediaBytes: nu
     transcript: typeof value.transcript === 'string' ? value.transcript : undefined,
   };
 }
+const TEXT_ENCODER = new TextEncoder();
+
 export function createChatStream(
   body: ReadableStream<Uint8Array>,
   candidate: AiModelCandidate,
@@ -116,11 +118,40 @@ export function createChatStream(
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let bufferBytes = 0;
+  let pendingCr = false;
   let outputBytes = 0;
   let wireBytes = 0;
   let done = false;
   let cancelled = false;
   let lastUsage: AiUsage | undefined;
+
+  function appendDecoded(raw: string): void {
+    if (!raw) return;
+    let chunk = pendingCr ? `\r${raw}` : raw;
+    pendingCr = false;
+    if (chunk.endsWith('\r')) {
+      pendingCr = true;
+      chunk = chunk.slice(0, -1);
+    }
+    const normalized = chunk.replace(/\r\n/g, '\n');
+    if (!normalized) return;
+    buffer += normalized;
+    bufferBytes += TEXT_ENCODER.encode(normalized).byteLength;
+    if (bufferBytes > maxOutputBytes) {
+      throw new AiCapabilityError(AI_ERROR_CODES.upstreamServerError, 'The upstream stream is too large.', 502, false);
+    }
+  }
+
+  function flushPendingCr(): void {
+    if (!pendingCr) return;
+    pendingCr = false;
+    buffer += '\r';
+    bufferBytes += 1;
+    if (bufferBytes > maxOutputBytes) {
+      throw new AiCapabilityError(AI_ERROR_CODES.upstreamServerError, 'The upstream stream is too large.', 502, false);
+    }
+  }
 
   function notify(callback: (() => void) | undefined): void {
     try {
@@ -139,11 +170,11 @@ export function createChatStream(
       }
       try {
         while (true) {
-          buffer = buffer.replace(/\r\n/g, '\n');
           const eventEnd = findSseEventEnd(buffer);
           if (eventEnd >= 0) {
             const event = buffer.slice(0, eventEnd);
             buffer = buffer.slice(eventEnd + 2);
+            bufferBytes = Math.max(0, bufferBytes - TEXT_ENCODER.encode(event).byteLength - 2);
             const data = sseData(event);
             if (!data) continue;
             if (data === '[DONE]') {
@@ -164,12 +195,11 @@ export function createChatStream(
           const next = await readWithDeadline(reader, deadline, signal, aiTimeoutError());
           if (next.done) {
             if (cancelled) return;
-            buffer += decoder.decode().replace(/\r\n/g, '\n');
-            if (new TextEncoder().encode(buffer).byteLength > maxOutputBytes) {
-              throw new AiCapabilityError(AI_ERROR_CODES.upstreamServerError, 'The upstream stream is too large.', 502, false);
-            }
+            appendDecoded(decoder.decode());
+            flushPendingCr();
             const data = sseData(buffer);
             buffer = '';
+            bufferBytes = 0;
             done = true;
             if (data && data !== '[DONE]') {
               const chunk = normalizeStreamChunk(parseStreamJson(data), candidate, maxMediaBytes);
@@ -187,10 +217,7 @@ export function createChatStream(
           if (wireBytes > maxOutputBytes) {
             throw new AiCapabilityError(AI_ERROR_CODES.upstreamServerError, 'The upstream stream is too large.', 502, false);
           }
-          buffer += decoder.decode(next.value, { stream: true }).replace(/\r\n/g, '\n');
-          if (new TextEncoder().encode(buffer).byteLength > maxOutputBytes) {
-            throw new AiCapabilityError(AI_ERROR_CODES.upstreamServerError, 'The upstream stream is too large.', 502, false);
-          }
+          appendDecoded(decoder.decode(next.value, { stream: true }));
         }
       } catch (error) {
         done = true;
@@ -254,9 +281,9 @@ export function normalizeStreamChunk(body: unknown, candidate: AiModelCandidate,
 export function chunkOutputBytes(chunk: AiChatStreamChunk): number {
   let bytes = 0;
   for (const choice of chunk.choices) {
-    if (choice.delta.content) bytes += new TextEncoder().encode(choice.delta.content).byteLength;
+    if (choice.delta.content) bytes += TEXT_ENCODER.encode(choice.delta.content).byteLength;
     if (choice.delta.audio?.data) bytes += choice.delta.audio.data.byteLength;
-    for (const call of choice.delta.tool_calls ?? []) bytes += new TextEncoder().encode(call.function.arguments).byteLength;
+    for (const call of choice.delta.tool_calls ?? []) bytes += TEXT_ENCODER.encode(call.function.arguments).byteLength;
   }
   return bytes;
 }

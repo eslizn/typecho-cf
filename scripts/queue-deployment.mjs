@@ -23,12 +23,18 @@ export function readSourceWranglerConfig(cwd, configPath) {
   return source;
 }
 
+const TASK_QUEUE_CRON = '* * * * *';
+
 function omitTaskQueue(environment) {
   const config = { ...environment };
   delete config.queues;
-  // An empty list clears deployed Cron triggers. An omitted list leaves them
-  // in place when switching an existing Worker to this mode.
-  config.triggers = { ...config.triggers, crons: [] };
+  // Preserve unrelated Cron triggers while removing the task Cron. When no
+  // other Crons remain, emit an empty list so Wrangler clears the deployed
+  // task Cron when switching an existing Worker to no-queue mode.
+  const remainingCrons = Array.isArray(config.triggers?.crons)
+    ? config.triggers.crons.filter((cron) => cron !== TASK_QUEUE_CRON)
+    : [];
+  config.triggers = { ...config.triggers, crons: remainingCrons };
   return config;
 }
 

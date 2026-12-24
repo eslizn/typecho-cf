@@ -11,10 +11,10 @@
  * that maps theme IDs to their template components.
  */
 import type { AstroIntegration } from 'astro';
-import { readFileSync, existsSync, mkdirSync, cpSync, statSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, existsSync, mkdirSync, cpSync, rmSync, statSync, readdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { discoverDeclaredPackages } from './declared-packages';
+import { discoverDeclaredPackages, isSafeOutputId, resolveContainedPath } from './declared-packages';
 import {
   MAX_TRANSLATION_ENTRIES,
   MAX_TRANSLATION_KEY_LENGTH,
@@ -126,11 +126,15 @@ function buildTheme(
   importBase?: string,
 ): DiscoveredTheme | null {
   const id = deriveThemeId(packageName, manifest);
+  if (!isSafeOutputId(id)) {
+    console.warn(`[theme-loader] Theme ${packageName}: invalid theme id "${id}", skipping.`);
+    return null;
+  }
   const cssFile = manifest.stylesheet || 'style.css';
-  const cssPath = join(packageDir, cssFile);
+  const cssPath = resolveContainedPath(packageDir, cssFile);
 
-  if (!existsSync(cssPath)) {
-    console.warn(`[theme-loader] Theme ${packageName}: CSS file ${cssFile} not found, skipping.`);
+  if (!cssPath || !existsSync(cssPath)) {
+    console.warn(`[theme-loader] Theme ${packageName}: CSS file ${cssFile} is invalid or not found, skipping.`);
     return null;
   }
 
@@ -210,8 +214,8 @@ function scanThemePageTemplates(packageDir: string): Record<string, string> {
 
 function findScreenshot(packageDir: string, configuredScreenshot?: string): string | undefined {
   if (configuredScreenshot) {
-    const path = join(packageDir, configuredScreenshot);
-    if (existsSync(path)) return configuredScreenshot;
+    const path = resolveContainedPath(packageDir, configuredScreenshot);
+    if (path && existsSync(path)) return configuredScreenshot;
   }
 
   // Try common screenshot filenames
@@ -223,33 +227,41 @@ function findScreenshot(packageDir: string, configuredScreenshot?: string): stri
 }
 
 function copyThemeAssets(theme: DiscoveredTheme, publicDir: string): void {
+  if (!isSafeOutputId(theme.id)) return;
   const themePublicDir = join(publicDir, 'themes', theme.id);
   mkdirSync(themePublicDir, { recursive: true });
 
   // Copy main CSS
-  const srcCss = join(theme.packageDir, theme.cssFile);
-  cpSync(srcCss, join(themePublicDir, 'style.css'));
+  const srcCss = resolveContainedPath(theme.packageDir, theme.cssFile);
+  if (srcCss && existsSync(srcCss)) {
+    cpSync(srcCss, join(themePublicDir, 'style.css'));
+  }
 
   // Copy screenshot if exists
   if (theme.screenshotFile) {
-    const srcScreenshot = join(theme.packageDir, theme.screenshotFile);
-    const ext = theme.screenshotFile.split('.').pop() || 'png';
-    cpSync(srcScreenshot, join(themePublicDir, `screenshot.${ext}`));
+    const srcScreenshot = resolveContainedPath(theme.packageDir, theme.screenshotFile);
+    if (srcScreenshot && existsSync(srcScreenshot)) {
+      const ext = theme.screenshotFile.split('.').pop() || 'png';
+      cpSync(srcScreenshot, join(themePublicDir, `screenshot.${ext}`));
+    }
   }
 
   // Copy additional stylesheets if specified
   if (theme.manifest.stylesheets && Array.isArray(theme.manifest.stylesheets)) {
     for (const extra of theme.manifest.stylesheets) {
-      const srcExtra = join(theme.packageDir, extra);
-      if (existsSync(srcExtra)) {
-        cpSync(srcExtra, join(themePublicDir, extra));
+      if (typeof extra !== 'string') continue;
+      const srcExtra = resolveContainedPath(theme.packageDir, extra);
+      const destExtra = resolveContainedPath(themePublicDir, extra);
+      if (srcExtra && destExtra && existsSync(srcExtra)) {
+        mkdirSync(dirname(destExtra), { recursive: true });
+        cpSync(srcExtra, destExtra);
       }
     }
   }
 
   // Copy assets directory if exists
-  const assetsDir = join(theme.packageDir, 'assets');
-  if (existsSync(assetsDir) && statSync(assetsDir).isDirectory()) {
+  const assetsDir = resolveContainedPath(theme.packageDir, 'assets');
+  if (assetsDir && existsSync(assetsDir) && statSync(assetsDir).isDirectory()) {
     cpSync(assetsDir, join(themePublicDir, 'assets'), { recursive: true });
   }
 }
@@ -355,6 +367,18 @@ export default function themeLoaderIntegration(): AstroIntegration {
 
         // Discover themes
         discoveredThemes = discoverThemes(rootDir);
+
+        if (command !== 'sync') {
+          const themesRoot = join(publicDir, 'themes');
+          if (existsSync(themesRoot) && statSync(themesRoot).isDirectory()) {
+            const activeIds = new Set(discoveredThemes.map(theme => theme.id));
+            for (const entry of readdirSync(themesRoot)) {
+              if (!activeIds.has(entry)) {
+                rmSync(join(themesRoot, entry), { recursive: true, force: true });
+              }
+            }
+          }
+        }
 
         if (discoveredThemes.length > 0) {
           console.log(`[theme-loader] Discovered ${discoveredThemes.length} theme(s):`);

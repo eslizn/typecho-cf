@@ -14,7 +14,7 @@ A modern rewrite of [Typecho](https://typecho.org) in TypeScript, running on **A
 
 **Admin Dashboard**: Post & page editor, comment moderation, media manager (R2 drag-and-drop upload), user management (5 roles), theme switcher, plugin manager (enable/disable/configure), task Queue observability, site settings, installation wizard
 
-**System**: Theme system (npm package distribution), lazily loaded plugin system with 30+ wired hooks, PHP Typecho migration tools, PBKDF2-SHA256 authentication, CSRF protection, security headers, request-body limits, and R2 upload validation
+**System**: Theme system (npm package distribution), lazily loaded plugin system with 70+ wired hooks, PHP Typecho migration tools, PBKDF2-SHA256 authentication, CSRF protection, security headers, request-body limits, and R2 upload validation
 
 ---
 
@@ -39,7 +39,7 @@ Tables are created by the install wizard on first submit — you do not need a s
 ### Prerequisites
 
 - Node.js **26.x LTS**; `.node-version` selects major version `26` for CI and Cloudflare Workers Builds
-- [pnpm](https://pnpm.io) **12.21.0** (`npm install -g pnpm@12.21.0`; pinned by `packageManager`; CI uses the same version)
+- [pnpm](https://pnpm.io) **12.23.0** (`npm install -g pnpm@12.23.0`; pinned by `packageManager`; CI uses the same version)
 - A Cloudflare account (only required for Cloudflare deployment)
 
 ### Local development (zero to running)
@@ -113,9 +113,10 @@ The first `wrangler deploy` may write a generated `database_id` back into `wrang
 | `pnpm run ops db studio` | Launch Drizzle Studio |
 | `pnpm run ops db migrate` | Migrate PHP Typecho data (`--target local\|cloudflare`, `--dry-run`) |
 | `pnpm run ops user reset-password` | Reset user password (`--target local\|cloudflare`) |
-| `pnpm run lint` | Type-aware checks for TS, Astro (frontmatter and inline scripts), tests, and scripts |
+| `pnpm run lint` | Type-aware checks for TS, Astro (frontmatter and inline scripts), tests, and scripts (generates `worker-configuration.d.ts` automatically when missing) |
 | `pnpm run typecheck` | Generate Workers / Astro types and run the TypeScript check |
-| `pnpm run test` | Run all tests |
+| `pnpm run test` | Run unit and integration tests (excludes `tests/astro/**`) |
+| `pnpm run test:astro` | Run Astro Container template render tests (`tests/astro/**`) |
 | `pnpm run test:watch` | Watch mode |
 | `pnpm run test:coverage` | Generate coverage report |
 
@@ -150,6 +151,7 @@ pnpm run ops db migrate --target local --dry-run \
 |--------|-------------|---------|
 | `--source`, `-s` | Source SQLite database path | (required) |
 | `--uploads`, `-u` | Source `usr/uploads/` directory; omit to migrate database data only | (optional) |
+| `--target`, `-t` | Target environment: `local` or `cloudflare` | `local` |
 | `--prefix` | Source table prefix | `typecho_` |
 | `--dry-run`, `-n` | Preview mode | `false` |
 | `--site-url` | New site URL (for rewriting attachment URLs) | — |

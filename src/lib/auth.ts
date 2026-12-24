@@ -87,6 +87,8 @@ export async function hashPassword(password: string): Promise<string> {
   return `$PBKDF2$${iterations}$${salt}$${hash}`;
 }
 
+const textEncoder = new TextEncoder();
+
 /**
  * Detect whether a stored PBKDF2 hash uses fewer iterations than the current
  * default. The login route uses this to opportunistically upgrade weaker
@@ -96,8 +98,9 @@ export function passwordHashNeedsRehash(storedHash: string): boolean {
   if (!storedHash.startsWith('$PBKDF2$')) return false;
   const parts = storedHash.split('$');
   if (parts.length !== 5) return false;
-  const iter = parseInt(parts[2], 10);
-  if (!Number.isFinite(iter)) return false;
+  if (!/^[1-9]\d*$/.test(parts[2])) return false;
+  const iter = Number(parts[2]);
+  if (!Number.isSafeInteger(iter)) return false;
   return iter < PBKDF2_ITERATIONS;
 }
 
@@ -115,10 +118,11 @@ export async function verifyPassword(
   if (storedHash.startsWith('$PBKDF2$')) {
     const parts = storedHash.split('$');
     if (parts.length !== 5) return 'wrong_password';
-    const iterations = parseInt(parts[2], 10);
+    if (!/^[1-9]\d*$/.test(parts[2])) return 'wrong_password';
+    const iterations = Number(parts[2]);
     const salt = parts[3];
     const hash = parts[4];
-    if (isNaN(iterations) || !salt || !hash) return 'wrong_password';
+    if (!Number.isSafeInteger(iterations) || !salt || !hash) return 'wrong_password';
     // Production Workers throw on PBKDF2 iterations above the platform cap;
     // force a reset instead of surfacing a 500 on login.
     if (iterations > PBKDF2_ITERATIONS) return 'needs_reset';
@@ -256,6 +260,31 @@ export async function requireAdminCSRF(
  *   4. Query string `_` param (state-changing GETs are rare; covered for
  *      legacy callers).
  */
+const parsedFormDataCache = new WeakMap<Request, Promise<FormData>>();
+const parsedJsonBodyCache = new WeakMap<Request, Promise<unknown>>();
+
+export function readCachedAdminFormData(request: Request, maxBodyBytes: number): Promise<FormData> {
+  const existing = parsedFormDataCache.get(request);
+  if (existing) return existing;
+  const promise = readBoundedFormData(request.clone() as unknown as Request, maxBodyBytes);
+  parsedFormDataCache.set(request, promise);
+  void promise.catch(() => {
+    if (parsedFormDataCache.get(request) === promise) parsedFormDataCache.delete(request);
+  });
+  return promise;
+}
+
+export function readCachedAdminJsonBody(request: Request, maxBodyBytes: number): Promise<unknown> {
+  const existing = parsedJsonBodyCache.get(request);
+  if (existing) return existing;
+  const promise = readBoundedJson(request.clone() as unknown as Request, maxBodyBytes);
+  parsedJsonBodyCache.set(request, promise);
+  void promise.catch(() => {
+    if (parsedJsonBodyCache.get(request) === promise) parsedJsonBodyCache.delete(request);
+  });
+  return promise;
+}
+
 async function extractAdminCSRFToken(request: Request, maxBodyBytes: number): Promise<string | null> {
   // 1. Header takes priority — covers fetch/AJAX clients without a body.
   const headerToken = request.headers.get('x-csrf-token');
@@ -264,14 +293,14 @@ async function extractAdminCSRFToken(request: Request, maxBodyBytes: number): Pr
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
 
-  // POST with FormData or JSON → read bounded body so chunked uploads cannot
-  // bypass size limits before the endpoint's own bounded parser runs.
+  // POST with FormData or JSON → read bounded body once (cached per Request)
+  // so chunked uploads cannot bypass size limits and handlers avoid re-parsing.
   if (method === 'POST') {
     const contentType = (request.headers.get('content-type') || '').toLowerCase();
     if (contentType.includes('application/x-www-form-urlencoded') ||
         contentType.includes('multipart/form-data')) {
       try {
-        const formData = await readBoundedFormData(request.clone() as unknown as Request, maxBodyBytes);
+        const formData = await readCachedAdminFormData(request, maxBodyBytes);
         const token = formData.get('_')?.toString();
         if (token) return token;
       } catch (error) {
@@ -281,8 +310,8 @@ async function extractAdminCSRFToken(request: Request, maxBodyBytes: number): Pr
     }
     if (contentType.includes('application/json')) {
       try {
-        const body = await readBoundedJson(request.clone() as unknown as Request, maxBodyBytes) as Record<string, unknown>;
-        if (body && typeof body === 'object' && body._) return String(body._);
+        const body = await readCachedAdminJsonBody(request, maxBodyBytes) as Record<string, unknown>;
+        if (body && typeof body === 'object' && typeof body._ === 'string' && body._) return body._;
       } catch (error) {
         if (error instanceof InputError && error.status === 413) throw error;
         /* ignore malformed parse errors */
@@ -322,26 +351,118 @@ export async function validateCommentToken(
 
 // ---- Utilities ----
 
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function rotr(value: number, shift: number): number {
+  return (value >>> shift) | (value << (32 - shift));
+}
+
+function sha256Sync(bytes: Uint8Array): Uint8Array {
+  const len = bytes.byteLength;
+  const paddedLen = Math.ceil((len + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[len] = 0x80;
+  const view = new DataView(padded.buffer);
+  const bitLen = len * 8;
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + s1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (s0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  outView.setUint32(20, h5, false);
+  outView.setUint32(24, h6, false);
+  outView.setUint32(28, h7, false);
+  return out;
+}
+
 /**
- * Constant-time string comparison to prevent timing attacks.
- * Returns false if strings differ in length (without leaking which bytes differ).
+ * Constant-time string comparison via fixed-length SHA-256 digests so
+ * differing input lengths never trigger an early return.
  */
 export function timeSafeEqual(a: string, b: string): boolean {
-  const encoder = new TextEncoder();
-  const bufA = encoder.encode(a);
-  const bufB = encoder.encode(b);
-  if (bufA.byteLength !== bufB.byteLength) return false;
-  // Constant-time comparison: XOR all bytes and accumulate differences
-  // This avoids short-circuit evaluation that leaks timing information
+  const digestA = sha256Sync(textEncoder.encode(a));
+  const digestB = sha256Sync(textEncoder.encode(b));
   let diff = 0;
-  for (let i = 0; i < bufA.byteLength; i++) {
-    diff |= bufA[i] ^ bufB[i];
+  for (let i = 0; i < digestA.byteLength; i++) {
+    diff |= digestA[i] ^ digestB[i];
   }
   return diff === 0;
 }
 
 async function sha256(message: string): Promise<string> {
-  const msgUint8 = new TextEncoder().encode(message);
+  const msgUint8 = textEncoder.encode(message);
   const hashBuffer = await crypto.subtle.digest('SHA-256', msgUint8);
   const hashArray = Array.from(new Uint8Array(hashBuffer));
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -351,10 +472,9 @@ async function sha256(message: string): Promise<string> {
  * Derive a hex-encoded hash using PBKDF2 with SHA-256.
  */
 async function pbkdf2Hash(password: string, salt: string, iterations: number): Promise<string> {
-  const encoder = new TextEncoder();
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
-    encoder.encode(password),
+    textEncoder.encode(password),
     'PBKDF2',
     false,
     ['deriveBits']
@@ -362,7 +482,7 @@ async function pbkdf2Hash(password: string, salt: string, iterations: number): P
   const derivedBits = await crypto.subtle.deriveBits(
     {
       name: 'PBKDF2',
-      salt: encoder.encode(salt),
+      salt: textEncoder.encode(salt),
       iterations,
       hash: 'SHA-256',
     },
@@ -445,14 +565,22 @@ export function shouldUseSecureCookie(request?: Request): boolean {
 
 export function getAuthCookies(cookieHeader: string | null): { token: string | null; uid: string | null; code: string | null } {
   if (!cookieHeader) return { token: null, uid: null, code: null };
-  const cookies = Object.fromEntries(
-    cookieHeader.split(';').map((c) => {
-      const [key, ...vals] = c.trim().split('=');
-      return [key, vals.join('=')];
-    })
-  );
-  const uid = cookies[AUTH_COOKIE_NAME] || null;
-  const code = cookies[AUTH_CODE_COOKIE_NAME] || null;
+  let uid: string | null = null;
+  let code: string | null = null;
+  // First-wins matches RFC 6265 and the other cookie helpers in src/lib.
+  for (const part of cookieHeader.split(';')) {
+    const trimmed = part.trim();
+    const eqIndex = trimmed.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = trimmed.slice(0, eqIndex);
+    const val = trimmed.slice(eqIndex + 1);
+    if (uid === null && key === AUTH_COOKIE_NAME) {
+      uid = val || null;
+    } else if (code === null && key === AUTH_CODE_COOKIE_NAME) {
+      code = val || null;
+    }
+    if (uid !== null && code !== null) break;
+  }
   if (uid && code) {
     return { token: `${uid}:${code}`, uid, code };
   }

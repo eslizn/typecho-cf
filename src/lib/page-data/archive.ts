@@ -16,6 +16,7 @@ import {
   fetchAuthors,
   getPage,
   getRequestI18n,
+  loadCachedCategoryDirectoryMap,
   loadCommon,
   mapPostCategories,
   toPostListItem,
@@ -377,17 +378,7 @@ async function prepareArchiveData(
   const catPatternStr = typeof options.categoryPattern === 'string' ? options.categoryPattern : '';
   let directoryMap = params.categoryDirectoryMap;
   if (!directoryMap && postIds.length > 0 && (postPatternStr.includes('{directory}') || catPatternStr.includes('{directory}'))) {
-    const allCats = await db
-      .select({
-        mid: schema.metas.mid,
-        name: schema.metas.name,
-        slug: schema.metas.slug,
-        parent: schema.metas.parent,
-        order: schema.metas.order,
-      })
-      .from(schema.metas)
-      .where(eq(schema.metas.type, 'category'));
-    directoryMap = buildCategoryDirectoryMap(allCats);
+    directoryMap = await loadCachedCategoryDirectoryMap(db, options.cacheVersion);
   }
   const categoryMap = mapPostCategories(
     categoryRows,

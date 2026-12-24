@@ -48,7 +48,7 @@ typecho-plugin-example/
           "type": "text",
           "label": "字段标签",
           "default": "",
-          "description": "帮助文本（支持 HTML）"
+          "description": "帮助文本（manifest 兜底文本支持 HTML；locales/*.json 翻译文本按纯文本转义渲染）"
         }
       }
     }
@@ -407,6 +407,7 @@ Capability Consumer 必须把解析失败和调用失败当作可降级分支处
 当前 `typecho-plugin-ai` 提供：
 
 - `ai.chat.generate`：OpenAI Chat Completions 语义，支持文本、图片输入、音频输入/输出、tools/function calling 兼容、普通响应和流式响应；每次只随机选择一个 Provider/模型，不跨模型重试或降级。
+- `ai.models.list`：发布所有已启用、支持文本对话且 `baseUrl` 为公网 HTTPS 的模型清单；配置了 `alias` 时使用别名、未配置时使用上游原名，按逻辑名跨 Provider 合并去重（供 `optionsSource` 下拉与 `plugin:config:beforeSave` 复核使用，实现 `listOptions()`）。
 - 预留目录：`ai.image.generate`、`ai.audio.speech.generate`、`ai.audio.transcribe`、`ai.embeddings.create`。这些 ID 可在模型配置中选择，但第一版没有伪实现，解析结果仍为 `unavailable`。
 
 AI 插件完全独立于 Scribe。需要 AI 的插件应在自身 `package.json` 的运行时依赖中声明 `typecho-plugin-ai`，然后通过上述通用 API 调用，不要导入 AI 插件的运行时初始化函数。
@@ -462,6 +463,7 @@ AI 插件配置页可以开启 OpenAI 兼容 HTTP 入口并自定义站点相对
 | `admin:head` / `admin:footer` | 管理后台头部/底部 | `(html, extra)` | 安全展示型 HTML 注入 |
 | `admin:nav` | 管理后台导航生成 | `(groups, extra)` | 修改分组/菜单项；系统会校验 href 只能指向本站管理路径或锚点 |
 | `admin:login:head` / `admin:login:form` | 登录页头部/表单 | `(html, extra)` | 登录页 HTML 注入 |
+| `admin:register:head` / `admin:register:form` | 注册页头部/表单 | `(html, extra)` | 注册页 HTML 注入（`options` 已剥离 `secret`） |
 | `admin:page` | `/admin/plugin/[slug]` | `(html, extra)` | 渲染插件专属管理页面 |
 | `admin:writePost:option` / `admin:writePost:advanceOption` / `admin:writePost:bottom` | 文章编辑器选项/高级选项/底部 | `(html, extra)` | 编辑器 UI 注入 |
 | `admin:writePage:option` / `admin:writePage:advanceOption` / `admin:writePage:bottom` | 页面编辑器选项/高级选项/底部 | `(html, extra)` | 编辑器 UI 注入 |
@@ -583,10 +585,10 @@ import { schema } from 'typecho/db';
 
 | 类别 | 导出 |
 |------|------|
-| 类型 | `PluginInitContext`, `PluginRouteClaim`, `PluginRouteResolver`, `PluginRouteResolverContext`, `PluginRouteResult`, `PluginManifest`, `PluginConfigField`, `CapabilityDescriptor`, `CapabilityFactory`, `CapabilityRuntimeContext`, `CapabilityResolveResult`, `PluginActivationPlan`, `PluginDependency`, `PluginDependencyIssue`, `AttachmentMeta`, `Database`, `IanaTimezone`, `TimezoneSetting` |
-| 任务类型 | `AsyncTaskDefinition`, `RegisteredAsyncTask`, `RegisteredScheduledTask`, `ScheduledTaskDefinition`, `ScheduledTaskKeyContext`, `ScheduledTaskPayload`, `TaskEnvelope`, `TaskExecutionContext`, `TaskHandler`, `TaskKind`, `TaskLocalSlot`, `TaskResult`, `TaskSource`, `EnqueueAsyncTaskOptions`, `TaskQueueUnavailableError` |
-| 插件系统 | `HookPoints`, `parsePluginOption`, `parsePluginConfigFormData`, `loadPluginConfig`, `escapeAttr`, `resolveCapability`, `createCapabilityRuntimeContext`, `getClientIp` |
-| 认证 | `canManageResource`, `hasPermission`, `verifyPassword` |
+| 类型 | `PluginInitContext`, `PluginRouteClaim`, `PluginRouteResolver`, `PluginRouteResolverContext`, `PluginRouteResult`, `PluginManifest`, `PluginConfigField`, `CapabilityDescriptor`, `CapabilityFactory`, `CapabilityFactoryContext`, `CapabilityInvocationContext`, `CapabilityRegistration`, `CapabilityRegistrationInput`, `CapabilityResolveFailure`, `CapabilityResolveFailureReason`, `CapabilityResolveResult`, `CapabilityResolveSuccess`, `CapabilityRuntimeContext`, `CapabilityRuntimeContextInput`, `BackgroundCapabilityRuntimeContext`, `BackgroundCapabilityRuntimeContextInput`, `PluginActivationActionPlan`, `PluginActivationPlan`, `PluginDependency`, `PluginDependencyIssue`, `PluginDependencyIssueCode`, `PluginDependencyKind`, `PluginDependencyNode`, `I18n`, `I18nMessage`, `MessageVariables`, `AttachmentMeta`, `Database`, `IanaTimezone`, `TimezoneSetting` |
+| 任务类型/常量 | `AsyncTaskDefinition`, `RegisteredAsyncTask`, `RegisteredScheduledTask`, `ScheduledTaskDefinition`, `ScheduledTaskKeyContext`, `ScheduledTaskPayload`, `TaskEnvelope`, `TaskExecutionContext`, `TaskHandler`, `TaskKind`, `TaskLocalSlot`, `TaskResult`, `TaskSource`, `EnqueueAsyncTaskOptions`, `TaskQueueProvider`, `QueueDashboardSnapshot`, `TASK_QUEUE_CAPABILITY`, `TASK_QUEUE_CAPABILITY_VERSION`, `TaskQueueUnavailableError` |
+| 插件系统 | `HookPoints`, `parsePluginOption`, `parsePluginConfigFormData`, `loadPluginConfig`, `escapeAttr`, `safeJsonForScript`, `resolveCapability`, `createCapabilityRuntimeContext`, `getCapabilityActivationGeneration`, `getCapabilityPrimaryDb`, `getClientIp` |
+| 认证 | `canManageResource`, `generateRandomString`, `hasPermission`, `timeSafeEqual`, `verifyPassword` |
 | 内容 | `buildPermalink`, `formatDate`, `buildAuthorLink`, `buildCategoryLink` |
 | Markdown/HTML | `escapeHtml`, `renderMarkdown`, `renderMarkdownFiltered`, `renderContentExcerpt`, `generateExcerpt`, `autop`, `stripTypechoMarkers`, `stripHtmlTags` |
 | 网络 | `fetchWithTimeout` |
@@ -640,6 +642,7 @@ function collectHooks() {
     addHook: (point: string, _pluginId: string, handler: Function) => {
       hooks.set(point, handler);
     },
+    registerRouteResolver: () => {},
     registerAdminPath: () => {},
     registerTranslations: () => {},
     registerScheduledTask: () => {},

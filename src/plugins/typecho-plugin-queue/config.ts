@@ -48,6 +48,12 @@ export function validateQueueProviderConfig(value: unknown): QueueProviderConfig
     ? value as Record<string, unknown>
     : {};
 
+  if (record.queueName !== undefined && record.queueName !== null && typeof record.queueName !== 'string') {
+    throw new QueueConfigValidationError(
+      'invalidQueueName',
+      'Queue name must be 1-255 characters without whitespace or control characters.',
+    );
+  }
   const rawQueueName = typeof record.queueName === 'string' ? record.queueName.trim() : '';
   if (rawQueueName.length > 0) {
     if (rawQueueName.length > MAX_QUEUE_NAME_LENGTH || /[\s\p{Cc}]/u.test(rawQueueName)) {

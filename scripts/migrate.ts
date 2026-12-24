@@ -58,9 +58,16 @@ export function validateTablePrefix(prefix: string): string {
   return prefix;
 }
 
-function parseArgs(): MigrateOptions {
-  const args = process.argv.slice(2);
-  const opts: MigrateOptions = {
+function readFlagValue(args: string[], index: number, flag: string, allowEmpty = false): string {
+  const next = args[index + 1];
+  if (next === undefined || (!allowEmpty && next === '')) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return next;
+}
+
+export function parseMigrateArgs(args: string[]): MigrateOptions & { help?: boolean } {
+  const opts: MigrateOptions & { help?: boolean } = {
     source: '',
     uploads: '',
     target: 'local',
@@ -72,40 +79,51 @@ function parseArgs(): MigrateOptions {
   };
 
   for (let i = 0; i < args.length; i++) {
-    switch (args[i]) {
+    const flag = args[i];
+    switch (flag) {
       case '--source': case '-s':
-        opts.source = args[++i]; break;
+        opts.source = readFlagValue(args, i, flag); i++; break;
       case '--uploads': case '-u':
-        opts.uploads = args[++i]; break;
+        opts.uploads = readFlagValue(args, i, flag); i++; break;
       case '--target': case '-t': {
-        const value = args[++i];
+        const value = readFlagValue(args, i, flag); i++;
         if (value !== 'local' && value !== 'cloudflare') {
-          console.error(`❌ Invalid --target value: ${JSON.stringify(value)} (expected "local" or "cloudflare")`);
-          process.exit(1);
+          throw new Error(`Invalid --target value: ${JSON.stringify(value)} (expected "local" or "cloudflare")`);
         }
         opts.target = value;
         break;
       }
       case '--prefix':
-        opts.prefix = args[++i]; break;
+        opts.prefix = readFlagValue(args, i, flag, true); i++; break;
       case '--dry-run': case '-n':
         opts.dryRun = true; break;
       case '--site-url':
-        opts.siteUrl = args[++i]; break;
+        opts.siteUrl = readFlagValue(args, i, flag); i++; break;
       case '--d1-name':
-        opts.d1Name = args[++i]; break;
+        opts.d1Name = readFlagValue(args, i, flag); i++; break;
       case '--r2-bucket':
-        opts.r2Bucket = args[++i]; break;
+        opts.r2Bucket = readFlagValue(args, i, flag); i++; break;
       case '--help': case '-h':
-        printHelp(); process.exit(0);
+        opts.help = true; return opts;
     }
   }
 
+  opts.prefix = validateTablePrefix(opts.prefix ?? '');
+  return opts;
+}
+
+function parseArgs(): MigrateOptions {
+  let opts: MigrateOptions & { help?: boolean };
   try {
-    opts.prefix = validateTablePrefix(opts.prefix ?? '');
+    opts = parseMigrateArgs(process.argv.slice(2));
   } catch (err) {
     console.error(`❌ ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
+  }
+
+  if (opts.help) {
+    printHelp();
+    process.exit(0);
   }
 
   if (!opts.source) {
@@ -397,11 +415,14 @@ export function rewriteAttachmentText(text: string | null, siteUrl: string): str
 
   // Try JSON parse first (already new format)
   try {
-    const obj = JSON.parse(text);
-    if (obj.path && siteUrl) {
-      obj.url = `${siteUrl.replace(/\/$/, '')}/${obj.path.replace(/^\//, '')}`;
+    const obj: unknown = JSON.parse(text);
+    if (obj !== null && typeof obj === 'object' && !Array.isArray(obj)) {
+      const record = obj as Record<string, unknown>;
+      if (typeof record.path === 'string' && record.path && siteUrl) {
+        record.url = `${siteUrl.replace(/\/$/, '')}/${record.path.replace(/^\//, '')}`;
+      }
+      return JSON.stringify(record);
     }
-    return JSON.stringify(obj);
   } catch {
     // Not JSON — try PHP serialized format
   }
@@ -583,6 +604,61 @@ abstract class TargetWriter {
 
 // ─── Wrangler Writer (unified for both local and remote) ─────────────────────
 
+export function dedupeUserScreenNames<T extends {
+  uid: number;
+  name?: string | null;
+  screenName?: string | null;
+}>(rows: T[]): Array<Omit<T, 'screenName'> & { screenName: string | null }> {
+  const ordered = [...rows].sort((a, b) => Number(a.uid) - Number(b.uid));
+  const normalized = ordered.map(row => {
+    const raw = String(row.screenName ?? row.name ?? '').trim();
+    return { ...row, screenName: raw ? raw : null };
+  });
+
+  const used = new Set<string>();
+  for (const row of normalized) {
+    if (row.screenName !== null) used.add(row.screenName.toLowerCase());
+  }
+
+  const seen = new Set<string>();
+  return normalized.map(row => {
+    if (row.screenName === null) return row;
+    const key = row.screenName.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      return row;
+    }
+
+    const base = `${row.screenName}-${row.uid}`;
+    let candidate = base;
+    let suffix = 2;
+    while (used.has(candidate.toLowerCase())) {
+      candidate = `${base}-${suffix++}`;
+    }
+    used.add(candidate.toLowerCase());
+    return { ...row, screenName: candidate };
+  });
+}
+
+export function buildInsertSQL(table: string, columns: string[], rows: Record<string, any>[]): string {
+  if (rows.length === 0) return '';
+
+  const stmts: string[] = [];
+  for (const row of rows) {
+    const values = columns.map(col => {
+      const v = row[col];
+      if (v === null || v === undefined) return 'NULL';
+      if (typeof v === 'number') return Number.isFinite(v) ? String(v) : 'NULL';
+      if (typeof v === 'boolean') return v ? '1' : '0';
+      // Escape single quotes
+      return `'${String(v).replace(/'/g, "''")}'`;
+    });
+    stmts.push(`INSERT OR REPLACE INTO ${table} (${columns.map(c => `"${c}"`).join(',')}) VALUES (${values.join(',')});`);
+  }
+
+  return stmts.join('\n');
+}
+
 class WranglerWriter extends TargetWriter {
   private d1Name: string;
   private r2Bucket: string;
@@ -645,27 +721,9 @@ class WranglerWriter extends TargetWriter {
     }
   }
 
-  private buildInsertSQL(table: string, columns: string[], rows: Record<string, any>[]): string {
-    if (rows.length === 0) return '';
-
-    const stmts: string[] = [];
-    for (const row of rows) {
-      const values = columns.map(col => {
-        const v = row[col];
-        if (v === null || v === undefined) return 'NULL';
-        if (typeof v === 'number') return String(v);
-        // Escape single quotes
-        return `'${String(v).replace(/'/g, "''")}'`;
-      });
-      stmts.push(`INSERT OR REPLACE INTO ${table} (${columns.map(c => `"${c}"`).join(',')}) VALUES (${values.join(',')});`);
-    }
-
-    return stmts.join('\n');
-  }
-
   writeUsers(rows: SourceRow[]): number {
     if (rows.length === 0) return 0;
-    const mapped = rows.map(u => ({
+    const mapped = dedupeUserScreenNames(rows.map(u => ({
       uid: u.uid,
       name: u.name || null,
       password: convertPasswordHash(u.password),
@@ -677,11 +735,11 @@ class WranglerWriter extends TargetWriter {
       logged: u.logged || 0,
       group: u.group || 'visitor',
       authCode: u.authCode || null,
-    }));
+    })));
     const cols = ['uid', 'name', 'password', 'mail', 'url', 'screenName', 'created', 'activated', 'logged', 'group', 'authCode'];
     for (let i = 0; i < mapped.length; i += 50) {
       const batch = mapped.slice(i, i + 50);
-      const sql = this.buildInsertSQL('typecho_users', cols, batch);
+      const sql = buildInsertSQL('typecho_users', cols, batch);
       this.execD1SQL(sql);
     }
     return mapped.length;
@@ -717,7 +775,7 @@ class WranglerWriter extends TargetWriter {
     const cols = ['cid', 'title', 'slug', 'created', 'modified', 'text', 'order', 'authorId', 'template', 'type', 'status', 'password', 'commentsNum', 'allowComment', 'allowPing', 'allowFeed', 'parent'];
     for (let i = 0; i < mapped.length; i += 50) {
       const batch = mapped.slice(i, i + 50);
-      const sql = this.buildInsertSQL('typecho_contents', cols, batch);
+      const sql = buildInsertSQL('typecho_contents', cols, batch);
       this.execD1SQL(sql);
     }
     return mapped.length;
@@ -744,7 +802,7 @@ class WranglerWriter extends TargetWriter {
     const cols = ['coid', 'cid', 'created', 'author', 'authorId', 'ownerId', 'mail', 'url', 'ip', 'agent', 'text', 'type', 'status', 'parent'];
     for (let i = 0; i < mapped.length; i += 50) {
       const batch = mapped.slice(i, i + 50);
-      const sql = this.buildInsertSQL('typecho_comments', cols, batch);
+      const sql = buildInsertSQL('typecho_comments', cols, batch);
       this.execD1SQL(sql);
     }
     return mapped.length;
@@ -765,7 +823,7 @@ class WranglerWriter extends TargetWriter {
     const cols = ['mid', 'name', 'slug', 'type', 'description', 'count', 'order', 'parent'];
     for (let i = 0; i < mapped.length; i += 50) {
       const batch = mapped.slice(i, i + 50);
-      const sql = this.buildInsertSQL('typecho_metas', cols, batch);
+      const sql = buildInsertSQL('typecho_metas', cols, batch);
       this.execD1SQL(sql);
     }
     return mapped.length;
@@ -777,7 +835,7 @@ class WranglerWriter extends TargetWriter {
     const cols = ['cid', 'mid'];
     for (let i = 0; i < mapped.length; i += 50) {
       const batch = mapped.slice(i, i + 50);
-      const sql = this.buildInsertSQL('typecho_relationships', cols, batch);
+      const sql = buildInsertSQL('typecho_relationships', cols, batch);
       this.execD1SQL(sql);
     }
     return mapped.length;
@@ -833,7 +891,7 @@ class WranglerWriter extends TargetWriter {
     const cols = ['name', 'user', 'value'];
     for (let i = 0; i < mapped.length; i += 50) {
       const batch = mapped.slice(i, i + 50);
-      const sql = this.buildInsertSQL('typecho_options', cols, batch);
+      const sql = buildInsertSQL('typecho_options', cols, batch);
       this.execD1SQL(sql);
     }
     return mapped.length;
@@ -852,7 +910,7 @@ class WranglerWriter extends TargetWriter {
     const cols = ['cid', 'name', 'type', 'str_value', 'int_value', 'float_value'];
     for (let i = 0; i < mapped.length; i += 50) {
       const batch = mapped.slice(i, i + 50);
-      const sql = this.buildInsertSQL('typecho_fields', cols, batch);
+      const sql = buildInsertSQL('typecho_fields', cols, batch);
       this.execD1SQL(sql);
     }
     return mapped.length;

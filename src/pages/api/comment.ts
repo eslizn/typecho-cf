@@ -16,10 +16,14 @@ import { eq, and, getTableColumns, sql } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { InputError, inputErrorMessage, readBoundedFormData } from '@/lib/input';
+import { trackSlidingWindow } from '@/lib/login-rate-limit';
 import { validateFilteredComment, WriteFilterError } from '@/lib/write-filter';
 import { textError } from '@/lib/http';
 import { i18nMessage } from '@/lib/i18n';
 import { permalinkCategorySql } from '@/lib/permalink-category';
+
+const COMMENT_IP_RATE_LIMIT = { windowSeconds: 60, maxRequests: 10 } as const;
+const CONTENT_PASSWORD_RATE_LIMIT = { windowSeconds: 60, maxRequests: 10 } as const;
 
 export const POST: APIRoute = async ({ request, locals }) => {
   const core = getRequestCoreContextFromLocals(locals);
@@ -132,23 +136,54 @@ export const POST: APIRoute = async ({ request, locals }) => {
     return error(403, 'comment.closed', {}, 'Comments are closed.');
   }
 
+  const ip = getClientIp(request);
+
+  // CSRF: token must be present, cid-bound, and valid for the target
+  // post — for both anonymous and logged-in commenters. Run this before
+  // password/impersonation/moderation queries so forged requests fail fast
+  // without leaking parentComment existence or paying extra D1 reads.
+  if (options.commentsAntiSpam) {
+    const submittedToken = formData.get('_')?.toString() || '';
+    const valid = submittedToken
+      ? await validateCommentToken(submittedToken, options.secret as string, cid)
+      : false;
+    if (!valid) {
+      return error(403, 'comment.csrfFailed', {}, 'Comment verification failed.');
+    }
+  }
+
   // Encrypted-post gate: allow commenting for the post author/editors, or when
   // the visitor unlocked the content via the signed HttpOnly cookie (or supplied
   // the matching password directly for API compatibility).
   if (content.password && !isPrivilegedCommenter) {
-    const suppliedPassword = formData.get('password')?.toString() || '';
-    const unlockedByForm = !!suppliedPassword && timeSafeEqual(suppliedPassword, content.password);
-    const unlockedByCookie = !unlockedByForm && !!options.secret
+    const unlockedByCookie = !!options.secret
       ? await verifyContentPasswordCookie(cookieHeader, String(options.secret), cid, content.password)
       : false;
-    if (!unlockedByForm && !unlockedByCookie) {
-      return error(403, 'comment.passwordRequired', {}, 'The correct post password is required to comment.');
+    if (!unlockedByCookie) {
+      if (ip && !trackSlidingWindow(`content-pwd:${ip}:${cid}`, CONTENT_PASSWORD_RATE_LIMIT)) {
+        return error(429, 'core.error.rateLimited', {}, 'Too many requests. Please try again later.');
+      }
+      const suppliedPassword = formData.get('password')?.toString() || '';
+      const unlockedByForm = !!suppliedPassword && timeSafeEqual(suppliedPassword, content.password);
+      if (!unlockedByForm) {
+        return error(403, 'comment.passwordRequired', {}, 'The correct post password is required to comment.');
+      }
     }
   }
 
   // Check if comments are auto-closed due to age
   if (isCommentAutoClosed(content.created, options)) {
     return error(403, 'comment.autoClosed', {}, 'Comments are closed because this post is too old.');
+  }
+
+  // Cross-post in-isolate IP burst limit (distinct from the per-article D1 cooldown).
+  if (!isPrivilegedCommenter && ip && !trackSlidingWindow(`comment:${ip}`, COMMENT_IP_RATE_LIMIT)) {
+    return textError(
+      429,
+      i18nMessage('core.error.rateLimited', 'Too many requests. Please try again later.'),
+      { 'Retry-After': String(COMMENT_IP_RATE_LIMIT.windowSeconds) },
+      i18n,
+    );
   }
 
   const contentUrl = buildPermalink(
@@ -207,9 +242,6 @@ export const POST: APIRoute = async ({ request, locals }) => {
     }
   }
 
-  // Resolve client IP once — used for anti-spam rate-limit and stored with the comment
-  const ip = getClientIp(request);
-
   // These moderation checks depend on normalized identity, but not on each
   // other. Execute only the enabled checks and share one latency wave.
   const [recentComment, approved, parentComment] = await Promise.all([
@@ -244,10 +276,11 @@ export const POST: APIRoute = async ({ request, locals }) => {
       : Promise.resolve(null),
   ]);
 
+  const minIntervalSeconds = options.commentsPostInterval ?? 60;
   if (options.commentsPostIntervalEnable && !isPrivilegedCommenter && recentComment[0]) {
     const elapsed = Math.floor(Date.now() / 1000) - (recentComment[0].created || 0);
-    if (elapsed < (options.commentsPostInterval || 60)) {
-      return error(429, 'comment.rateLimited', { seconds: (options.commentsPostInterval || 60) - elapsed }, 'Comments are being posted too quickly. Try again in {seconds} seconds.');
+    if (elapsed < minIntervalSeconds) {
+      return error(429, 'comment.rateLimited', { seconds: minIntervalSeconds - elapsed }, 'Comments are being posted too quickly. Try again in {seconds} seconds.');
     }
   }
 
@@ -287,20 +320,6 @@ export const POST: APIRoute = async ({ request, locals }) => {
   };
   const protectedCommentData = { ...commentData };
 
-  // CSRF: token must be present, cid-bound, and valid for the target
-  // post — for both anonymous and logged-in commenters. The token is
-  // generated per-cid at page render time, so cached HTML still works
-  // as long as it belongs to the same post.
-  if (options.commentsAntiSpam) {
-    const submittedToken = formData.get('_')?.toString() || '';
-    const valid = submittedToken
-      ? await validateCommentToken(submittedToken, options.secret as string, cid)
-      : false;
-    if (!valid) {
-      return error(403, 'comment.csrfFailed', {}, 'Comment verification failed.');
-    }
-  }
-
   // Apply comment:beforeSave filter — plugins can modify/reject comment data before save.
   // G6-5: catch plugin failures and convert to a 403 reject reason
   // rather than letting them surface as a 500 to the commenter.
@@ -309,7 +328,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
       request, formData, db, options, isLoggedIn: !!userId, i18n,
       capabilityRuntime: pluginCtx.capabilityRuntime,
     });
-    commentData = validateFilteredComment(protectedCommentData, filtered);
+    commentData = validateFilteredComment(protectedCommentData, filtered, i18n);
   } catch (err) {
     if (err instanceof WriteFilterError) {
       return new Response(err.message, { status: 400 });
@@ -328,20 +347,32 @@ export const POST: APIRoute = async ({ request, locals }) => {
     return new Response(reason, { status: 403 });
   }
 
+  const rawFilteredUrl = typeof commentData.url === 'string' ? commentData.url.trim() : '';
+  commentData.url = rawFilteredUrl ? (normalizeHttpUrl(rawFilteredUrl) || '') : '';
   const finalStatus = commentData.status;
 
   const writeStatements: any[] = [
-    db.insert(schema.comments).values(commentData as any).returning({ coid: schema.comments.coid }),
+    db.insert(schema.comments)
+      .select(sql`
+        SELECT NULL, ${cid}, ${now}, ${String(commentData.author)}, ${userId}, ${ownerId},
+          ${String(commentData.mail)}, ${String(commentData.url)}, ${ip}, ${agent},
+          ${String(commentData.text)}, 'comment', ${String(finalStatus)}, ${parent}
+        WHERE EXISTS (
+          SELECT 1 FROM ${schema.contents}
+          WHERE ${schema.contents.cid} = ${cid}
+        )
+      `)
+      .returning({ coid: schema.comments.coid }),
   ];
   if (finalStatus === 'approved') {
     writeStatements.push(
       db.update(schema.contents)
-        .set({ commentsNum: sql`${schema.contents.commentsNum} + 1` })
+        .set({ commentsNum: sql`COALESCE(${schema.contents.commentsNum}, 0) + 1` })
         .where(eq(schema.contents.cid, cid)),
     );
   }
   const [inserted] = await db.batch(writeStatements as [any, ...any[]]);
-  if (!inserted.length) return error(500, 'comment.saveFailed', {}, 'The comment could not be saved.');
+  if (!inserted.length) return error(404, 'comment.contentNotFound', {}, 'The post does not exist.');
   const newCoid = inserted[0].coid;
   commentData.coid = newCoid;
 

@@ -98,7 +98,11 @@ const [countResult, commentsList, statusCounts, filteredContentRows] = await db.
     .where(commentModerationScope(user!, { cid: cidFilter, mineOnly }))
     .groupBy(schema.comments.status),
   cidFilter
-    ? db.select({ title: schema.contents.title }).from(schema.contents).where(eq(schema.contents.cid, cidFilter)).limit(1)
+    ? db.select({ title: schema.contents.title }).from(schema.contents)
+      .where(!isEditor
+        ? sql`${schema.contents.cid} = ${cidFilter} AND ${schema.contents.authorId} = ${user!.uid}`
+        : eq(schema.contents.cid, cidFilter))
+      .limit(1)
     : db.select({ title: schema.contents.title }).from(schema.contents).where(sql`1 = 0`).limit(1),
 ]);
 const totalComments = Number(countResult?.[0]?.count ?? 0);

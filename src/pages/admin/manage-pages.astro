@@ -6,6 +6,7 @@ import { and, eq, sql, desc } from 'drizzle-orm';
 import { schema } from '@/db';
 import { formatDate, buildPermalink } from '@/lib/content';
 import { escapeLikePattern } from '@/lib/input';
+import { chunkArray, D1_SAFE_IN_LIST_SIZE } from '@/lib/d1-limits';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -25,7 +26,18 @@ if (keywords) {
 }
 
 const pageRows = await db.select({
-  content: schema.contents,
+  content: {
+    cid: schema.contents.cid,
+    title: schema.contents.title,
+    slug: schema.contents.slug,
+    type: schema.contents.type,
+    status: schema.contents.status,
+    order: schema.contents.order,
+    authorId: schema.contents.authorId,
+    commentsNum: schema.contents.commentsNum,
+    created: schema.contents.created,
+    modified: schema.contents.modified,
+  },
   authorUid: schema.users.uid,
   authorName: schema.users.name,
   authorScreenName: schema.users.screenName,
@@ -37,20 +49,25 @@ const pages = pageRows.map(row => row.content);
 const pageIds = pages.map(pg => pg.cid);
 const revisionModifiedMap = new Map<number, number>();
 if (pageIds.length > 0) {
-  const revisionRows = await db.select({
-    parent: schema.contents.parent,
-    modified: schema.contents.modified,
-    created: schema.contents.created,
-  }).from(schema.contents)
-    .where(and(
-      eq(schema.contents.type, 'revision'),
-      sql`${schema.contents.parent} IN (${sql.join(pageIds.map(id => sql`${id}`), sql`, `)})`,
-    ));
-  for (const rev of revisionRows) {
-    if (!rev.parent) continue;
-    const ts = rev.modified || rev.created || 0;
-    const prev = revisionModifiedMap.get(rev.parent) ?? 0;
-    if (ts >= prev) revisionModifiedMap.set(rev.parent, ts);
+  const chunks = chunkArray(pageIds, D1_SAFE_IN_LIST_SIZE);
+  const revisionBatches = await db.batch(
+    chunks.map((chunk) => db.select({
+      parent: schema.contents.parent,
+      modified: schema.contents.modified,
+      created: schema.contents.created,
+    }).from(schema.contents)
+      .where(and(
+        eq(schema.contents.type, 'revision'),
+        sql`${schema.contents.parent} IN (${sql.join(chunk.map(id => sql`${id}`), sql`, `)})`,
+      ))) as [any, ...any[]],
+  ) as Array<Array<{ parent: number | null; modified: number | null; created: number | null }>>;
+  for (const revisionRows of revisionBatches) {
+    for (const rev of revisionRows) {
+      if (!rev.parent) continue;
+      const ts = rev.modified || rev.created || 0;
+      const prev = revisionModifiedMap.get(rev.parent) ?? 0;
+      if (ts >= prev) revisionModifiedMap.set(rev.parent, ts);
+    }
   }
 }
 const authorMap = new Map(pageRows

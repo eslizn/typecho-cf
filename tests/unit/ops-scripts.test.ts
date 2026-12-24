@@ -1,5 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OPS_COMMANDS, formatHelp, resolveOpsCommand } from '../../scripts/ops.mjs';
+import { getQueueBuildConfigPath } from '../../scripts/queue-deployment.mjs';
+import { listExistingQueueNames } from '../../scripts/ensure-queues.mjs';
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe('ops command dispatcher', () => {
   it('resolves grouped commands and forwards remaining arguments', () => {
@@ -48,5 +61,53 @@ describe('ops command dispatcher', () => {
       'tsx',
       'scripts/reset-password.ts',
     ]);
+  });
+});
+
+describe('queue deployment scripts', () => {
+  it('removes only the task cron (* * * * *) in no-queue mode while keeping unrelated crons', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'typecho-queue-cron-'));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, 'wrangler.jsonc'), JSON.stringify({
+      name: 'demo',
+      main: './src/worker.ts',
+      triggers: { crons: ['* * * * *', '0 3 * * *'] },
+      queues: {
+        producers: [{ binding: 'QUEUE', queue: 'tasks' }],
+        consumers: [{ queue: 'tasks' }],
+      },
+      env: {
+        staging: {
+          triggers: { crons: ['* * * * *'] },
+        },
+      },
+    }));
+
+    const outPath = getQueueBuildConfigPath(dir, 'no-queue');
+    const derived = JSON.parse(readFileSync(outPath!, 'utf8'));
+    expect(derived.queues).toBeUndefined();
+    expect(derived.triggers.crons).toEqual(['0 3 * * *']);
+    expect(derived.env.staging.triggers.crons).toEqual([]);
+  });
+
+  it('stops early when wrangler queues list repeats the same non-empty page', async () => {
+    const repeatedTable = [
+      '│ id │ name             │',
+      '│ 1  │ typecho-cf-tasks │',
+    ].join('\n');
+    const runner = vi.fn(async () => ({
+      status: 0,
+      signal: null,
+      error: undefined,
+      stdout: repeatedTable,
+      stderr: '',
+    }));
+
+    await expect(listExistingQueueNames({
+      runner,
+      cwd: process.cwd(),
+      globalArgs: [],
+    })).rejects.toThrow(/repeated page/i);
+    expect(runner).toHaveBeenCalledTimes(2);
   });
 });

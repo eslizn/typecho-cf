@@ -6,9 +6,78 @@ import { hashPassword, generateAuthToken } from '@/lib/auth';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { unlinkSync } from 'node:fs';
+import { copyFileSync, mkdirSync, rmSync } from 'node:fs';
 
 const dbPaths = new WeakMap<object, string>();
+const trackedDbs = new Map<string, { close: () => void }>();
+let templateDbPath: string | null = null;
+let templateDbReady: Promise<string> | null = null;
+let cachedAdminPasswordHash: Promise<string> | null = null;
+let exitHookRegistered = false;
+
+function getTestTmpDir(): string {
+  const runDir = process.env.TYPECHO_TEST_TMPDIR;
+  if (runDir) {
+    mkdirSync(runDir, { recursive: true });
+    return runDir;
+  }
+  return tmpdir();
+}
+
+function removeDbFiles(dbPath: string): void {
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      rmSync(`${dbPath}${suffix}`, { force: true });
+    } catch {
+      /* already removed */
+    }
+  }
+}
+
+function cleanupTrackedTestDbs(): void {
+  for (const [dbPath, client] of trackedDbs) {
+    try { client.close(); } catch { /* already closed */ }
+    removeDbFiles(dbPath);
+  }
+  trackedDbs.clear();
+  if (templateDbPath) {
+    removeDbFiles(templateDbPath);
+    templateDbPath = null;
+    templateDbReady = null;
+  }
+}
+
+function ensureExitHook(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once('exit', cleanupTrackedTestDbs);
+}
+
+async function ensureTemplateDb(): Promise<string> {
+  if (templateDbReady) return templateDbReady;
+  ensureExitHook();
+  templateDbReady = (async () => {
+    const path = join(getTestTmpDir(), `typecho-test-template-${randomUUID()}.db`);
+    const client = createClient({ url: `file:${path}` });
+    try {
+      await client.batch(generateCreateSQL(), 'write');
+    } finally {
+      try { client.close(); } catch { /* already closed */ }
+    }
+    templateDbPath = path;
+    return path;
+  })();
+  try {
+    return await templateDbReady;
+  } catch (error) {
+    templateDbReady = null;
+    if (templateDbPath) {
+      removeDbFiles(templateDbPath);
+      templateDbPath = null;
+    }
+    throw error;
+  }
+}
 
 /**
  * Create an ephemeral file-based SQLite database with all Typecho tables
@@ -20,24 +89,28 @@ const dbPaths = new WeakMap<object, string>();
  * brand-new empty database, losing all previously created tables.
  */
 export async function createTestDb() {
-  const dbPath = join(tmpdir(), `typecho-test-${randomUUID()}.db`);
+  ensureExitHook();
+  const basePath = await ensureTemplateDb();
+  const dbPath = join(getTestTmpDir(), `typecho-test-${randomUUID()}.db`);
+  copyFileSync(basePath, dbPath);
   const client = createClient({ url: `file:${dbPath}` });
-  for (const stmt of generateCreateSQL()) {
-    await client.execute(stmt);
-  }
   const db = drizzle({ client, schema });
   dbPaths.set(db, dbPath);
+  trackedDbs.set(dbPath, client);
   return db;
 }
 
 /**
- * Close the database and delete the backing temp file.
+ * Close the database and delete the backing temp file (including WAL/SHM sidecars).
  * Call in afterAll / afterEach to avoid accumulation in CI or watch mode.
  */
 export async function disposeTestDb(db: Awaited<ReturnType<typeof createTestDb>>) {
   const dbPath = dbPaths.get(db);
   if (dbPath) {
-    try { unlinkSync(dbPath); } catch { /* already removed */ }
+    const client = trackedDbs.get(dbPath) ?? (db as { $client?: { close: () => void } }).$client;
+    try { client?.close(); } catch { /* already closed */ }
+    trackedDbs.delete(dbPath);
+    removeDbFiles(dbPath);
     dbPaths.delete(db);
   }
 }
@@ -91,6 +164,13 @@ export interface SeedAdminOptions {
   group?: string;
 }
 
+function getDefaultAdminPasswordHash(): Promise<string> {
+  if (!cachedAdminPasswordHash) {
+    cachedAdminPasswordHash = hashPassword('admin123');
+  }
+  return cachedAdminPasswordHash;
+}
+
 /**
  * Seed admin user and secret option. Returns the created user row.
  */
@@ -101,7 +181,7 @@ export async function seedAdmin(
   await db.insert(schema.options).values({ name: 'secret', user: 0, value: secret });
   await db.insert(schema.users).values({
     name: 'admin',
-    password: await hashPassword('admin123'),
+    password: await getDefaultAdminPasswordHash(),
     mail: 'admin@example.com',
     group,
     authCode,

@@ -2,15 +2,16 @@ import type { APIRoute } from 'astro';
 import { schema } from '@/db';
 import { isAdminActionResponse, requireAdminAction } from '@/lib/admin-auth';
 import { createAdminSuccessRedirect } from '@/lib/admin-flash';
-import { parseAttachmentMeta } from '@/lib/attachment';
+import { isSafeUploadObjectPath, parseRawAttachmentMeta } from '@/lib/attachment';
 import { deleteAttachments } from '@/lib/attachment-lifecycle';
+import { invalidateSiteCache } from '@/lib/cache';
 import { REQUEST_BODY_LIMITS, UPLOAD_RATE_LIMIT } from '@/lib/constants';
 import { trackSlidingWindow } from '@/lib/login-rate-limit';
 import { applyFilter, doHook } from '@/lib/plugin';
 import { writeWithUniqueContentSlug } from '@/lib/slug';
 import { uploadToR2, UploadError } from '@/lib/upload';
-import { readAdminFormOrError } from '@/lib/input';
-import { eq } from 'drizzle-orm';
+import { parsePositiveInteger, readAdminFormOrError } from '@/lib/input';
+import { and, eq } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
 import { i18nMessage } from '@/lib/i18n';
 import { textError } from '@/lib/http';
@@ -26,7 +27,7 @@ export const POST: APIRoute = async ({ request }) => {
   const error = (status: number, key: string, variables: Record<string, string | number> = {}, fallback = key) =>
     textError(status, i18nMessage(key, fallback, variables), undefined, auth.i18n);
   const action = formData.get('do')?.toString() || 'update';
-  const cid = parseInt(formData.get('cid')?.toString() || '0', 10);
+  const cid = parsePositiveInteger(formData.get('cid')?.toString() || '');
 
   if (!cid) return error(400, 'admin.media.badRequest', {}, 'Bad Request');
 
@@ -82,7 +83,7 @@ export const POST: APIRoute = async ({ request }) => {
       return textError(403, String(beforeResult.rejected), undefined, auth.i18n);
     }
 
-    const oldMeta = parseAttachmentMeta(attachment.text) as Record<string, unknown>;
+    const oldMeta = parseRawAttachmentMeta(attachment.text);
     const oldPath = typeof oldMeta.path === 'string' && oldMeta.path.trim() ? oldMeta.path : null;
     const bucket = env.BUCKET;
     let uploaded;
@@ -106,30 +107,46 @@ export const POST: APIRoute = async ({ request }) => {
       throw uploadErr;
     }
 
+    // Preserve description and any extra/plugin metadata fields from the old record.
     const nextMeta: Record<string, unknown> = {
+      ...oldMeta,
       name: uploaded.name,
       path: uploaded.path,
       size: uploaded.size,
       type: uploaded.type,
       url: uploaded.url,
     };
-    if (typeof oldMeta.description === 'string' && oldMeta.description.trim()) {
-      nextMeta.description = oldMeta.description.trim();
+    if (typeof oldMeta.description === 'string') {
+      const trimmedDesc = oldMeta.description.trim();
+      if (trimmedDesc) nextMeta.description = trimmedDesc;
+      else delete nextMeta.description;
     }
 
+    let updatedRows: Array<{ cid: number }>;
     try {
-      await auth.db.update(schema.contents).set({
+      updatedRows = await auth.db.update(schema.contents).set({
         text: JSON.stringify(nextMeta),
         modified: Math.floor(Date.now() / 1000),
-      }).where(eq(schema.contents.cid, cid));
+      }).where(and(eq(schema.contents.cid, cid), eq(schema.contents.type, 'attachment')))
+        .returning({ cid: schema.contents.cid });
     } catch (dbErr) {
-      await bucket.delete(uploaded.path).catch(() => undefined);
+      if (isSafeUploadObjectPath(uploaded.path)) {
+        await bucket.delete(uploaded.path).catch(() => undefined);
+      }
       throw dbErr;
     }
 
-    if (oldPath && oldPath !== uploaded.path) {
+    if (updatedRows.length === 0) {
+      if (isSafeUploadObjectPath(uploaded.path)) {
+        await bucket.delete(uploaded.path).catch(() => undefined);
+      }
+      return error(404, 'admin.media.notFound', {}, 'Not Found');
+    }
+
+    if (oldPath && oldPath !== uploaded.path && isSafeUploadObjectPath(oldPath)) {
       await bucket.delete(oldPath).catch(() => undefined);
     }
+    await invalidateSiteCache(auth.db);
     await doHook(auth.pluginCtx, 'upload:after', { ...uploaded, cid }, {
       request,
       options: auth.options,
@@ -151,7 +168,7 @@ export const POST: APIRoute = async ({ request }) => {
   const name = formData.get('name')?.toString()?.trim() || attachment.title;
   if (action !== 'update') return error(400, 'admin.media.invalidAction', {}, 'Invalid action.');
 
-  const existingMeta = parseAttachmentMeta(attachment.text) as Record<string, unknown>;
+  const existingMeta = parseRawAttachmentMeta(attachment.text);
   let nextText = attachment.text;
   if (formData.has('description')) {
     const description = formData.get('description')?.toString()?.trim() || '';
@@ -170,9 +187,10 @@ export const POST: APIRoute = async ({ request }) => {
       slug,
       text: nextText,
       modified: Math.floor(Date.now() / 1000),
-    }).where(eq(schema.contents.cid, cid)),
+    }).where(and(eq(schema.contents.cid, cid), eq(schema.contents.type, 'attachment'))),
     attachment.title || String(cid),
   );
+  await invalidateSiteCache(auth.db);
 
   return createAdminSuccessRedirect(
     request,

@@ -1,9 +1,8 @@
 ---
 /**
- * Default theme — Independent page component
+ * Paperline theme — Independent page component
  *
  * Renders a single page with optional comments.
- * Equivalent to the original [slug].astro template section.
  */
 import Base from '@/layouts/Base.astro';
 import CodeHighlight from './CodeHighlight.astro';
@@ -106,7 +105,7 @@ const totalComments = commentPagination.totalComments;
           </article>
 
           {/* Comments */}
-          {(!page.hasPassword || page.passwordVerified) && (totalComments > 0 || comments.length > 0 || commentOptions.allowComment) && (
+          {(!page.hasPassword || page.passwordVerified) && (
             <div id="comments">
               {(totalComments > 0 || comments.length > 0) && (
                 <>
@@ -128,6 +127,7 @@ const totalComments = commentPagination.totalComments;
 
               {commentOptions.allowComment ? (
                 <>
+                  <div id="respond-holder"></div>
                   <div id="respond" class="respond">
                     <div class="cancel-comment-reply">
                       <a id="cancel-comment-reply-link" href={`${page.permalink}#respond`} rel="nofollow" style="display:none"
@@ -186,11 +186,16 @@ const totalComments = commentPagination.totalComments;
                         var respond = this.dom('respond');
                         var cancelLink = this.dom('cancel-comment-reply-link');
                         var parentInput = this.dom('comment-parent');
+                        var holder = this.dom('respond-holder');
                         var comments = this.dom('comments');
                         if (!respond || !comments || !parentInput) return false;
                         parentInput.value = '0';
                         if (cancelLink) cancelLink.style.display = 'none';
-                        comments.appendChild(respond);
+                        if (holder && holder.parentNode) {
+                          holder.parentNode.insertBefore(respond, holder.nextSibling);
+                        } else {
+                          comments.appendChild(respond);
+                        }
                         return false;
                       }
                     };

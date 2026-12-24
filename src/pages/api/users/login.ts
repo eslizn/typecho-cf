@@ -144,9 +144,6 @@ export const POST: APIRoute = async ({ request, locals }) => {
     loginLockedUntil(primaryDb, ip, rateConfig),
     primaryDb.query.users.findFirst({ where: eq(schema.users.name, name) }),
   ]);
-  const user = userByName ?? (name.includes('@')
-    ? await primaryDb.query.users.findFirst({ where: eq(schema.users.mail, name) })
-    : undefined);
   if (lockedUntil > 0) {
     const remaining = Math.max(1, Math.ceil((lockedUntil - Date.now()) / 1000));
     const headers = createFlashRedirectHeaders(
@@ -160,6 +157,13 @@ export const POST: APIRoute = async ({ request, locals }) => {
     await notifyLoginFailure(pluginCtx, request, 'locked');
     return new Response(null, { status: 302, headers });
   }
+  const user = userByName ?? (name.includes('@')
+    ? await primaryDb.query.users.findFirst({ where: eq(schema.users.mail, name) })
+    : undefined);
+
+  const executionContext = (locals as App.Locals & {
+    cfContext?: { waitUntil(promise: Promise<unknown>): void };
+  }).cfContext;
 
   const loginContext = await applyFilter(pluginCtx, 'user:login:before', {}, {
     request,
@@ -182,19 +186,19 @@ export const POST: APIRoute = async ({ request, locals }) => {
     // dominant cost of a real login (~50-100 ms); without this branch a
     // no-user reply arrives in < 10 ms and enumeration becomes trivial.
     await verifyPassword(password, DUMMY_PASSWORD_HASH);
-    await recordLoginFailure(db, ip, rateConfig);
+    await recordLoginFailure(primaryDb, ip, rateConfig, Date.now(), executionContext);
     await notifyLoginFailure(pluginCtx, request, 'invalid');
     return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request, referer);
   }
 
   const valid = await verifyPassword(password, user.password || '');
   if (valid === 'needs_reset') {
-    await recordLoginFailure(db, ip, rateConfig);
+    await recordLoginFailure(primaryDb, ip, rateConfig, Date.now(), executionContext);
     await notifyLoginFailure(pluginCtx, request, 'invalid');
     return redirectWithLoginError(i18nMessage('auth.passwordNeedsReset', 'This password format must be upgraded. Use password reset to continue.'), request, referer);
   }
   if (valid !== true) {
-    await recordLoginFailure(db, ip, rateConfig);
+    await recordLoginFailure(primaryDb, ip, rateConfig, Date.now(), executionContext);
     await notifyLoginFailure(pluginCtx, request, 'invalid');
     return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request, referer);
   }
@@ -213,7 +217,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
   }
 
   const newAuthCode = generateRandomString(32);
-  const [updated] = await db
+  const [updated] = await primaryDb
     .update(schema.users)
     .set({
       authCode: newAuthCode,
@@ -230,11 +234,11 @@ export const POST: APIRoute = async ({ request, locals }) => {
   // A password reset, revocation, deletion, or another login may have won
   // while PBKDF2 was running. Never create a session from the old snapshot.
   if (!updated) {
-    await recordLoginFailure(db, ip, rateConfig);
+    await recordLoginFailure(primaryDb, ip, rateConfig, Date.now(), executionContext);
     await notifyLoginFailure(pluginCtx, request, 'invalid');
     return redirectWithLoginError(i18nMessage('auth.invalidCredentials', 'Invalid username or password.'), request, referer);
   }
-  await clearLoginFailures(db, ip);
+  await clearLoginFailures(primaryDb, ip);
 
   const hash = await generateAuthToken(user.uid, newAuthCode, options.secret);
   const token = hash.split(':')[1];

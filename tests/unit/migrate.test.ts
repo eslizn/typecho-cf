@@ -159,21 +159,84 @@ describe('migrate helpers security & conversion', () => {
       url: 'https://blog.example/usr/uploads/2024/03/a.jpg',
     });
   });
+  it('rejects missing values on value-taking migrate flags', async () => {
+    const { parseMigrateArgs } = await import('../../scripts/migrate');
+    expect(() => parseMigrateArgs(['--source'])).toThrow(/Missing value/);
+    expect(() => parseMigrateArgs(['--uploads'])).toThrow(/Missing value/);
+    expect(() => parseMigrateArgs(['--site-url', ''])).toThrow(/Missing value/);
+    expect(() => parseMigrateArgs(['--target', 'invalid'])).toThrow(/Invalid --target/);
+    expect(parseMigrateArgs(['--prefix', '']).prefix).toBe('');
+  });
+
+  it('escapes quotes and converts non-finite numbers and booleans safely in buildInsertSQL', async () => {
+    const { buildInsertSQL } = await import('../../scripts/migrate');
+    const sql = buildInsertSQL(
+      'typecho_fields',
+      ['cid', 'name', 'str_value', 'int_value', 'float_value'],
+      [
+        { cid: 1, name: "o'key", str_value: null, int_value: NaN, float_value: Infinity },
+        { cid: 2, name: 'flag', str_value: "a'b", int_value: true, float_value: false },
+      ],
+    );
+    expect(sql).toContain("VALUES (1,'o''key',NULL,NULL,NULL);");
+    expect(sql).toContain("VALUES (2,'flag','a''b',1,0);");
+  });
+
+  it('leaves non-object JSON attachment payloads untouched without crashing', async () => {
+    const { rewriteAttachmentText } = await import('../../scripts/migrate');
+    expect(rewriteAttachmentText('null', 'https://blog.example')).toBe('null');
+    expect(rewriteAttachmentText('[1,2]', 'https://blog.example')).toBe('[1,2]');
+    expect(rewriteAttachmentText('{"path":123}', 'https://blog.example')).toBe('{"path":123}');
+  });
+
+  it('deduplicates user screenName case-insensitively by ascending uid and normalizes blanks to null', async () => {
+    const { dedupeUserScreenNames } = await import('../../scripts/migrate');
+    const rows = dedupeUserScreenNames([
+      { uid: 5, name: 'bob', screenName: 'Alice' },
+      { uid: 2, name: 'alice', screenName: 'alice' },
+      { uid: 7, name: 'carol', screenName: 'alice-5' },
+      { uid: 9, name: '   ', screenName: '  ' },
+    ]);
+    expect(rows.map(row => [row.uid, row.screenName])).toEqual([
+      [2, 'alice'],
+      [5, 'Alice-5-2'],
+      [7, 'alice-5'],
+      [9, null],
+    ]);
+  });
 });
 
 describe('reset-password helpers', () => {
-  it('passes SQL directly in argv with --json and rotates authCode', async () => {
-    const { buildD1ExecuteArgs, buildResetPasswordUpdateSql, hashPassword } = await import('../../scripts/reset-password');
+  it('passes SQL via --file with --json, rotates authCode, and builds reset-request cleanup SQL', async () => {
+    const {
+      buildClearPasswordResetRequestsSql,
+      buildD1ExecuteArgs,
+      buildResetPasswordUpdateSql,
+      extractWranglerChanges,
+      hashPassword,
+      parseResetArgs,
+    } = await import('../../scripts/reset-password');
     const hash = hashPassword('StrongPass123!');
     const sql = buildResetPasswordUpdateSql("o'admin", hash, 'rotated-auth-code');
     expect(sql).toContain(`password = '${hash}'`);
     expect(sql).toContain("authCode = 'rotated-auth-code'");
     expect(sql).toContain("name = 'o''admin'");
 
-    const args = buildD1ExecuteArgs(sql, 'typecho-cf-db', true);
+    const args = buildD1ExecuteArgs('/tmp/reset.sql', 'typecho-cf-db', true);
     expect(args).toContain('--remote');
     expect(args).toContain('--json');
-    expect(args[args.length - 2]).toBe('--command');
-    expect(args[args.length - 1]).toBe(sql);
+    expect(args).not.toContain('--command');
+    expect(args[args.length - 2]).toBe('--file');
+    expect(args[args.length - 1]).toBe('/tmp/reset.sql');
+
+    expect(buildClearPasswordResetRequestsSql(3, "a'b@example.com"))
+      .toBe("DELETE FROM typecho_password_reset_requests WHERE uid = 3 OR email = 'a''b@example.com'");
+    expect(extractWranglerChanges('[{"results":[],"meta":{"changes":0}}]')).toBe(0);
+    expect(extractWranglerChanges('[{"results":[],"meta":{"changes":1}}]')).toBe(1);
+    expect(extractWranglerChanges('not-json')).toBeNull();
+
+    expect(() => parseResetArgs(['--user'])).toThrow(/缺少值/);
+    expect(() => parseResetArgs(['--password'])).toThrow(/缺少值/);
+    expect(() => parseResetArgs(['--target', 'staging'])).toThrow(/无效/);
   });
 });

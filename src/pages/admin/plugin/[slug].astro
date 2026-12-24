@@ -2,7 +2,7 @@
 import Admin from '@/layouts/Admin.astro';
 import { createContext, requireAuth } from '@/lib/context';
 import { hasPermission } from '@/lib/auth';
-import { applyFilterSafely } from '@/lib/plugin';
+import { applyFilterSafely, getPlugin } from '@/lib/plugin';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -26,11 +26,17 @@ const pageContent = await applyFilterSafely(ctx, 'admin:page', '', {
   resolvedLocale: ctx.resolvedLocale,
   capabilityRuntime: ctx.capabilityRuntime,
 });
+const pluginRecord = slug ? getPlugin(slug) : undefined;
+const pluginLabel = pluginRecord
+  ? ctx.i18n.t(`plugin.${pluginRecord.id}.name`, {}, pluginRecord.manifest.name || pluginRecord.id)
+  : '';
+const pageTitle = pluginLabel
+  || (slug
+    ? ctx.i18n.t('admin.plugin.pageTitle', { slug }, `${slug} plugin page`)
+    : ctx.i18n.t('admin.page.pluginPage', {}, 'Plugin page'));
 ---
 
-<Admin title={slug === 'webdav' ? 'WebDAV' : (slug
-  ? ctx.i18n.t('admin.plugin.pageTitle', { slug }, `${slug} plugin page`)
-  : ctx.i18n.t('admin.page.pluginPage', {}, 'Plugin page'))} options={options} urls={urls} user={user!} activeMenu={slug ?? 'plugins'} pluginCtx={ctx}>
+<Admin title={pageTitle} options={options} urls={urls} user={user!} activeMenu={slug ?? 'plugins'} pluginCtx={ctx}>
   {pageContent ? (
     <Fragment set:html={pageContent} />
   ) : (

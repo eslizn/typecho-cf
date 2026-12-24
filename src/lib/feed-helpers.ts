@@ -33,7 +33,8 @@ export const FEED_ITEMS_MAX = 50;
 export type FeedFormat = 'rss2' | 'rss1' | 'atom';
 
 export function clampFeedItems(rawValue: unknown): number {
-  const n = parseInt(String(rawValue ?? FEED_ITEMS_DEFAULT), 10) || FEED_ITEMS_DEFAULT;
+  const parsed = parseInt(String(rawValue ?? FEED_ITEMS_DEFAULT), 10);
+  const n = Number.isFinite(parsed) ? parsed : FEED_ITEMS_DEFAULT;
   return Math.min(FEED_ITEMS_MAX, Math.max(FEED_ITEMS_MIN, n));
 }
 
@@ -237,24 +238,21 @@ export async function generateCategoryFeedResponse(
 
   const posts = rows.map(row => ({ ...row.contents, category: row.category }));
   const { authorMap, postCats } = await loadPostFeedEnrichment(db, posts);
-  const items: FeedItem[] = [];
-  for (const post of posts) {
-    items.push(await buildFeedItem(
-      post,
-      urls.siteUrl,
-      options.permalinkPattern as string | undefined,
-      undefined,
-      pluginCtx,
-      !!options.feedFullText,
-      i18n,
-      options.timezone,
-      {
-        author: post.authorId ? authorMap.get(post.authorId) : undefined,
-        categories: postCats.get(post.cid) || (cat.name ? [cat.name] : []),
-        commentsNum: post.commentsNum ?? 0,
-      },
-    ));
-  }
+  const items: FeedItem[] = await Promise.all(posts.map((post) => buildFeedItem(
+    post,
+    urls.siteUrl,
+    options.permalinkPattern as string | undefined,
+    undefined,
+    pluginCtx,
+    !!options.feedFullText,
+    i18n,
+    options.timezone,
+    {
+      author: post.authorId ? authorMap.get(post.authorId) : undefined,
+      categories: postCats.get(post.cid) || (cat.name ? [cat.name] : []),
+      commentsNum: post.commentsNum ?? 0,
+    },
+  )));
 
   const directoryMap = buildCategoryDirectoryMap(allCategories);
   const encodedSlug = encodeURIComponent(slug);
@@ -310,24 +308,21 @@ export async function generateTagFeedResponse(
 
   const posts = rows.map(row => ({ ...row.contents, category: row.category }));
   const { authorMap, postCats } = await loadPostFeedEnrichment(db, posts);
-  const items: FeedItem[] = [];
-  for (const post of posts) {
-    items.push(await buildFeedItem(
-      post,
-      urls.siteUrl,
-      options.permalinkPattern as string | undefined,
-      undefined,
-      pluginCtx,
-      !!options.feedFullText,
-      i18n,
-      options.timezone,
-      {
-        author: post.authorId ? authorMap.get(post.authorId) : undefined,
-        categories: postCats.get(post.cid) || [],
-        commentsNum: post.commentsNum ?? 0,
-      },
-    ));
-  }
+  const items: FeedItem[] = await Promise.all(posts.map((post) => buildFeedItem(
+    post,
+    urls.siteUrl,
+    options.permalinkPattern as string | undefined,
+    undefined,
+    pluginCtx,
+    !!options.feedFullText,
+    i18n,
+    options.timezone,
+    {
+      author: post.authorId ? authorMap.get(post.authorId) : undefined,
+      categories: postCats.get(post.cid) || [],
+      commentsNum: post.commentsNum ?? 0,
+    },
+  )));
 
   const encodedSlug = encodeURIComponent(slug);
   const feedUrl = feedUrlOverride || `${urls.siteUrl}/tag/${encodedSlug}/feed.xml`;
@@ -376,24 +371,21 @@ export async function generateAuthorFeedResponse(
 
   const displayName = author.screenName || author.name || i18n.t('feed.user', { uid }, `User ${uid}`);
   const { postCats } = await loadPostFeedEnrichment(db, posts.map(p => ({ cid: p.cid })));
-  const items: FeedItem[] = [];
-  for (const post of posts) {
-    items.push(await buildFeedItem(
-      post,
-      urls.siteUrl,
-      options.permalinkPattern as string | undefined,
-      undefined,
-      pluginCtx,
-      !!options.feedFullText,
-      i18n,
-      options.timezone,
-      {
-        author: displayName,
-        categories: postCats.get(post.cid) || [],
-        commentsNum: post.commentsNum ?? 0,
-      },
-    ));
-  }
+  const items: FeedItem[] = await Promise.all(posts.map((post) => buildFeedItem(
+    post,
+    urls.siteUrl,
+    options.permalinkPattern as string | undefined,
+    undefined,
+    pluginCtx,
+    !!options.feedFullText,
+    i18n,
+    options.timezone,
+    {
+      author: displayName,
+      categories: postCats.get(post.cid) || [],
+      commentsNum: post.commentsNum ?? 0,
+    },
+  )));
 
   const feedUrl = feedUrlOverride || `${urls.siteUrl}/author/${uid}/feed.xml`;
   const config: FeedConfig = {

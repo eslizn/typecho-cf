@@ -250,4 +250,67 @@ describe('POST /api/admin/plugin-config', () => {
       where: (t, { eq }) => eq(t.name, `plugin:${pluginId}`),
     })).toBeUndefined();
   });
+
+  it('returns 403 for non-admin users and 400 for GET inactive plugin or malformed tokens', async () => {
+    await testDb.insert(schema.users).values({
+      uid: 2,
+      name: 'sub',
+      password: 'hash',
+      mail: 'sub@example.com',
+      screenName: 'Sub',
+      created: 1_700_000_000,
+      activated: 0,
+      logged: 0,
+      group: 'subscriber',
+      authCode: 'sub-auth',
+    });
+    const subCookie = await makeAuthCookie(testDb, 2, 'sub-auth', SECRET);
+    const forbidden = await POST({
+      request: new Request('https://example.com/api/admin/plugin-config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: subCookie, origin: 'https://example.com' },
+        body: JSON.stringify({ plugin: 'typecho-plugin-test', settings: {} }),
+      }),
+    } as any);
+    expect(forbidden.status).toBe(403);
+
+    registerPlugin('typecho-plugin-inactive-get', {
+      id: 'typecho-plugin-inactive-get',
+      name: 'Inactive Get',
+      config: { key: { type: 'text', label: 'Key' } },
+    });
+    const adminCookie = await makeAuthCookie(testDb, 1, AUTH_CODE, SECRET);
+    const inactiveRes = await GET({
+      request: new Request('https://example.com/api/admin/plugin-config?id=typecho-plugin-inactive-get', {
+        headers: { cookie: adminCookie },
+      }),
+      url: new URL('https://example.com/api/admin/plugin-config?id=typecho-plugin-inactive-get'),
+    } as any);
+    expect(inactiveRes.status).toBe(400);
+
+    registerPlugin('typecho-plugin-token-check', {
+      id: 'typecho-plugin-token-check',
+      name: 'Token Check',
+      config: { tokens: { type: 'tokens', label: 'Tokens', default: [] } },
+    });
+    await testDb.insert(schema.options).values({
+      name: 'activatedPlugins',
+      user: 0,
+      value: JSON.stringify(['typecho-plugin-test', 'typecho-plugin-token-check']),
+    }).onConflictDoUpdate({
+      target: [schema.options.user, schema.options.name],
+      set: { value: JSON.stringify(['typecho-plugin-test', 'typecho-plugin-token-check']) },
+    });
+    const badTokenRes = await POST({
+      request: new Request('https://example.com/api/admin/plugin-config', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: adminCookie, origin: 'https://example.com' },
+        body: JSON.stringify({
+          plugin: 'typecho-plugin-token-check',
+          settings: { tokens: [{ id: 't1', token: 'too-short' }] },
+        }),
+      }),
+    } as any);
+    expect(badTokenRes.status).toBe(400);
+  });
 });

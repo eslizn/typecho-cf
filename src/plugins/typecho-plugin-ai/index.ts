@@ -9,11 +9,10 @@ import type {
   PluginRouteClaim,
   PluginRouteResult,
 } from 'typecho/plugin-sdk';
-import { AI_ERROR_CODES } from './errors';
 import { createAiChatService } from './chat';
 import {
+  authenticateBearer,
   handleAiHttpRequest,
-  hasValidBearerToken,
   isAiHttpEndpointPath,
   isAiHttpRoutePath,
   openAiErrorResponse,
@@ -214,20 +213,21 @@ export default function init({
         return response ? { handled: true, response } : result;
       }
 
+      const authError = authenticateBearer(
+        extra.request,
+        config.http.tokens.map(entry => entry.token),
+      );
+      if (authError) {
+        return { handled: true, response: authError };
+      }
+
       const { service, reason } = resolveRuntimeService(extra.capabilityRuntime, pluginId);
       if (!service) {
         console.error({ event: 'ai_http_capability_unavailable', reason, path: extra.path });
-        // An authenticated caller gets the concrete resolution failure so the
-        // surface is diagnosable; an anonymous or unauthenticated probe only
-        // learns that the endpoint cannot answer.
-        const authorized = hasValidBearerToken(
-          extra.request,
-          config.http.tokens.map(entry => entry.token),
-        );
         const response = openAiErrorResponse(
           'The AI capability is unavailable.',
           'server_error',
-          authorized ? reason : AI_ERROR_CODES.noAvailableModel,
+          reason,
           503,
         );
         return { handled: true, response };
@@ -237,6 +237,7 @@ export default function init({
         path: extra.path,
         config,
         service,
+        authenticated: true,
       });
       return response ? { handled: true, response } : result;
     },

@@ -22,7 +22,10 @@ describe('users/logout endpoint (G1-1)', () => {
 
   it('POST clears auth cookies', async () => {
     const response = await POST({
-      request: new Request('https://example.com/api/users/logout', { method: 'POST' }),
+      request: new Request('https://example.com/api/users/logout', {
+        method: 'POST',
+        headers: { Origin: 'https://example.com' },
+      }),
       locals: {},
     } as any);
     expect(response.status).toBe(302);
@@ -34,7 +37,10 @@ describe('users/logout endpoint (G1-1)', () => {
 
   it('POST omits Secure for plain http (dev mode)', async () => {
     const response = await POST({
-      request: new Request('http://localhost:4321/api/users/logout', { method: 'POST' }),
+      request: new Request('http://localhost:4321/api/users/logout', {
+        method: 'POST',
+        headers: { Origin: 'http://localhost:4321' },
+      }),
       locals: {},
     } as any);
     expect(response.headers.get('Set-Cookie') || '').not.toContain('Secure');
@@ -42,7 +48,10 @@ describe('users/logout endpoint (G1-1)', () => {
 
   it('POST emits Secure for https', async () => {
     const response = await POST({
-      request: new Request('https://example.com/api/users/logout', { method: 'POST' }),
+      request: new Request('https://example.com/api/users/logout', {
+        method: 'POST',
+        headers: { Origin: 'https://example.com' },
+      }),
       locals: {},
     } as any);
     expect(response.headers.get('Set-Cookie') || '').toContain('Secure');
@@ -60,18 +69,30 @@ describe('users/logout endpoint (G1-1)', () => {
     expect(response.headers.get('Set-Cookie')).toBeNull();
   });
 
+  it('POST rejects logout when both Origin and Referer are missing', async () => {
+    const response = await POST({
+      request: new Request('https://example.com/api/users/logout', { method: 'POST' }),
+      locals: {},
+    } as any);
+    expect(response.status).toBe(403);
+    expect(response.headers.get('Set-Cookie')).toBeNull();
+  });
+
   it('runs user:logout after a same-origin POST', async () => {
     const pluginId = 'logout-hook-test';
     const calls: Request[] = [];
     addHook('user:logout', pluginId, ({ request }: { request: Request }) => calls.push(request));
     try {
-      const request = new Request('https://example.com/api/users/logout', { method: 'POST' });
+      const request = new Request('https://example.com/api/users/logout', {
+        method: 'POST',
+        headers: { Origin: 'https://example.com' },
+      });
       const response = await POST({
         request,
         locals: {
           _typechoCore: {
             db: null,
-            options: {},
+            options: { siteUrl: 'https://example.com' },
             pluginCtx: { activatedPlugins: new Set([pluginId]) },
           },
         },

@@ -99,7 +99,9 @@ function readLocalSlot(value: unknown): TaskLocalSlot | null {
   return { year, month, day, hour, minute, weekday, timezone };
 }
 
+const TEXT_ENCODER = new TextEncoder();
 const MAX_PAYLOAD_NESTING_DEPTH = 64;
+const BOOLEAN_EXEMPTION_KEY_PATTERN = /^(has|is|require)[A-Z]/;
 
 const FORBIDDEN_EXACT_PAYLOAD_KEYS = new Set([
   'password',
@@ -114,6 +116,7 @@ const FORBIDDEN_EXACT_PAYLOAD_KEYS = new Set([
   'csrftoken',
   'xsrf',
   'xsrftoken',
+  'token',
   'accesstoken',
   'refreshtoken',
   'idtoken',
@@ -123,10 +126,14 @@ const FORBIDDEN_EXACT_PAYLOAD_KEYS = new Set([
   'sessionid',
   'authcode',
   'apikey',
+  'credential',
+  'credentials',
   'secret',
   'secretkey',
   'clientsecret',
   'privatekey',
+  'signingkey',
+  'encryptionkey',
   'headers',
   'requestheaders',
   'rawheaders',
@@ -141,6 +148,7 @@ const FORBIDDEN_SUFFIX_PAYLOAD_KEYS = [
   'authorization',
   'csrftoken',
   'xsrftoken',
+  'token',
   'accesstoken',
   'refreshtoken',
   'bearertoken',
@@ -148,22 +156,24 @@ const FORBIDDEN_SUFFIX_PAYLOAD_KEYS = [
   'sessiontoken',
   'authcode',
   'apikey',
+  'credential',
+  'credentials',
+  'secret',
   'secretkey',
   'clientsecret',
   'privatekey',
+  'signingkey',
+  'encryptionkey',
   'requestheaders',
   'rawheaders',
 ] as const;
 
-export function isSensitivePayloadKey(key: string): boolean {
-  const normalized = key.trim().toLowerCase().replace(/[-_\s]+/g, '');
+export function isSensitivePayloadKey(key: string, value?: unknown): boolean {
+  const trimmed = key.trim();
+  const normalized = trimmed.toLowerCase().replace(/[-_\s]+/g, '');
   if (!normalized) return false;
   if (FORBIDDEN_EXACT_PAYLOAD_KEYS.has(normalized)) return true;
-  if (
-    normalized.startsWith('has')
-    || normalized.startsWith('is')
-    || normalized.startsWith('require')
-  ) {
+  if (typeof value === 'boolean' && BOOLEAN_EXEMPTION_KEY_PATTERN.test(trimmed)) {
     return false;
   }
   return FORBIDDEN_SUFFIX_PAYLOAD_KEYS.some(suffix => normalized.endsWith(suffix));
@@ -203,10 +213,50 @@ function assertJsonValue(value: unknown, ancestors: Set<object>, depth = 0): voi
     }
     const record = value as Record<string, unknown>;
     for (const key of Object.keys(record)) {
-      if (isSensitivePayloadKey(key)) {
+      const child = record[key];
+      if (isSensitivePayloadKey(key, child)) {
         throw new TypeError(`Task payload must not contain sensitive field "${key}"`);
       }
-      assertJsonValue(record[key], ancestors, depth + 1);
+      assertJsonValue(child, ancestors, depth + 1);
+    }
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function assertPreSerializeStructure(value: unknown, ancestors: Set<object>, depth = 0): void {
+  if (depth > MAX_PAYLOAD_NESTING_DEPTH) {
+    throw new RangeError(`Task payload exceeds maximum nesting depth of ${MAX_PAYLOAD_NESTING_DEPTH}`);
+  }
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError('Task payload contains a non-finite number');
+    return;
+  }
+  if (typeof value !== 'object') {
+    throw new TypeError('Task payload contains a value that is not JSON serializable');
+  }
+  if (ancestors.has(value)) {
+    throw new TypeError('Task payload must not contain a circular reference');
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null && !Array.isArray(value)) {
+    throw new TypeError('Task payload must contain only JSON values');
+  }
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      for (const item of value) assertPreSerializeStructure(item, ancestors, depth + 1);
+      return;
+    }
+    for (const symbol of Object.getOwnPropertySymbols(value)) {
+      if (Object.prototype.propertyIsEnumerable.call(value, symbol)) {
+        throw new TypeError('Task payload must not contain symbol properties');
+      }
+    }
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      assertPreSerializeStructure(record[key], ancestors, depth + 1);
     }
   } finally {
     ancestors.delete(value);
@@ -214,6 +264,8 @@ function assertJsonValue(value: unknown, ancestors: Set<object>, depth = 0): voi
 }
 
 function normalizePayload(value: unknown): unknown {
+  assertPreSerializeStructure(value, new Set<object>());
+
   let serialized: string | undefined;
   try {
     serialized = JSON.stringify(value);
@@ -224,18 +276,19 @@ function normalizePayload(value: unknown): unknown {
     throw new TypeError('Task payload must be JSON serializable');
   }
 
-  const bytes = new TextEncoder().encode(serialized).byteLength;
+  const bytes = TEXT_ENCODER.encode(serialized).byteLength;
   if (bytes > MAX_TASK_PAYLOAD_BYTES) {
     throw new RangeError(`Task payload exceeds ${MAX_TASK_PAYLOAD_BYTES} UTF-8 bytes`);
   }
 
-  assertJsonValue(value, new Set<object>());
-
+  let parsed: unknown;
   try {
-    return JSON.parse(serialized) as unknown;
+    parsed = JSON.parse(serialized) as unknown;
   } catch {
     throw new TypeError('Task payload must be valid JSON');
   }
+  assertJsonValue(parsed, new Set<object>());
+  return parsed;
 }
 
 export function parseTaskEnvelope(input: unknown): TaskEnvelope {

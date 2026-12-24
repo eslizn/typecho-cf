@@ -340,4 +340,43 @@ describe('POST /api/admin/options', () => {
     expect(res.status).toBe(302);
     expect(res.headers.get('location')).toBe('/admin/options-general');
   });
+
+  it('ignores _page values outside the options pages allowlist when Referer is absent', async () => {
+    const admin = await testDb.query.users.findFirst();
+    const token = await generateAuthToken(admin!.uid, TEST_AUTH_CODE, TEST_SECRET);
+    const [uid, hash] = token.split(':');
+    const req = new Request('https://example.com/api/admin/options', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `__typecho_uid=${uid}; __typecho_authCode=${hash}`,
+        origin: 'https://example.com',
+      },
+      body: new URLSearchParams({ title: 'Safe', _page: '/admin/options-x/../../evil' }).toString(),
+    });
+    const res = await POST({ request: req, locals: {} } as any);
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/admin/options-general');
+  });
+
+  it('rejects frontPage referencing a nonexistent page cid and accepts an existing page', async () => {
+    const badReq = await makeAdminRequest(
+      testDb,
+      { frontPageMode: 'page', frontPageCid: '999' },
+      'https://example.com/admin/options-reading',
+    );
+    expect((await POST({ request: badReq, locals: {} } as any)).status).toBe(400);
+    expect(await getOption(testDb, 'frontPage')).toBeNull();
+
+    await testDb.insert(schema.contents).values({
+      cid: 42, title: 'Home', slug: 'home', type: 'page', status: 'publish',
+    });
+    const okReq = await makeAdminRequest(
+      testDb,
+      { frontPageMode: 'page', frontPageCid: '42' },
+      'https://example.com/admin/options-reading',
+    );
+    expect((await POST({ request: okReq, locals: {} } as any)).status).toBe(302);
+    expect(await getOption(testDb, 'frontPage')).toBe('page:42');
+  });
 });

@@ -80,6 +80,11 @@
       }
     }
 
+    const colonRe = /\s*:/y;
+    const numberRe = /(?:0[xob][0-9a-f]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:e[+-]?\d+)?n?)/iy;
+    const nextNonSpaceRe = /\s*(.)/y;
+    const operatorRe = /(?:[=+\-*/%!<>?&|^~]|\.{2,3})+/y;
+
     while (index < source.length) {
       const current = source[index];
       if (current === '\n') {
@@ -137,14 +142,16 @@
       if (current === '"' || current === "'" || (current === '`' && (normalized === 'javascript' || normalized === 'typescript'))) {
         const next = readQuoted(source, index, current);
         const value = source.slice(index, next);
-        const followsColon = /^\s*:/.test(source.slice(next));
+        colonRe.lastIndex = next;
+        const followsColon = colonRe.test(source);
         appendToken(normalized === 'json' && followsColon ? 'property' : 'string', value);
         index = next;
         continue;
       }
 
       if (/\d/.test(current) && (index === 0 || !/[A-Za-z0-9_$]/.test(source[index - 1]))) {
-        const match = source.slice(index).match(/^(?:0[xob][0-9a-f]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:e[+-]?\d+)?n?)/i);
+        numberRe.lastIndex = index;
+        const match = numberRe.exec(source);
         if (match) {
           appendToken('number', match[0]);
           index += match[0].length;
@@ -156,7 +163,8 @@
         let next = index + 1;
         while (/[A-Za-z0-9_$]/.test(source[next] || '')) next += 1;
         const word = source.slice(index, next);
-        const following = source.slice(next).match(/^\s*(.)/)?.[1];
+        nextNonSpaceRe.lastIndex = next;
+        const following = nextNonSpaceRe.exec(source)?.[1];
         const kind = literals.has(word)
           ? 'literal'
           : languageKeywords.has(word)
@@ -173,7 +181,8 @@
       }
 
       if (/[=+\-*/%!<>?&|^~]/.test(current)) {
-        const match = source.slice(index).match(/^(?:[=+\-*/%!<>?&|^~]|\.{2,3})+/)?.[0];
+        operatorRe.lastIndex = index;
+        const match = operatorRe.exec(source)?.[0];
         if (match) {
           appendToken('operator', match);
           index += match.length;

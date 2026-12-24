@@ -223,4 +223,29 @@ describe('task envelope', () => {
     });
     expect(envelope.payload).toEqual({ cid: 42, hasPassword: true, isPasswordProtected: false, maxTokens: 512 });
   });
+
+  it('rejects non-boolean prefix bypasses, expanded sensitive suffixes, and getter TOCTOU payloads', () => {
+    for (const payload of [
+      { issueApiKey: 'sk-123' },
+      { hasPassword: 'plain-password' },
+      { webhookSecret: 'whsec_123' },
+      { credentials: 'secret' },
+      { signingKey: 'priv' },
+      { encryptionKey: 'key' },
+      { apiToken: 'tok' },
+    ]) {
+      expect(() => createTaskEnvelope({ ...validEnvelope, payload })).toThrow(/sensitive field/i);
+    }
+
+    let reads = 0;
+    const tricky: Record<string, unknown> = {};
+    Object.defineProperty(tricky, 'meta', {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return reads === 1 ? 'safe' : { password: 'leaked' };
+      },
+    });
+    expect(() => createTaskEnvelope({ ...validEnvelope, payload: tricky })).toThrow(/sensitive field/i);
+  });
 });

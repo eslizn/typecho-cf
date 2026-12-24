@@ -5,6 +5,7 @@
  * The single source of truth is `src/db/schema.ts`.
  */
 
+import type { SQL } from 'drizzle-orm';
 import { getTableConfig, SQLiteSyncDialect, type SQLiteTable, type SQLiteColumn } from 'drizzle-orm/sqlite-core';
 import * as schema from '@/db/schema';
 import { contentsFtsSql } from '@/lib/fulltext';
@@ -67,10 +68,10 @@ function buildCreateIndexes(table: SQLiteTable): string[] {
     const cols = idx.config.columns
       .map((c) => {
         // IndexColumn can be SQLiteColumn or SQL
-        if ('name' in c && typeof (c as any).name === 'string') {
+        if ('name' in c && typeof (c as { name?: unknown }).name === 'string') {
           return escName((c as SQLiteColumn).name);
         }
-        return String(c);
+        return dialect.sqlToQuery(c as SQL, 'indexes').sql;
       })
       .join(', ');
 

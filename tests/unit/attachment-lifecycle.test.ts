@@ -107,4 +107,34 @@ describe('deleteAttachments()', () => {
     }));
     expect(await db.query.contents.findFirst({ where: (t, { eq }) => eq(t.cid, row.cid) })).toBeUndefined();
   });
+
+  it('cleans up comments, fields, relationships, refuses unsafe R2 keys, and invalidates site cache', async () => {
+    const actor = await seedAdmin(db, { secret: 'secret', authCode: 'code' });
+    await db.insert(schema.options).values({ name: 'cacheVersion', user: 0, value: '1' });
+    const row = await attachment(actor.uid, 'unsafe-path', JSON.stringify({ path: '../escape.jpg' }));
+    await db.insert(schema.comments).values({ cid: row.cid, author: 'Alice', text: 'Hi', status: 'approved' });
+    await db.insert(schema.fields).values({ cid: row.cid, name: 'alt', type: 'str', str_value: 'Alt text' });
+    await db.insert(schema.relationships).values({ cid: row.cid, mid: 1 });
+    const bucket = { delete: vi.fn().mockResolvedValue(undefined) };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await deleteAttachments({
+      db: db as any,
+      bucket: bucket as any,
+      pluginCtx: { activatedPlugins: new Set() },
+      actor: { uid: actor.uid, group: actor.group, user: actor },
+      request: new Request('https://example.com/api/admin/media-batch', { method: 'POST' }),
+      options: { siteUrl: 'https://example.com' } as any,
+    }, [row.cid]);
+
+    expect(result.deleted).toEqual([row.cid]);
+    expect(result.orphanRisk).toEqual([row.cid]);
+    expect(bucket.delete).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ reason: 'metadata_path_invalid' }));
+    expect(await db.select().from(schema.comments)).toHaveLength(0);
+    expect(await db.select().from(schema.fields)).toHaveLength(0);
+    expect(await db.select().from(schema.relationships)).toHaveLength(0);
+    const cacheRow = await db.query.options.findFirst({ where: (t, { eq }) => eq(t.name, 'cacheVersion') });
+    expect(cacheRow?.value).not.toBe('1');
+  });
 });

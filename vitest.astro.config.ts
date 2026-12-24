@@ -6,6 +6,8 @@ type AstroViteConfigWithVitest = Parameters<typeof getViteConfig>[0] & {
     name: string;
     environment: 'node';
     globals: boolean;
+    globalSetup: string[];
+    setupFiles: string[];
     include: string[];
   };
 };
@@ -26,6 +28,8 @@ const astroVitestConfig: AstroViteConfigWithVitest = {
     name: 'astro-templates',
     environment: 'node',
     globals: true,
+    globalSetup: ['./tests/global-teardown.ts'],
+    setupFiles: ['./tests/setup.ts'],
     include: ['tests/astro/**/*.test.ts'],
   },
   resolve: {

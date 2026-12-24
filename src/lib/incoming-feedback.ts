@@ -47,6 +47,16 @@ export async function saveIncomingFeedback(
   }
   const sourceUrl = normalizeHttpUrl(input.url);
   if (!sourceUrl || !input.author.trim() || !input.text.trim()) return new Response('invalid-feedback', { status: 400 });
+  // Check duplicates before making an outbound verification request to avoid
+  // amplifying repeated spam submissions into unnecessary network traffic.
+  const duplicate = await db.query.comments.findFirst({
+    columns: { coid: true },
+    where: (comments, { and, eq }) => and(
+      eq(comments.cid, input.cid), eq(comments.type, input.type), eq(comments.url, sourceUrl),
+    ),
+  });
+  if (duplicate) return new Response('duplicate-feedback', { status: 409 });
+
   // Confirm the source page actually links back to the target. Feedback that
   // cannot be verified is rejected outright (nothing is written): a pingback
   // is supposed to prove the backlink, and storing unverified rows would only
@@ -64,13 +74,6 @@ export async function saveIncomingFeedback(
   const verified = await verifyFeedbackSource(sourceUrl, targetUrl);
   if (!verified) return new Response('source-not-verified', { status: 403 });
 
-  const duplicate = await db.query.comments.findFirst({
-    columns: { coid: true },
-    where: (comments, { and, eq }) => and(
-      eq(comments.cid, input.cid), eq(comments.type, input.type), eq(comments.url, sourceUrl),
-    ),
-  });
-  if (duplicate) return new Response('duplicate-feedback', { status: 409 });
   const now = Math.floor(Date.now() / 1000);
   const baseline: Record<string, unknown> = {
     cid: input.cid, created: now, author: input.author.slice(0, 150), authorId: 0,
@@ -92,22 +95,34 @@ export async function saveIncomingFeedback(
   const text = String(value.text || '').slice(0, 10_000);
   const author = String(value.author || '').slice(0, 150);
   const mail = String(value.mail || '').slice(0, 150);
-  const url = String(value.url || '').slice(0, 255);
+  const rawFilteredUrl = String(value.url || '').slice(0, 255);
+  const url = (rawFilteredUrl ? normalizeHttpUrl(rawFilteredUrl) : null) || sourceUrl;
   const agent = String(value.agent || '').slice(0, 255);
-  const insertStatement = db.insert(schema.comments).values({
-    cid: input.cid, created: now, author, authorId: 0,
-    ownerId: content.authorId || 0, mail, url,
-    ip: input.ip, agent, text, type: input.type, status, parent: 0,
-  }).returning({ coid: schema.comments.coid });
+  const ownerId = content.authorId || 0;
+  const insertStatement = db.insert(schema.comments)
+    .select(sql`
+      SELECT NULL, ${input.cid}, ${now}, ${author}, 0, ${ownerId}, ${mail}, ${url},
+        ${input.ip}, ${agent}, ${text}, ${input.type}, ${status}, 0
+      WHERE EXISTS (
+        SELECT 1 FROM ${schema.contents}
+        WHERE ${schema.contents.cid} = ${input.cid}
+          AND ${schema.contents.type} IN ('post', 'page')
+          AND ${schema.contents.status} = 'publish'
+      )
+    `)
+    .returning({ coid: schema.comments.coid });
   // Feedback and its approved counter must commit together, just like a
   // normal comment. A failed counter update must not leave a saved row.
   const [inserted] = status === 'approved'
     ? await db.batch([
       insertStatement,
-      db.update(schema.contents).set({ commentsNum: sql`${schema.contents.commentsNum} + 1` })
+      db.update(schema.contents).set({ commentsNum: sql`COALESCE(${schema.contents.commentsNum}, 0) + 1` })
         .where(eq(schema.contents.cid, input.cid)),
     ])
     : await db.batch([insertStatement]);
+  if (!inserted[0]?.coid) {
+    return new Response('not-found', { status: 404 });
+  }
   // Approved feedback changes public comment output and commentsNum, exactly
   // like a normal comment write.
   if (status === 'approved') {
@@ -120,5 +135,5 @@ export async function saveIncomingFeedback(
     row,
     { capabilityRuntime: pluginCtx.capabilityRuntime },
   );
-  return inserted[0]?.coid || 0;
+  return inserted[0].coid;
 }

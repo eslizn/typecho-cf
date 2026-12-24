@@ -314,7 +314,7 @@ function invalidateAccessToken(config: WeChatMpConfig): void {
 }
 
 function isInvalidAccessTokenError(error: unknown): boolean {
-  return error instanceof WeChatApiError && (error.errcode === 40001 || error.errcode === 42001);
+  return error instanceof WeChatApiError && (error.errcode === 40001 || error.errcode === 40014 || error.errcode === 42001);
 }
 
 async function getAccessTokenCached(config: WeChatMpConfig, i18n?: I18n, forceRefresh = false): Promise<string> {
@@ -654,9 +654,9 @@ async function updateDraft(accessToken: string, mediaId: string, article: WeChat
 }
 
 function isStaleDraftError(error: unknown): boolean {
-  if (!(error instanceof WeChatApiError)) return false;
-  if ([40007, 40008].includes(Number(error.errcode))) return true;
-  return /media_id|草稿|draft|not\s*exist|invalid/i.test(error.message);
+  if (!(error instanceof WeChatApiError) || isInvalidAccessTokenError(error)) return false;
+  if ([40007, 40008, 40050, 53503].includes(Number(error.errcode))) return true;
+  return /invalid\s+media_id|media_id.*(?:not\s*exist|invalid)|draft.*(?:not\s*exist|deleted)|草稿.*(?:不存在|已删除)/i.test(error.message);
 }
 
 async function mapWithConcurrency<T, R>(items: readonly T[], limit: number, map: (item: T) => Promise<R>): Promise<R[]> {
@@ -834,12 +834,26 @@ interface ManagePostTitleActionPost {
   text?: string | null;
 }
 
+const cachedConfigByOptions = new WeakMap<object, WeChatMpConfig>();
+const IMAGE_SYNTAX_HINT_PATTERN = /!\[|<img\b|\[[^\]]+\]\[|\[[^\]]+\]:/i;
+
+function getCachedConfig(options?: Record<string, unknown>): WeChatMpConfig {
+  if (!options) return getConfig(options);
+  const cached = cachedConfigByOptions.get(options);
+  if (cached) return cached;
+  const parsed = getConfig(options);
+  cachedConfigByOptions.set(options, parsed);
+  return parsed;
+}
+
 export function canRenderSyncTitleAction(post?: ManagePostTitleActionPost, options?: Record<string, unknown>): post is ManagePostTitleActionPost & { cid: number } {
   const cid = Number(post?.cid);
   if (!Number.isInteger(cid) || cid <= 0) return false;
   if (post?.type && !['post', 'post_draft'].includes(post.type)) return false;
-  if (extractImageUrls(renderWeChatHtml(post?.text || '')).length > 0) return true;
-  return !!getConfig(options).defaultCoverUrl;
+  if (getCachedConfig(options).defaultCoverUrl) return true;
+  const text = post?.text || '';
+  if (!IMAGE_SYNTAX_HINT_PATTERN.test(text)) return false;
+  return extractImageUrls(renderWeChatHtml(text)).length > 0;
 }
 
 function titleActionButton(cid: number, i18n?: I18n): string {

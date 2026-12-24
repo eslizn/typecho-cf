@@ -158,6 +158,10 @@ export function resetCacheVersionMemo(): void {
  * Admin, API and upload paths are never eligible even if a custom pattern
  * would match them (defense in depth against pathological patterns).
  */
+function isNeverCacheablePath(candidate: string): boolean {
+  return candidate.startsWith('/admin') || candidate.startsWith('/api/') || candidate.startsWith('/usr/');
+}
+
 export function isCacheablePublicPath(
   path: string,
   options: {
@@ -168,8 +172,18 @@ export function isCacheablePublicPath(
     frontArchive?: number | string | null;
   },
 ): boolean {
+  // URL pathnames are percent-encoded; patterns retain Unicode literals, so
+  // test guards against raw, collapsed, and decoded variants.
+  const matchPath = decodePathnameForMatching(path);
+  const collapsed = path.replace(/\/+/g, '/');
+  const collapsedMatch = matchPath.replace(/\/+/g, '/');
   // Hard guard: admin/API/uploads are never cached.
-  if (path.startsWith('/admin') || path.startsWith('/api/') || path.startsWith('/usr/')) return false;
+  if (
+    isNeverCacheablePath(path)
+    || isNeverCacheablePath(collapsed)
+    || isNeverCacheablePath(matchPath)
+    || isNeverCacheablePath(collapsedMatch)
+  ) return false;
 
   // Index (including /page/N/ which the middleware normalizes to '/').
   if (path === '/') return true;
@@ -177,9 +191,6 @@ export function isCacheablePublicPath(
 
   // Content URLs derived from the configured permalink patterns. Defaults
   // mirror options-input.ts so a fresh install behaves like the presets.
-  // URL pathnames are percent-encoded; patterns retain Unicode literals, so
-  // test against a decoded copy.
-  const matchPath = decodePathnameForMatching(path);
   const postPattern = compilePermalinkPattern(options.permalinkPattern ?? DEFAULT_PERMALINK_PATTERNS.post, 'post');
   const pagePattern = compilePermalinkPattern(options.pagePattern ?? DEFAULT_PERMALINK_PATTERNS.page, 'page');
   const categoryPattern = compilePermalinkPattern(options.categoryPattern ?? DEFAULT_PERMALINK_PATTERNS.category, 'category');
@@ -188,7 +199,7 @@ export function isCacheablePublicPath(
   // Fixed public archive surfaces.
   if (isDateArchivePath(path) || ATTACHMENT_PATH.test(path)) return true;
   if (path.startsWith('/tag/') || path.startsWith('/author/') || path.startsWith('/search/')) return true;
-  if (path.startsWith('/feed') || path.endsWith('/feed.xml')) return true;
+  if (path === '/feed' || path.startsWith('/feed/') || path.endsWith('/feed.xml')) return true;
   if (path === '/sitemap.xml' || path === '/robots.txt') return true;
   if (/^\/sitemap\/[1-9]\d*\.xml$/.test(path)) return true;
 
@@ -206,12 +217,9 @@ export async function bumpCacheVersion(db: Database): Promise<void> {
     })
     .returning({ value: schema.options.value });
   const stamp = updated?.value ?? '1';
-  // Best-effort local memo update so the writer sees its own bump on
-  // subsequent reads within the same isolate (other PoPs will refresh
-  // after their memo expires — see CACHE_VERSION_MEMO_TTL_MS).
-  versionMemoGeneration += 1;
-  cachedVersion = stamp;
-  cachedVersionAt = Date.now();
+  // Reuse recordCacheVersion so out-of-order concurrent bumps cannot regress
+  // the local memo and invalidate pending pre-write reads.
+  recordCacheVersion(stamp);
   advanceOptionsSnapshotGeneration();
 }
 

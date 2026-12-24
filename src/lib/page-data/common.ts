@@ -1,8 +1,9 @@
-import { inArray } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { schema, type Database } from '@/db';
 import { loadSidebarData, loadNavPages, type SidebarData } from '@/lib/sidebar';
 import { createThemeI18n, loadThemeConfig } from '@/lib/theme';
 import { buildPermalink, buildCategoryLink } from '@/lib/content';
+import { buildCategoryDirectoryMap } from '@/lib/category-tree';
 import { renderContentExcerpt } from '@/lib/markdown';
 import type { RequestContext } from '@/lib/context';
 import { applyFilterSafely } from '@/lib/plugin';
@@ -12,6 +13,42 @@ import { createI18n, type I18n } from '@/lib/i18n';
 import { coreCatalogs } from '@/i18n/catalogs';
 import type { PostListItem } from '@/lib/theme-props';
 import { chunkArray, D1_SAFE_IN_LIST_SIZE } from '@/lib/d1-limits';
+
+const DIRECTORY_MAP_CACHE_MAX = 8;
+const directoryMapCache = new Map<string, Map<number, string>>();
+
+/** Load category directory paths with bounded per-cacheVersion isolate memoization. */
+export async function loadCachedCategoryDirectoryMap(
+  db: Database,
+  cacheVersion?: string | number | null,
+): Promise<Map<number, string>> {
+  const versionKey = cacheVersion === undefined || cacheVersion === null ? '' : String(cacheVersion).trim();
+  if (versionKey) {
+    const cached = directoryMapCache.get(versionKey);
+    if (cached) return cached;
+  }
+  const allCats = await db
+    .select({
+      mid: schema.metas.mid,
+      name: schema.metas.name,
+      slug: schema.metas.slug,
+      parent: schema.metas.parent,
+      order: schema.metas.order,
+    })
+    .from(schema.metas)
+    .where(eq(schema.metas.type, 'category'));
+  const map = buildCategoryDirectoryMap(allCats);
+  if (versionKey) {
+    if (directoryMapCache.has(versionKey)) directoryMapCache.delete(versionKey);
+    directoryMapCache.set(versionKey, map);
+    while (directoryMapCache.size > DIRECTORY_MAP_CACHE_MAX) {
+      const oldest = directoryMapCache.keys().next().value;
+      if (oldest === undefined) break;
+      directoryMapCache.delete(oldest);
+    }
+  }
+  return map;
+}
 
 export type ContentRow = typeof schema.contents.$inferSelect;
 export type CommentRow = typeof schema.comments.$inferSelect;

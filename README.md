@@ -14,7 +14,7 @@
 
 **管理后台**：文章 & 页面编辑管理、评论审核、媒体管理（R2 拖放上传）、用户管理（5 种角色）、主题切换、插件管理（启用/禁用/配置）、任务队列观测、全站设置、安装向导
 
-**系统**：主题系统（npm 包分发）、插件系统（30+ 已接入 Hook，支持懒加载）、PHP 版 Typecho 数据迁移工具、PBKDF2-SHA256 认证、CSRF 防护、安全响应头、请求体限额、R2 上传类型校验
+**系统**：主题系统（npm 包分发）、插件系统（70+ 已接入 Hook，支持懒加载）、PHP 版 Typecho 数据迁移工具、PBKDF2-SHA256 认证、CSRF 防护、安全响应头、请求体限额、R2 上传类型校验
 
 ---
 
@@ -39,7 +39,7 @@ Workers Builds 通过根目录的 `.node-version` 选择 Node.js LTS。若已有
 ### 前置要求
 
 - Node.js **26.x LTS**，`.node-version` 固定主版本 `26`，CI 与 Cloudflare Workers Builds 读取同一文件
-- [pnpm](https://pnpm.io) **12.21.0**（`npm install -g pnpm@12.21.0`；由 `packageManager` 锁定，CI 使用同一版本）
+- [pnpm](https://pnpm.io) **12.23.0**（`npm install -g pnpm@12.23.0`；由 `packageManager` 锁定，CI 使用同一版本）
 - Cloudflare 帐号（仅部署到 Cloudflare 时需要）
 
 ### 本地开发
@@ -133,9 +133,10 @@ Cloudflare account ID 与 API token；这些值保存在站点数据库的插件
 | `pnpm run ops db studio` | 启动 Drizzle Studio |
 | `pnpm run ops db migrate` | 迁移 PHP Typecho 数据（`--target local\|cloudflare`、`--dry-run`） |
 | `pnpm run ops user reset-password` | 重置用户密码（`--target local\|cloudflare`） |
-| `pnpm run lint` | 类型感知静态检查（TS / Astro 含内联脚本 / 测试 / 脚本） |
+| `pnpm run lint` | 类型感知静态检查（TS / Astro 含内联脚本 / 测试 / 脚本；缺 `worker-configuration.d.ts` 时自动先生成） |
 | `pnpm run typecheck` | 生成 Workers / Astro 类型并运行 TypeScript 检查 |
-| `pnpm run test` | 运行所有测试 |
+| `pnpm run test` | 运行单元与集成测试（不含 `tests/astro/**`） |
+| `pnpm run test:astro` | 运行 Astro Container 模板渲染测试（`tests/astro/**`） |
 | `pnpm run test:watch` | 监听模式运行测试 |
 | `pnpm run test:coverage` | 生成覆盖率报告 |
 
@@ -172,6 +173,7 @@ pnpm run ops db migrate --target local --dry-run \
 |------|------|--------|
 | `--source`, `-s` | 源 SQLite 数据库路径 | （必填） |
 | `--uploads`, `-u` | 源 `usr/uploads/` 目录；省略时只迁移数据库 | （可选） |
+| `--target`, `-t` | 迁移目标：`local` 或 `cloudflare` | `local` |
 | `--prefix` | 源表前缀 | `typecho_` |
 | `--dry-run`, `-n` | 预览模式 | `false` |
 | `--site-url` | 新站点 URL（用于重写附件 URL） | — |

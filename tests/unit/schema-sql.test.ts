@@ -27,8 +27,8 @@ describe('generateCreateSQL', () => {
     const stmts = generateCreateSQL();
 
     const uniqueIndexes = stmts.filter(s => s.startsWith('CREATE UNIQUE INDEX'));
-    // Core unique indexes plus reset token hash, metas, and non-revision slugs.
-    expect(uniqueIndexes.length).toBe(8);
+    // Core unique indexes plus reset token hash, metas, non-revision slugs, and lower(screenName).
+    expect(uniqueIndexes.length).toBe(9);
 
     const indexNames = uniqueIndexes.map(s => {
       const match = s.match(/`(typecho_\w+)`/);
@@ -36,6 +36,14 @@ describe('generateCreateSQL', () => {
     });
     expect(indexNames).toContain('typecho_users_name');
     expect(indexNames).toContain('typecho_users_mail');
+    expect(indexNames).toContain('typecho_users_screenName');
+    expect(
+      uniqueIndexes.some(s => (
+        s.includes('typecho_users_screenName')
+        && /lower\(`screenName`\)/i.test(s)
+        && !s.includes('typecho_users.screenName')
+      )),
+    ).toBe(true);
     expect(stmts.some(s => s.includes('typecho_contents_slug'))).toBe(true);
     expect(indexNames).toContain('typecho_relationships_cid_mid');
     expect(indexNames).toContain('typecho_options_user_name');

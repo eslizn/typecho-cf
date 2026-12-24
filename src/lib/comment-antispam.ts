@@ -1,3 +1,5 @@
+import { safeJsonForScript } from '@/lib/escape';
+
 /**
  * Upstream Typecho-style client-side comment anti-spam token assembly.
  *
@@ -22,6 +24,6 @@ export function buildCommentAntiSpamScript(token: string): string {
       r: rev,
     });
   }
-  const encodedParts = JSON.stringify(parts).replace(/</g, '\\u003c');
+  const encodedParts = safeJsonForScript(parts);
   return `(function(){var p=${encodedParts};function k(){for(var o='',i=0;i<p.length;i++){o+=p[i].r?p[i].s.split('').reverse().join(''):p[i].s;}return o;}function bind(){var f=document.getElementById('comment-form');if(!f)return;function ensure(){var el=f.querySelector('input[name="_"]');if(!el){el=document.createElement('input');el.type='hidden';el.name='_';f.appendChild(el);}el.value=k();}ensure();f.addEventListener('submit',ensure);}if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',bind);}else{bind();}})();`;
 }

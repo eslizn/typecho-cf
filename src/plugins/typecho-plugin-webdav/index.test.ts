@@ -1542,4 +1542,83 @@ describe('typecho-plugin-webdav admin panel', () => {
     expect(allowed[0].endpoint).toBe('http://127.0.0.1:9000');
     expect(allowed[0].allowInsecureEndpoint).toBe(true);
   });
+
+  it('rejects invalid virtual-hosted S3 bucket names and oversized Basic Auth headers', () => {
+    expect(() => parseMounts([{
+      mount: 's3',
+      provider: 's3',
+      endpoint: 'https://s3.example.com',
+      bucket: 'evil.com#@bad',
+      region: 'us-east-1',
+      accessKeyId: 'ak',
+      secretAccessKey: 'sk',
+      pathStyle: false,
+    }])).toThrow(/bucket/);
+
+    expect(parseBasicCredentials(`Basic ${'A'.repeat(9000)}`)).toBeNull();
+  });
+
+  it('strips Tianyi session cookies on cross-domain redirects and rejects private download URLs without sending cookies', async () => {
+    const seenHeaders: Array<{ url: string; cookie: string | null }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      seenHeaders.push({ url, cookie: headers.get('Cookie') });
+      if (url.includes('/api/portal/loginUrl.action')) {
+        return new Response(null, {
+          status: 302,
+          headers: {
+            'Set-Cookie': 'TY=secret-cookie; Path=/',
+            Location: 'https://other.example.com/callback',
+          },
+        });
+      }
+      if (url === 'https://other.example.com/callback') {
+        return new Response('ok');
+      }
+      if (url.includes('/api/open/file/listFiles.action')) {
+        return Response.json({
+          res_code: 0,
+          fileListAO: { folderList: [], fileList: [{ id: 'f1', name: 'a.txt', size: 1, lastOpTime: '' }], count: 1 },
+        });
+      }
+      if (url.includes('/api/open/file/getFileDownloadUrl.action')) {
+        return Response.json({ res_code: 0, downloadUrl: 'https://127.0.0.1/private.txt' });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const mount = createTianyiMount();
+    await expect(tianyiEnsureSession(mount)).rejects.toThrow();
+    const externalCall = seenHeaders.find(item => item.url === 'https://other.example.com/callback');
+    expect(externalCall?.cookie).toBeNull();
+
+    const cookieMount = parseMounts([{ mount: 'cloud', provider: 'tianyi', sessionCookie: 'TY=abc', rootDir: '-11' }])[0];
+    await expect(getStorageOps(cookieMount).read('a.txt', 'GET')).rejects.toThrow(/下载链接不合法/);
+  });
+
+  it('rejects non-GET-session failure caching for Tianyi login verification and blocks reserved WebDAV route paths', async () => {
+    const mock = mockTianyiFetch();
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/api/open/file/listFiles.action')) {
+        return new Response('upstream error', { status: 500 });
+      }
+      return baseFetch(input, init);
+    }));
+
+    const mount = createTianyiMount();
+    await expect(tianyiEnsureSession(mount)).rejects.toThrow();
+    expect(mock.loginCount).toBe(1);
+
+    const hooks = collectHooks();
+    const beforeSave = hooks.get('plugin:config:beforeSave')!;
+    const reserved = beforeSave({ success: true }, {
+      pluginId: 'typecho-plugin-webdav',
+      settings: { routePath: '/admin/files' },
+    });
+    expect(reserved.success).toBe(false);
+  });
 });

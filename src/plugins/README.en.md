@@ -48,7 +48,7 @@ Plugin metadata belongs in the `typecho.plugin` field. Do not use the retired ro
           "type": "text",
           "label": "Field Label",
           "default": "",
-          "description": "Help text (HTML supported)"
+          "description": "Help text (manifest fallback supports HTML; locales/*.json translations are escaped as plain text)"
         }
       }
     }
@@ -221,6 +221,7 @@ Consumers must treat resolution and invocation failures as downgrade branches: s
 `typecho-plugin-ai` currently provides:
 
 - `ai.chat.generate`: OpenAI Chat Completions semantics with text, image input, audio input/output, tools/function-calling compatibility, normal responses, and streaming; each request selects exactly one Provider/model at random and never retries or downgrades across models.
+- `ai.models.list`: publishes all enabled text-chat models whose `baseUrl` is public HTTPS, using `alias` when configured and falling back to the upstream model name, deduplicated across providers (consumed by `optionsSource` dropdowns and `plugin:config:beforeSave` validation via `listOptions()`).
 - Reserved IDs: `ai.image.generate`, `ai.audio.speech.generate`, `ai.audio.transcribe`, and `ai.embeddings.create`. They can be selected in model configuration, but the first version has no stub implementation, so resolution remains `unavailable`.
 
 The AI plugin is independent of Scribe. A plugin that needs AI should declare `typecho-plugin-ai` in its runtime `package.json` dependencies and use this generic API; it should not import the AI plugin's runtime initializer.
@@ -468,6 +469,7 @@ Adding a hook requires updating `HookPoints`, the call site, and this guide toge
 | `admin:head` / `admin:footer` | Admin head/footer | `(html, extra)` | Safe display-oriented HTML injection |
 | `admin:nav` | Admin navigation generation | `(groups, extra)` | Adjusts menu groups/items; hrefs are checked to stay on same-origin admin paths or anchors |
 | `admin:login:head` / `admin:login:form` | Login head/form | `(html, extra)` | Login-page HTML injection |
+| `admin:register:head` / `admin:register:form` | Registration head/form | `(html, extra)` | Registration-page HTML injection (`options` omits `secret`) |
 | `admin:page` | `/admin/plugin/[slug]` | `(html, extra)` | Renders a plugin-owned admin page |
 | `admin:writePost:option` / `admin:writePost:advanceOption` / `admin:writePost:bottom` | Post editor option/advanced/footer areas | `(html, extra)` | Injects editor UI |
 | `admin:writePage:option` / `admin:writePage:advanceOption` / `admin:writePage:bottom` | Page editor option/advanced/footer areas | `(html, extra)` | Injects editor UI |
@@ -504,6 +506,8 @@ Adding a hook requires updating `HookPoints`, the call site, and this guide toge
 Legacy names are normalized to their canonical names so existing plugins continue to work, but new code should not register them. Important mappings include: `system:begin → request:begin`, `system:end → request:end`, `route:request → request:route`, `archive:header/footer → frontend:head/footer`, `content:filter → content:data`, `content:content → content:rendered`, `feedback:comment → comment:beforeSave`, `upload:beforeUpload → upload:before`, `upload:upload → upload:after`, `feed:generate → feed:render`, and `widget:sidebar → sidebar:data`. See `DeprecatedHookPointAliases` for the complete mapping.
 
 `applyFilter` propagates plugin exceptions by default. Business flows such as content saving, comments, login, and plugin configuration will stop and surface the error. Presentation-only injection points can be wrapped by `applyFilterSafely`; when one plugin fails, that plugin output is skipped and rendering continues.
+
+Write-filter return values are not arbitrary database rows. The core drops undeclared fields, restores protected fields, and revalidates string lengths, numbers, enums, flags, and slugs. Comment `cid`, `created`, `authorId`, `ownerId`, `ip`, `agent`, `type`, and `parent` cannot be modified; content `authorId`, `type`, `cid`, and category/tag relations cannot be modified. Counters and relationships are always updated from the revalidated final record.
 
 ---
 
@@ -587,10 +591,10 @@ The host project supplies the `typecho` package at install time, and `typecho/pl
 
 | Category | Exports |
 |----------|---------|
-| Types | `PluginInitContext`, `PluginRouteClaim`, `PluginRouteResolver`, `PluginRouteResolverContext`, `PluginRouteResult`, `PluginManifest`, `PluginConfigField`, `CapabilityDescriptor`, `CapabilityFactory`, `CapabilityRuntimeContext`, `CapabilityResolveResult`, `PluginActivationPlan`, `PluginDependency`, `PluginDependencyIssue`, `AttachmentMeta`, `Database`, `IanaTimezone`, `TimezoneSetting` |
-| Task types | `AsyncTaskDefinition`, `RegisteredAsyncTask`, `RegisteredScheduledTask`, `ScheduledTaskDefinition`, `ScheduledTaskKeyContext`, `ScheduledTaskPayload`, `TaskEnvelope`, `TaskExecutionContext`, `TaskHandler`, `TaskKind`, `TaskLocalSlot`, `TaskResult`, `TaskSource`, `EnqueueAsyncTaskOptions`, `TaskQueueUnavailableError` |
-| Plugin system | `HookPoints`, `parsePluginOption`, `parsePluginConfigFormData`, `loadPluginConfig`, `escapeAttr`, `resolveCapability`, `createCapabilityRuntimeContext`, `getClientIp` |
-| Auth | `canManageResource`, `hasPermission`, `verifyPassword` |
+| Types | `PluginInitContext`, `PluginRouteClaim`, `PluginRouteResolver`, `PluginRouteResolverContext`, `PluginRouteResult`, `PluginManifest`, `PluginConfigField`, `CapabilityDescriptor`, `CapabilityFactory`, `CapabilityFactoryContext`, `CapabilityInvocationContext`, `CapabilityRegistration`, `CapabilityRegistrationInput`, `CapabilityResolveFailure`, `CapabilityResolveFailureReason`, `CapabilityResolveResult`, `CapabilityResolveSuccess`, `CapabilityRuntimeContext`, `CapabilityRuntimeContextInput`, `BackgroundCapabilityRuntimeContext`, `BackgroundCapabilityRuntimeContextInput`, `PluginActivationActionPlan`, `PluginActivationPlan`, `PluginDependency`, `PluginDependencyIssue`, `PluginDependencyIssueCode`, `PluginDependencyKind`, `PluginDependencyNode`, `I18n`, `I18nMessage`, `MessageVariables`, `AttachmentMeta`, `Database`, `IanaTimezone`, `TimezoneSetting` |
+| Task types / constants | `AsyncTaskDefinition`, `RegisteredAsyncTask`, `RegisteredScheduledTask`, `ScheduledTaskDefinition`, `ScheduledTaskKeyContext`, `ScheduledTaskPayload`, `TaskEnvelope`, `TaskExecutionContext`, `TaskHandler`, `TaskKind`, `TaskLocalSlot`, `TaskResult`, `TaskSource`, `EnqueueAsyncTaskOptions`, `TaskQueueProvider`, `QueueDashboardSnapshot`, `TASK_QUEUE_CAPABILITY`, `TASK_QUEUE_CAPABILITY_VERSION`, `TaskQueueUnavailableError` |
+| Plugin system | `HookPoints`, `parsePluginOption`, `parsePluginConfigFormData`, `loadPluginConfig`, `escapeAttr`, `safeJsonForScript`, `resolveCapability`, `createCapabilityRuntimeContext`, `getCapabilityActivationGeneration`, `getCapabilityPrimaryDb`, `getClientIp` |
+| Auth | `canManageResource`, `generateRandomString`, `hasPermission`, `timeSafeEqual`, `verifyPassword` |
 | Content | `buildPermalink`, `formatDate`, `buildAuthorLink`, `buildCategoryLink` |
 | Markdown/HTML | `escapeHtml`, `renderMarkdown`, `renderMarkdownFiltered`, `renderContentExcerpt`, `generateExcerpt`, `autop`, `stripTypechoMarkers`, `stripHtmlTags` |
 | Network | `fetchWithTimeout` |
@@ -644,6 +648,7 @@ function collectHooks() {
     addHook: (point: string, _pluginId: string, handler: Function) => {
       hooks.set(point, handler);
     },
+    registerRouteResolver: () => {},
     registerAdminPath: () => {},
     registerTranslations: () => {},
     registerScheduledTask: () => {},

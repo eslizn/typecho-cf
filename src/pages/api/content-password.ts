@@ -8,12 +8,15 @@ import { isSameOriginRequest } from '@/lib/admin-auth';
 import { buildPermalink } from '@/lib/content';
 import { canViewContent } from '@/lib/content-visibility';
 import { buildContentPasswordCookieHeader } from '@/lib/content-password';
-import { getRequestCoreContextFromLocals, getRequestI18n } from '@/lib/context';
+import { getClientIp, getRequestCoreContextFromLocals, getRequestI18n } from '@/lib/context';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { InputError, inputErrorMessage, parsePositiveInteger, readBoundedFormData } from '@/lib/input';
+import { trackSlidingWindow } from '@/lib/login-rate-limit';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 import { textError } from '@/lib/http';
 import { i18nMessage } from '@/lib/i18n';
+
+const CONTENT_PASSWORD_RATE_LIMIT = { windowSeconds: 60, maxRequests: 10 } as const;
 
 function resolveSafeRedirect(
   requested: string | null,
@@ -57,6 +60,16 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
   if (!cid) {
     return textError(400, i18nMessage('core.error.badRequest', 'Bad Request'), undefined, i18n);
+  }
+
+  const ip = getClientIp(request);
+  if (ip && !trackSlidingWindow(`content-pwd:${ip}:${cid}`, CONTENT_PASSWORD_RATE_LIMIT)) {
+    return textError(
+      429,
+      i18nMessage('core.error.rateLimited', 'Too many requests. Please try again later.'),
+      { 'Retry-After': String(CONTENT_PASSWORD_RATE_LIMIT.windowSeconds) },
+      i18n,
+    );
   }
 
   const cookieHeader = request.headers.get('cookie');

@@ -8,6 +8,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as schema from '@/db/schema';
 import { createTestDb, type TestDatabase } from '../helpers';
 import { generateCommentToken } from '@/lib/auth';
+import { resetSlidingWindow } from '@/lib/login-rate-limit';
 
 let testDb: TestDatabase;
 const { mockApplyFilter, mockDoHook } = vi.hoisted(() => ({
@@ -95,6 +96,7 @@ function makeCommentRequest(
 
 describe('POST /api/comment', () => {
   beforeEach(async () => {
+    resetSlidingWindow();
     testDb = await createTestDb();
     mockApplyFilter.mockImplementation(async (_ctx: any, _hook: string, data: any) => data);
     mockDoHook.mockClear();
@@ -666,6 +668,23 @@ describe('POST /api/comment', () => {
     await seedOptions(testDb);
     const content = await seedContent(testDb, { type: 'attachment', status: 'publish' });
     const req = makeCommentRequest({ cid: String(content.cid), text: 'Nope', author: 'Alice' });
+    const res = await POST({ request: req, locals: {} } as any);
+    expect(res.status).toBe(403);
+  });
+
+  it('honors commentsPostInterval=0 instead of coercing it back to 60 seconds', async () => {
+    await seedOptions(testDb, { commentsPostIntervalEnable: '1', commentsPostInterval: '0' });
+    const content = await seedContent(testDb);
+    const req1 = makeCommentRequest({ cid: String(content.cid), text: 'First', author: 'Alice' });
+    const req2 = makeCommentRequest({ cid: String(content.cid), text: 'Second', author: 'Alice' });
+    expect((await POST({ request: req1, locals: {} } as any)).status).toBe(302);
+    expect((await POST({ request: req2, locals: {} } as any)).status).toBe(302);
+  });
+
+  it('validates commentsAntiSpam token before checking parent comment existence', async () => {
+    await seedOptions(testDb, { commentsAntiSpam: '1', commentsThreaded: '1' });
+    const content = await seedContent(testDb);
+    const req = makeCommentRequest({ cid: String(content.cid), parent: '9999', text: 'Probe', author: 'Mallory' });
     const res = await POST({ request: req, locals: {} } as any);
     expect(res.status).toBe(403);
   });

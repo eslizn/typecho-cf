@@ -75,7 +75,18 @@ export const POST: APIRoute = async ({ request, url }) => {
     };
 
     const [inserted] = await auth.db.batch([
-      auth.db.insert(schema.comments).values(replyValues).returning({ coid: schema.comments.coid }),
+      auth.db.insert(schema.comments)
+        .select(sql`
+          SELECT NULL, ${replyValues.cid}, ${replyValues.created}, ${replyValues.author},
+            ${replyValues.authorId}, ${replyValues.ownerId}, ${replyValues.mail}, ${replyValues.url},
+            ${replyValues.ip}, ${replyValues.agent}, ${replyValues.text}, ${replyValues.type},
+            ${replyValues.status}, ${replyValues.parent}
+          WHERE EXISTS (
+            SELECT 1 FROM ${schema.contents}
+            WHERE ${schema.contents.cid} = ${parentComment.cid}
+          )
+        `)
+        .returning({ coid: schema.comments.coid }),
       auth.db.update(schema.contents)
         .set({
           commentsNum: sql`(SELECT COUNT(*) FROM ${schema.comments} WHERE ${schema.comments.cid} = ${parentComment.cid} AND ${schema.comments.status} = 'approved')`,
@@ -83,6 +94,7 @@ export const POST: APIRoute = async ({ request, url }) => {
         .where(eq(schema.contents.cid, parentComment.cid)),
     ]);
     const newCoid = inserted[0]?.coid ?? 0;
+    if (!newCoid) return error(404, 'core.error.notFound', {}, 'Not Found');
     const createdReply = { ...replyValues, coid: newCoid };
     const hookExtra = {
       content,

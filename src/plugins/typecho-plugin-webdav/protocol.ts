@@ -5,6 +5,7 @@ import {
   splitPath, hasPathTraversal,
   getWebDavClientIp, isWebDavClientBannedPersistent, recordWebDavAuthFailurePersistent,
   clearWebDavAuthFailuresPersistent, authenticate,
+  WebDavClientError,
 } from './config';
 import { getStorageOps } from './adapters';
 import { getDb } from 'typecho/db';
@@ -44,14 +45,21 @@ export function hardenFileDownloadResponse(response: Response, key: string): Res
 
 // --- XML / HTML Helpers ---
 
+function formatLastModified(value?: string): string {
+  if (!value) return '';
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? '' : parsed.toUTCString();
+}
+
 function responseXml(
   itemHref: string, displayName: string, collection: boolean,
   object?: Partial<S3Object>,
 ): string {
+  const lastModified = formatLastModified(object?.lastModified);
   const props = [
     `<d:displayname>${escapeXml(displayName)}</d:displayname>`,
     collection ? '<d:resourcetype><d:collection /></d:resourcetype>' : '<d:resourcetype />',
-    object?.lastModified ? `<d:getlastmodified>${escapeXml(new Date(object.lastModified).toUTCString())}</d:getlastmodified>` : '',
+    lastModified ? `<d:getlastmodified>${escapeXml(lastModified)}</d:getlastmodified>` : '',
     object?.etag ? `<d:getetag>${escapeXml(object.etag)}</d:getetag>` : '',
     !collection ? `<d:getcontentlength>${Number(object?.size || 0)}</d:getcontentlength>` : '',
   ].filter(Boolean).join('');
@@ -359,10 +367,17 @@ async function handleDelete(mount: StorageMount, key: string, workerEnv?: Record
   return ops.delete(key, workerEnv);
 }
 
-function resolveDestination(config: WebDavConfig, destinationHeader: string | null): { mountName: string; key: string } | null {
+function resolveDestination(config: WebDavConfig, requestUrl: string, destinationHeader: string | null): { mountName: string; key: string } | null {
   if (!destinationHeader) return null;
   let pathname = destinationHeader;
-  try { pathname = new URL(destinationHeader).pathname; } catch { /* relative header */ }
+  try {
+    const reqUrl = new URL(requestUrl);
+    const destUrl = new URL(destinationHeader, reqUrl);
+    if (destUrl.origin !== reqUrl.origin) return null;
+    pathname = destUrl.pathname;
+  } catch {
+    pathname = destinationHeader.split(/[?#]/, 1)[0] || '';
+  }
   const relative = matchWebDavRoute(config.routePath, pathname);
   if (relative === null) return null;
   const target = resolveWebDavTarget(config, relative);
@@ -375,7 +390,7 @@ async function handleCopyMove(
   sourceKey: string, move: boolean, workerEnv?: Record<string, unknown>,
 ): Promise<Response> {
   if (!sourceKey || sourceKey.endsWith('/')) return new Response('Collection copy is not supported', { status: 409 });
-  const destination = resolveDestination(config, request.headers.get('destination'));
+  const destination = resolveDestination(config, request.url, request.headers.get('destination'));
   if (!destination) return new Response('Invalid Destination', { status: 400 });
   if (destination.mountName !== sourceMount.mount || !destination.key || destination.key.endsWith('/')) {
     return new Response('Cross-mount or collection copy is not supported', { status: 409 });
@@ -489,7 +504,7 @@ export async function handleWebDavRequest(config: WebDavConfig, relativePath: st
 export function createStorageAdapter(config: WebDavConfig) {
   function resolve(path: string) {
     const target = resolveWebDavTarget(config, path);
-    if (!target) throw new Error('Invalid path');
+    if (!target) throw new WebDavClientError('Invalid path', 400);
     return { ops: getStorageOps(target.mount), mount: target.mount, key: target.key };
   }
 
@@ -511,7 +526,7 @@ export function createStorageAdapter(config: WebDavConfig) {
     },
     async write(path: string, body: ReadableStream<Uint8Array> | Uint8Array | null, contentType: string, workerEnv?: Record<string, unknown>) {
       const { ops, key } = resolve(path);
-      if (!key || key.endsWith('/')) throw new Error('Invalid target');
+      if (!key || key.endsWith('/')) throw new WebDavClientError('Invalid target', 400);
       const payload: Uint8Array<ArrayBuffer> = body instanceof ReadableStream
         ? await readBoundedStreamBytes(body, MAX_PUT_BYTES)
         : (body ? new Uint8Array(body) : new Uint8Array(0));
@@ -523,13 +538,13 @@ export function createStorageAdapter(config: WebDavConfig) {
       const src = resolve(srcPath);
       const dest = resolve(destPath);
       if (!src.key || src.key.endsWith('/') || !dest.key || dest.key.endsWith('/')) {
-        throw new Error('Invalid target');
+        throw new WebDavClientError('Invalid target', 400);
       }
       if (src.mount.mount !== dest.mount.mount) {
-        throw new Error('Cross-mount rename is not supported');
+        throw new WebDavClientError('Cross-mount rename is not supported', 409);
       }
       if (src.key === dest.key) {
-        throw new Error('Source and destination are the same');
+        throw new WebDavClientError('Source and destination are the same', 409);
       }
       const response = await src.ops.move(src.key, dest.key, workerEnv);
       if (!response.ok) throw new Error(`Rename failed (${response.status})`);
@@ -543,11 +558,11 @@ export function createStorageAdapter(config: WebDavConfig) {
     },
     async delete(path: string, workerEnv?: Record<string, unknown>) {
       const { ops, key } = resolve(path);
-      if (!key) throw new Error('Cannot delete mount root');
+      if (!key) throw new WebDavClientError('Cannot delete mount root', 409);
       const isCollection = path.endsWith('/') || path === '';
       if (isCollection) {
         if (!(await ops.isEmpty(key, workerEnv))) {
-          throw new Error('Directory is not empty');
+          throw new WebDavClientError('Directory is not empty', 409);
         }
       }
       const response = await ops.delete(key, workerEnv);

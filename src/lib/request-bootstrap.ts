@@ -6,13 +6,16 @@ import { ensureSecret, invalidateOptionsSnapshot, loadOptions, type SiteOptions 
 import { parsePageNumber } from '@/lib/input';
 import {
   doHook,
-  getPluginRouteClaimsSnapshot,
+  getPluginActivationPlan,
   loadPluginConfig,
   parseActivatedPlugins,
-  refreshPluginRoutes,
   setActivatedPlugins,
   type HookContext,
 } from '@/lib/plugin';
+import { getCurrentPluginRoutesVersion, resolvePluginRoutesSnapshot } from '@/lib/plugin-routes';
+import { getOptionsSnapshotGeneration } from '@/lib/options-snapshot-generation';
+import { hasContentPasswordCookie } from '@/lib/content-password';
+import { hasUnapprovedCommentCookie } from '@/lib/pending-comment';
 import { applySecurityHeaders } from '@/lib/security-headers';
 import { createCoreRequestI18n, createRequestI18n } from '@/lib/i18n-runtime';
 import type { I18n, ResolvedLocale } from '@/lib/i18n';
@@ -158,12 +161,16 @@ export async function bootstrapRequestCore(
       return { ok: false, response: new Response(null, { status: 302, headers: { Location: '/install' } }) };
     }
     if (!options.secret) {
-      await ensureSecret(db);
+      await ensureSecret(db, primaryFallback);
       options = await loadOptions(db, primaryFallback);
     }
+    let authoritativePluginOptions = false;
+    let routeOptionsVersion = Number(options.cacheVersion ?? 0);
+    if (!Number.isFinite(routeOptionsVersion)) routeOptionsVersion = 0;
     if (bootstrapOptions.refreshPluginSecurity) {
       const primaryDb = getPrimaryDb(d1);
       const refreshed = await loadPluginSecurityOptions(primaryDb, options);
+      authoritativePluginOptions = true;
       if (pluginSecurityOptionsDiffer(options, refreshed)) {
         // Another PoP updated plugin activation or config while this isolate's
         // public memo was warm. Drop the stale public snapshot and sync the
@@ -171,7 +178,9 @@ export async function bootstrapRequestCore(
         // global activation state back and thrash activationGeneration.
         resetCacheVersionMemo();
         invalidateOptionsSnapshot();
-        await peekCacheVersion(primaryDb).catch(() => undefined);
+        const syncedVersion = await peekCacheVersion(primaryDb).catch(() => undefined);
+        const parsedSynced = Number(syncedVersion);
+        if (Number.isFinite(parsedSynced)) routeOptionsVersion = parsedSynced;
       }
       options = refreshed;
     }
@@ -181,15 +190,36 @@ export async function bootstrapRequestCore(
     // runtime both derive from the activation set, and skipping activation
     // would let plugin-owned paths enter the edge cache.
     const pluginCtx: HookContext = { activatedPlugins: new Set<string>() };
-    await setActivatedPlugins(
-      pluginCtx,
-      parseActivatedPlugins(options.activatedPlugins as string | undefined),
-    );
-    pluginCtx.routeResolverFailures = refreshPluginRoutes(
+    const requestedPluginIds = parseActivatedPlugins(options.activatedPlugins as string | undefined);
+    const currentRoutesVersion = getCurrentPluginRoutesVersion();
+    const isStalePublicSnapshot = !authoritativePluginOptions
+      && currentRoutesVersion !== null
+      && routeOptionsVersion < currentRoutesVersion;
+    if (isStalePublicSnapshot) {
+      // Keep the newer primary-refreshed module-level activation set and
+      // activationGeneration intact; compute only a request-local plan here.
+      const plan = getPluginActivationPlan(requestedPluginIds);
+      pluginCtx.requestedPlugins = plan.requested;
+      pluginCtx.activationDiagnostics = [...plan.diagnostics];
+      pluginCtx.activatedPlugins = new Set(plan.effective);
+    } else {
+      await setActivatedPlugins(pluginCtx, requestedPluginIds);
+    }
+    const activationSetKey = [...pluginCtx.activatedPlugins].sort().join('\u0000');
+    const routeCacheKey = `${getOptionsSnapshotGeneration()}:${routeOptionsVersion}:${activationSetKey}`;
+    const routeSnapshot = resolvePluginRoutesSnapshot(
       pluginCtx.activatedPlugins,
       pluginId => loadPluginConfig(options, pluginId),
+      {
+        version: routeOptionsVersion,
+        authoritative: authoritativePluginOptions,
+        // Never reuse a public cached route table on a primary-refreshed request
+        // whose plugin:* rows may have changed independently of cacheVersion.
+        cacheKey: authoritativePluginOptions ? undefined : routeCacheKey,
+      },
     );
-    pluginCtx.routeClaims = getPluginRouteClaimsSnapshot();
+    pluginCtx.routeResolverFailures = routeSnapshot.failedOwners;
+    pluginCtx.routeClaims = routeSnapshot.claims;
     const runtime = createRequestI18n(
       options.lang,
       request,
@@ -234,12 +264,19 @@ export async function finalizeRequestResponse(
     finalization.pluginCtx,
   );
   const isAuthenticated = authenticatedRequests.has(finalization.request);
-  const hasContentPassword = (finalization.request.method === 'GET' || finalization.request.method === 'HEAD')
-    && new URL(finalization.request.url).searchParams.has('password');
-  if (finalization.autoLocale || hasContentPassword || isAuthenticated) {
+  const isReadMethod = finalization.request.method === 'GET' || finalization.request.method === 'HEAD';
+  const requestCookieHeader = finalization.request.headers.get('cookie');
+  const requestSearchParams = isReadMethod ? new URL(finalization.request.url).searchParams : null;
+  const isVisitorPrivateResponse = isReadMethod && (
+    requestSearchParams!.has('password')
+    || requestSearchParams!.has('password_error')
+    || hasContentPasswordCookie(requestCookieHeader)
+    || hasUnapprovedCommentCookie(requestCookieHeader)
+  );
+  if (finalization.autoLocale || isVisitorPrivateResponse || isAuthenticated) {
     const headers = new Headers(finalized.headers);
     if (finalization.autoLocale) headers.set('Vary', mergeVary(headers.get('Vary'), ['Accept-Language']));
-    if (hasContentPassword || isAuthenticated) headers.set('Cache-Control', 'private, no-store');
+    if (isVisitorPrivateResponse || isAuthenticated) headers.set('Cache-Control', 'private, no-store');
     finalized = new Response(finalized.body, {
       status: finalized.status,
       statusText: finalized.statusText,

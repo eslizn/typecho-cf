@@ -885,4 +885,51 @@ describe('typecho-plugin-wechat-publisher', () => {
     });
     expect(visibleForEditor).toContain('data-cid="7"');
   });
+
+  it('does not treat 40001, 40014, or 42001 on updateDraft as stale draft errors', async () => {
+    for (const errcode of [40001, 40014, 42001]) {
+      const hooks = collectHooks();
+      const action = hooks.get('plugin:typecho-plugin-wechat-publisher:action')![0];
+      const { db } = mockDb({ mediaId: 'existing-draft-id', updatedAt: 1_700_000_000 });
+      let addDraftCalls = 0;
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url);
+        if (target.includes('/cgi-bin/token')) {
+          return new Response(JSON.stringify({ access_token: `tok-${errcode}` }), { headers: { 'Content-Type': 'application/json' } });
+        }
+        if (target.includes('/cgi-bin/material/add_material')) {
+          return new Response(JSON.stringify({ media_id: 'cover-id' }), { headers: { 'Content-Type': 'application/json' } });
+        }
+        if (target.includes('/cgi-bin/draft/update')) {
+          return new Response(JSON.stringify({ errcode, errmsg: 'invalid credential' }), { headers: { 'Content-Type': 'application/json' } });
+        }
+        if (target.includes('/cgi-bin/draft/add')) {
+          addDraftCalls += 1;
+          return new Response(JSON.stringify({ media_id: 'dup-id' }), { headers: { 'Content-Type': 'application/json' } });
+        }
+        throw new Error(`unexpected fetch: ${target}`);
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const res = await action({ handled: false }, {
+        action: 'sync',
+        payload: { cid: 1 },
+        db,
+        user: { uid: 1, group: 'editor' },
+        options: {
+          siteUrl: 'https://blog.example',
+          'plugin:typecho-plugin-wechat-publisher': JSON.stringify({
+            appId: `app-${errcode}`,
+            appSecret: 'secret',
+            defaultCoverUrl: 'https://blog.example/usr/uploads/cover.jpg',
+          }),
+        },
+        env: {
+          BUCKET: { get: vi.fn(async () => ({ arrayBuffer: async () => new TextEncoder().encode('img').buffer, httpMetadata: { contentType: 'image/jpeg' } })) },
+        },
+      });
+      expect(res.success).toBe(false);
+      expect(addDraftCalls).toBe(0);
+    }
+  });
 });

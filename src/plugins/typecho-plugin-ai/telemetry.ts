@@ -10,6 +10,7 @@ import type {
 
 const PROGRESS_INTERVAL_MS = 100;
 const TOKEN_BYTES_PER_ESTIMATE = 4;
+const TEXT_ENCODER = new TextEncoder();
 
 export interface AiProgressReporter {
   reportPhase(this: void, phase: AiTaskPhase): void;
@@ -27,7 +28,7 @@ function estimateBytes(bytes: number): number {
 }
 
 export function estimateTextTokens(value: string): number {
-  return estimateBytes(new TextEncoder().encode(value).byteLength);
+  return estimateBytes(TEXT_ENCODER.encode(value).byteLength);
 }
 
 function messageTokenEstimate(message: AiChatMessage): number {
@@ -87,12 +88,11 @@ function estimateJsonTokens(value: unknown): number {
 
 function chunkTokenEstimate(chunk: AiChatStreamChunk): number {
   let bytes = 0;
-  const encoder = new TextEncoder();
   for (const choice of chunk.choices) {
-    if (choice.delta.content) bytes += encoder.encode(choice.delta.content).byteLength;
+    if (choice.delta.content) bytes += TEXT_ENCODER.encode(choice.delta.content).byteLength;
     for (const call of choice.delta.tool_calls ?? []) {
-      bytes += encoder.encode(call.function.name).byteLength;
-      bytes += encoder.encode(call.function.arguments).byteLength;
+      bytes += TEXT_ENCODER.encode(call.function.name).byteLength;
+      bytes += TEXT_ENCODER.encode(call.function.arguments).byteLength;
     }
     if (choice.delta.audio?.data) bytes += choice.delta.audio.data.byteLength;
   }
@@ -139,10 +139,12 @@ export function createAiProgressReporter(
   let lastEmittedAt = Number.NEGATIVE_INFINITY;
   let terminal = false;
 
-  const inputEstimate = Array.isArray(request?.messages) ? estimateChatInputTokens(request) : 0;
-  if (inputEstimate > 0) {
-    usage.inputTokens = inputEstimate;
-    usage.inputTokensEstimated = true;
+  if (onProgress) {
+    const inputEstimate = Array.isArray(request?.messages) ? estimateChatInputTokens(request) : 0;
+    if (inputEstimate > 0) {
+      usage.inputTokens = inputEstimate;
+      usage.inputTokensEstimated = true;
+    }
   }
 
   function updateDerivedTotal(): void {
@@ -199,7 +201,7 @@ export function createAiProgressReporter(
   }
 
   function reportChunk(chunk: AiChatStreamChunk): void {
-    if (terminal) return;
+    if (terminal || !onProgress) return;
     const additionalTokens = chunkTokenEstimate(chunk);
     const timestamp = now();
     if (additionalTokens > 0) {

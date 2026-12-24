@@ -3,8 +3,9 @@
  * POST: Activate/deactivate a plugin
  */
 import type { APIRoute } from 'astro';
-import { setOption } from '@/lib/options';
+import { setOptionsBatch } from '@/lib/options';
 import { isAdminActionResponse, jsonAdminActionError, requireAdminAction } from '@/lib/admin-auth';
+import { getRequestCoreContext } from '@/lib/context';
 import {
   pluginExists,
   parseActivatedPlugins,
@@ -18,6 +19,7 @@ import {
   getPluginRouteClaimsSnapshot,
 } from '@/lib/plugin';
 import { createRequestCapabilityRuntime } from '@/lib/request-capability';
+import { createRequestI18n } from '@/lib/i18n-runtime';
 import { jsonError, jsonOk } from '@/lib/http';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { readBoundedJson } from '@/lib/input';
@@ -42,12 +44,13 @@ export const POST: APIRoute = async ({ request }) => {
       return jsonError(400, i18nMessage('admin.api.pluginActionInvalid', 'Invalid action. Use activate or deactivate.'), undefined, auth.i18n);
     }
 
-    if (!pluginExists(pluginId)) {
+    const currentIds = parseActivatedPlugins(auth.options.activatedPlugins as string | undefined);
+    const isLegacyCleanup = action === 'deactivate' && currentIds.includes(pluginId);
+    if (!pluginExists(pluginId) && !isLegacyCleanup) {
       return jsonError(404, i18nMessage('admin.api.pluginNotFound', 'Plugin "{id}" does not exist. Install it with npm first.', { id: pluginId }), undefined, auth.i18n);
     }
 
     // Build the same dependency-aware action plan used by the admin page.
-    const currentIds = parseActivatedPlugins(auth.options.activatedPlugins as string | undefined);
     const activationPlan = getPluginActivationActionPlan(currentIds, pluginId, action);
     if (!activationPlan.ok) {
       const details = activationPlan.diagnostics
@@ -57,26 +60,23 @@ export const POST: APIRoute = async ({ request }) => {
       return jsonError(400, details || 'Plugin dependencies are not satisfied.', undefined, auth.i18n);
     }
 
-    if (action === 'activate') {
-
+    const optionWrites: Record<string, string> = {};
+    if (action === 'activate' && pluginHasConfig(pluginId)) {
       // Save default config on activation (like PHP Typecho)
-      if (pluginHasConfig(pluginId)) {
-        const defaults = getPluginConfigDefaults(pluginId);
-        if (Object.keys(defaults).length > 0) {
-          const existing = auth.options[`plugin:${pluginId}`];
-          if (!existing) {
-            await setOption(auth.db, `plugin:${pluginId}`, JSON.stringify(defaults));
-            (auth.options as Record<string, unknown>)[`plugin:${pluginId}`] = JSON.stringify(defaults);
-          }
-        }
+      const defaults = getPluginConfigDefaults(pluginId);
+      if (Object.keys(defaults).length > 0 && !auth.options[`plugin:${pluginId}`]) {
+        optionWrites[`plugin:${pluginId}`] = JSON.stringify(defaults);
       }
     }
 
-    // Save to DB and update runtime state
+    // Save defaults and effective activation set in one atomic batch
     const newIds = activationPlan.effective;
     const serialized = JSON.stringify(newIds);
-    await setOption(auth.db, 'activatedPlugins', serialized);
-    (auth.options as Record<string, unknown>).activatedPlugins = serialized;
+    optionWrites.activatedPlugins = serialized;
+    await setOptionsBatch(auth.db, optionWrites);
+    for (const [name, value] of Object.entries(optionWrites)) {
+      (auth.options as Record<string, unknown>)[name] = value;
+    }
     await setActivatedPlugins(auth.pluginCtx, newIds);
     auth.pluginCtx.routeResolverFailures = refreshPluginRoutes(
       auth.pluginCtx.activatedPlugins,
@@ -90,6 +90,21 @@ export const POST: APIRoute = async ({ request }) => {
       activatedPlugins: auth.pluginCtx.activatedPlugins,
       activationGeneration: auth.pluginCtx.activationGeneration,
     });
+    const core = getRequestCoreContext(request);
+    if (core) {
+      const runtime = createRequestI18n(auth.options.lang, request, auth.pluginCtx.activatedPlugins);
+      core.pluginCtx.activatedPlugins = auth.pluginCtx.activatedPlugins;
+      core.pluginCtx.requestedPlugins = auth.pluginCtx.requestedPlugins;
+      core.pluginCtx.activationDiagnostics = auth.pluginCtx.activationDiagnostics;
+      core.pluginCtx.activationGeneration = auth.pluginCtx.activationGeneration;
+      core.pluginCtx.routeClaims = auth.pluginCtx.routeClaims;
+      core.pluginCtx.routeResolverFailures = auth.pluginCtx.routeResolverFailures;
+      core.pluginCtx.capabilityRuntime = auth.pluginCtx.capabilityRuntime;
+      core.i18n = runtime.i18n;
+      core.resolvedLocale = runtime.resolvedLocale;
+      core.autoLocale = runtime.autoLocale;
+      auth.i18n = runtime.i18n;
+    }
 
     // setOption() advanced cacheVersion above: public pages and other PoPs
     // pick up the new plugin set on their next request.

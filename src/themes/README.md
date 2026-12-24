@@ -147,6 +147,8 @@ const { options, urls, user, isLoggedIn, pluginCtx, i18n } = Astro.props as Them
 - `optionsSource` — 动态选项源，仅适用于 `select`。支持 `"r2Bindings"`（自动读取运行时 R2 binding 名称），或 `{ capability, ownerPluginId?, minVersion? }`（读取另一个插件通过 capability 发布的选项，capability 需实现 `listOptions()`；不可用时渲染为空列表）
 - `optionDisabled` — 禁用指定选项值（适用于 `select` / `radio` / `option` 型 `checkbox`），服务端保存时同步丢弃
 - `itemFields` — 嵌套字段定义，适用于 `object` 与 `repeatable`（支持递归嵌套）
+- `collapsible` / `summaryFields` / `summaryFormat` / `summaryAsTitle` / `statusField` — 仅适用于 `repeatable`：可折叠卡片视图（`joined` 使用 ` · ` 连接，`parenthesized` 为 `首值(其余值)`），`summaryAsTitle` 用摘要替换 `Label #N` 标题，`statusField` 在卡片头部渲染状态徽标
+- `tokens` — 只读密钥列表（`[{ id, token }]`），前端用 `crypto.getRandomValues` 生成，最多 20 个（16–128 位 `A-Za-z0-9_-`），超限保存直接报错，不做掩码
 
 **boolean 型 select / checkbox**：`select` 的选项值按字符串原样存储（主题没有运行时 hook，不会像插件那样在 `plugin:config:beforeSave` 中把 `"true"` / `"false"` 自动转换为 boolean），模板中需要 boolean 时请自行转换；`checkbox` 未声明 `options` 时是布尔开关，存 `"1"` / `"0"`。
 
@@ -181,14 +183,20 @@ const footerText = typeof themeConfig.footerText === 'string' ? themeConfig.foot
 ```typescript
 interface ThemeBaseProps {
   options: SiteOptions;          // 站点配置（timezone 使用 IANA 标识）
-  urls: {                        // 计算后的 URL 集合
+  urls: {                        // 计算后的 URL 集合（computeUrls 返回值）
     siteUrl: string;
     adminUrl: string;
     loginUrl: string;
+    registerUrl: string;
     logoutUrl: string;
     profileUrl: string;
     feedUrl: string;
+    feedRssUrl: string;
+    feedAtomUrl: string;
     commentsFeedUrl: string;
+    commentsFeedRssUrl: string;
+    commentsFeedAtomUrl: string;
+    themeUrl: (file: string) => string;
   };
   user: UserRow | null;          // 当前登录用户（未登录为 null）
   isLoggedIn: boolean;
@@ -210,7 +218,10 @@ interface ThemeBaseProps {
 ```typescript
 interface ThemeIndexProps extends ThemeBaseProps {
   posts: PostListItem[];         // 文章列表
-  pagination: PaginationInfo;    // 分页信息（currentPage, totalPages, hasPrev, hasNext）
+  pagination: PaginationInfo;    // 分页信息（currentPage, totalPages, hasPrev, hasNext, pageUrls, prevUrl, nextUrl）
+  archiveTitle?: string;
+  archiveType?: string;
+  outOfRange?: boolean;
 }
 ```
 
@@ -223,16 +234,23 @@ interface ThemePostProps extends ThemeBaseProps {
     title: string;
     permalink: string;
     content: string;             // 已渲染的 HTML（经过 Hook 过滤）
+    description?: string;        // 纯文本摘要（用于 <meta name="description">）
+    keywords?: string;           // 逗号分隔关键词（用于 <meta name="keywords">）
     created: number;             // Unix 时间戳（秒）
     modified: number | null;
     commentsNum: number;
     allowComment: boolean;
+    allowPing?: boolean;
+    allowFeed?: boolean;
     hasPassword: boolean;        // 是否密码保护
     passwordVerified: boolean;   // 访问者是否已输入正确密码
+    passwordError?: boolean;     // 刚提交的解锁密码是否正确失败
   };
   author: { uid: number; name: string; screenName: string } | null;
   categories: Array<{ name: string; slug: string; permalink: string }>;
   tags: Array<{ name: string; slug: string; permalink: string }>;
+  fields?: Record<string, string | number>;  // 公开扩展字段（不含内部 _plugin:*）
+  relatedPosts?: Array<{ cid: number; title: string; permalink: string; created: number }>;
   comments: CommentNode[];
   commentPagination: CommentPagination;
   commentOptions: CommentOptions;
@@ -251,12 +269,19 @@ interface ThemePageProps extends ThemeBaseProps {
     title: string;
     slug: string;
     permalink: string;
+    template?: string | null;    // 自定义页面模板名
     content: string;             // 已渲染的 HTML
+    description?: string;
+    keywords?: string;
     created: number;
     allowComment: boolean;
+    allowPing?: boolean;
+    allowFeed?: boolean;
     hasPassword: boolean;
     passwordVerified: boolean;
+    passwordError?: boolean;
   };
+  fields?: Record<string, string | number>;
   comments: CommentNode[];
   commentPagination: CommentPagination;
   commentOptions: CommentOptions;
@@ -270,8 +295,14 @@ interface ThemePageProps extends ThemeBaseProps {
 interface ThemeArchiveProps extends ThemeBaseProps {
   archiveTitle: string;          // 如 "分类 技术 下的文章"
   archiveType: 'category' | 'tag' | 'author' | 'search' | 'index' | 'date';
+  archiveDescription?: string;
+  archiveKeywords?: string;
+  archiveFeedUrl?: string;
+  archiveFeedRssUrl?: string;
+  archiveFeedAtomUrl?: string;
   posts: PostListItem[];
   pagination: PaginationInfo;
+  outOfRange?: boolean;
 }
 ```
 
@@ -306,6 +337,10 @@ interface CommentNode {
   text: string;                  // 渲染后的 HTML
   created: number;
   repliesUrl?: string;
+  type?: string;
+  status?: string;
+  isPostAuthor?: boolean;
+  isRegisteredUser?: boolean;
   children: CommentNode[];       // 嵌套回复
 }
 
@@ -359,7 +394,7 @@ const { options, posts, pagination, urls, isLoggedIn, user, pluginCtx, i18n } = 
   </main>
 
   {pagination.hasNext && (
-    <a href={`/?page=${pagination.currentPage + 1}`}>下一页</a>
+    <a href={pagination.nextUrl ?? `/page/${pagination.currentPage + 1}/`}>下一页</a>
   )}
 </Base>
 ```
@@ -410,4 +445,4 @@ pnpm run build
 - 完整 5 个模板组件（含嵌套评论列表 `CommentList.astro`）
 - `ThemePostProps` 所有字段的使用（密码保护、评论嵌套回复、前后篇导航）
 - `sidebarData` 渲染（最近文章、最近评论、分类、归档）
-- 插件客户端代码集成（`getClientSnippet`）
+- 通过系统 `Base.astro` 自动接入插件客户端代码注入（`getClientSnippets`）

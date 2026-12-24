@@ -24,7 +24,9 @@
 
 import { spawnSync } from 'node:child_process';
 import { randomBytes, pbkdf2Sync } from 'node:crypto';
+import * as fs from 'node:fs';
 import { createRequire } from 'node:module';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -36,16 +38,24 @@ const WRANGLER_CLI = require.resolve('wrangler');
 
 // ─── CLI Arguments ───────────────────────────────────────────────────────────
 
-interface ResetOptions {
+export interface ResetOptions {
   user: string;
   password: string;
   target: 'local' | 'cloudflare';
   d1Name: string;
   list: boolean;
+  help?: boolean;
 }
 
-function parseArgs(): ResetOptions {
-  const args = process.argv.slice(2);
+function readRequiredFlagValue(args: string[], index: number, flag: string): string {
+  const next = args[index + 1];
+  if (next === undefined || next === '') {
+    throw new Error(`参数 ${flag} 缺少值`);
+  }
+  return next;
+}
+
+export function parseResetArgs(argv: string[]): ResetOptions {
   const opts: ResetOptions = {
     user: '',
     password: '',
@@ -54,28 +64,32 @@ function parseArgs(): ResetOptions {
     list: false,
   };
 
-  for (let i = 0; i < args.length; i++) {
-    switch (args[i]) {
+  for (let i = 0; i < argv.length; i++) {
+    const flag = argv[i];
+    switch (flag) {
       case '--user':
       case '-u':
-        opts.user = args[++i] || '';
+        opts.user = readRequiredFlagValue(argv, i, flag);
+        i++;
         break;
       case '--password':
       case '-p':
-        opts.password = args[++i] || '';
+        opts.password = readRequiredFlagValue(argv, i, flag);
+        i++;
         break;
       case '--target':
       case '-t': {
-        const value = args[++i] || 'local';
+        const value = readRequiredFlagValue(argv, i, flag);
+        i++;
         if (value !== 'local' && value !== 'cloudflare') {
-          console.error(`❌ 无效的 --target 值: "${value}"（仅支持 local 或 cloudflare）`);
-          process.exit(1);
+          throw new Error(`无效的 --target 值: "${value}"（仅支持 local 或 cloudflare）`);
         }
         opts.target = value;
         break;
       }
       case '--d1-name':
-        opts.d1Name = args[++i] || 'typecho-cf-db';
+        opts.d1Name = readRequiredFlagValue(argv, i, flag);
+        i++;
         break;
       case '--list':
       case '-l':
@@ -83,12 +97,28 @@ function parseArgs(): ResetOptions {
         break;
       case '--help':
       case '-h':
-        printHelp();
-        process.exit(0);
+        opts.help = true;
+        break;
+      default:
+        break;
     }
   }
 
   return opts;
+}
+
+function parseArgs(): ResetOptions {
+  try {
+    const opts = parseResetArgs(process.argv.slice(2));
+    if (opts.help) {
+      printHelp();
+      process.exit(0);
+    }
+    return opts;
+  } catch (err) {
+    console.error(`❌ ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  }
 }
 
 function printHelp(): void {
@@ -156,7 +186,7 @@ function generateRandomPassword(length = 16): string {
 
 // ─── D1 Execution ────────────────────────────────────────────────────────────
 
-export function buildD1ExecuteArgs(sql: string, d1Name: string, remote: boolean): string[] {
+export function buildD1ExecuteArgs(sqlFilePath: string, d1Name: string, remote: boolean): string[] {
   return [
     WRANGLER_CLI,
     'd1',
@@ -164,8 +194,8 @@ export function buildD1ExecuteArgs(sql: string, d1Name: string, remote: boolean)
     d1Name,
     remote ? '--remote' : '--local',
     '--json',
-    '--command',
-    sql,
+    '--file',
+    sqlFilePath,
   ];
 }
 
@@ -180,13 +210,71 @@ export function buildResetPasswordUpdateSql(
   return `UPDATE typecho_users SET password = '${escapedHash}', authCode = '${escapedAuthCode}' WHERE name = '${escapedUser}'`;
 }
 
+export function buildClearPasswordResetRequestsSql(uid: number, email?: string | null): string {
+  const clauses = [`uid = ${Number(uid)}`];
+  if (email) {
+    const escapedMail = email.replace(/'/g, "''");
+    clauses.push(`email = '${escapedMail}'`);
+  }
+  return `DELETE FROM typecho_password_reset_requests WHERE ${clauses.join(' OR ')}`;
+}
+
+export function extractWranglerChanges(output: string): number | null {
+  const jsonMatch = output.match(/\[[\s\S]*\]/);
+  if (!jsonMatch) return null;
+  try {
+    const parsed = JSON.parse(jsonMatch[0]);
+    const entry = Array.isArray(parsed) ? parsed[0] : parsed;
+    const changes = entry?.meta?.changes;
+    return typeof changes === 'number' && Number.isFinite(changes) ? changes : null;
+  } catch {
+    return null;
+  }
+}
+
+export function extractWranglerRows(output: string): any[] | null {
+  const jsonMatch = output.match(/\[[\s\S]*\]/);
+  if (!jsonMatch) return null;
+  try {
+    const results = JSON.parse(jsonMatch[0]);
+    if (Array.isArray(results) && Array.isArray(results[0]?.results)) {
+      return results[0].results;
+    }
+    return Array.isArray(results) ? results : null;
+  } catch {
+    return null;
+  }
+}
+
+function runD1SqlFile(sql: string, d1Name: string, remote: boolean): {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+  error?: Error;
+} {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'typecho-reset-'));
+  const sqlFile = path.join(tempDir, 'query.sql');
+  fs.writeFileSync(sqlFile, sql, { encoding: 'utf-8', mode: 0o600 });
+  try {
+    const result = spawnSync(process.execPath, buildD1ExecuteArgs(sqlFile, d1Name, remote), {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: projectRoot,
+      windowsHide: true,
+    });
+    return {
+      status: result.status,
+      stdout: result.stdout || '',
+      stderr: result.stderr || '',
+      error: result.error,
+    };
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
 function d1Execute(sql: string, d1Name: string, remote: boolean): string {
-  const result = spawnSync(process.execPath, buildD1ExecuteArgs(sql, d1Name, remote), {
-    encoding: 'utf-8',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    cwd: projectRoot,
-    windowsHide: true,
-  });
+  const result = runD1SqlFile(sql, d1Name, remote);
 
   if (result.error || result.status !== 0) {
     const stderr = result.stderr || result.error?.message || '';
@@ -201,7 +289,7 @@ function d1Execute(sql: string, d1Name: string, remote: boolean): string {
     process.exit(1);
   }
 
-  return result.stdout || '';
+  return result.stdout;
 }
 
 // ─── List Users ──────────────────────────────────────────────────────────────
@@ -212,59 +300,48 @@ function listUsers(d1Name: string, remote: boolean): void {
 
   const sql = 'SELECT uid, name, mail, screenName, [group], logged FROM typecho_users ORDER BY uid';
   const output = d1Execute(sql, d1Name, remote);
-
-  // Parse wrangler D1 JSON output
-  const jsonMatch = output.match(/\[[\s\S]*\]/);
-  if (!jsonMatch) {
+  const rows = extractWranglerRows(output);
+  if (!rows) {
     console.log(output);
     return;
   }
 
-  try {
-    const results = JSON.parse(jsonMatch[0]);
-    // wrangler wraps in [{ results: [...] }]
-    const rows = Array.isArray(results[0]?.results) ? results[0].results : results;
-    if (rows.length === 0) {
-      console.log('  (无用户)');
-      return;
-    }
-
-    console.log('  UID | 用户名          | 昵称            | 邮箱                    | 角色');
-    console.log('  ' + '-'.repeat(80));
-    for (const row of rows) {
-      const uid = String(row.uid).padStart(3);
-      const name = (row.name || '').padEnd(15);
-      const screen = (row.screenName || '').padEnd(15);
-      const mail = (row.mail || '').padEnd(23);
-      const group = row.group || 'visitor';
-      console.log(`  ${uid} | ${name} | ${screen} | ${mail} | ${group}`);
-    }
-    console.log(`\n  共 ${rows.length} 个用户\n`);
-  } catch {
-    console.log(output);
+  if (rows.length === 0) {
+    console.log('  (无用户)');
+    return;
   }
+
+  console.log('  UID | 用户名          | 昵称            | 邮箱                    | 角色');
+  console.log('  ' + '-'.repeat(80));
+  for (const row of rows) {
+    const uid = String(row.uid).padStart(3);
+    const name = (row.name || '').padEnd(15);
+    const screen = (row.screenName || '').padEnd(15);
+    const mail = (row.mail || '').padEnd(23);
+    const group = row.group || 'visitor';
+    console.log(`  ${uid} | ${name} | ${screen} | ${mail} | ${group}`);
+  }
+  console.log(`\n  共 ${rows.length} 个用户\n`);
 }
 
 // ─── Reset Password ──────────────────────────────────────────────────────────
 
-function resetPassword(user: string, password: string, d1Name: string, remote: boolean): void {
+function resetPassword(
+  user: string,
+  password: string,
+  d1Name: string,
+  remote: boolean,
+  passwordWasGenerated: boolean,
+): void {
   const targetLabel = remote ? 'Cloudflare (远程)' : '本地';
 
   // 1. Check user exists
   console.log(`\n🔍 查找用户 "${user}" [${targetLabel}]...`);
 
   const escapedUser = user.replace(/'/g, "''");
-  const checkSql = `SELECT uid, name, screenName, [group] FROM typecho_users WHERE name = '${escapedUser}'`;
+  const checkSql = `SELECT uid, name, mail, screenName, [group] FROM typecho_users WHERE name = '${escapedUser}'`;
   const checkOutput = d1Execute(checkSql, d1Name, remote);
-
-  const jsonMatch = checkOutput.match(/\[[\s\S]*\]/);
-  let rows: any[] = [];
-  if (jsonMatch) {
-    try {
-      const results = JSON.parse(jsonMatch[0]);
-      rows = Array.isArray(results[0]?.results) ? results[0].results : results;
-    } catch { /* ignore */ }
-  }
+  const rows = extractWranglerRows(checkOutput) ?? [];
 
   if (rows.length === 0) {
     console.error(`❌ 用户 "${user}" 不存在`);
@@ -279,14 +356,29 @@ function resetPassword(user: string, password: string, d1Name: string, remote: b
   const hashedPassword = hashPassword(password);
   const newAuthCode = generateSalt(16);
 
-  // 3. Update password and authCode
+  // 3. Update password and authCode via a 0o600 SQL file (avoiding argv leaks)
   console.log(`🔐 重置密码并撤销旧会话...`);
   const updateSql = buildResetPasswordUpdateSql(user, hashedPassword, newAuthCode);
-  d1Execute(updateSql, d1Name, remote);
+  const updateOutput = d1Execute(updateSql, d1Name, remote);
+  const changes = extractWranglerChanges(updateOutput);
+  if (changes === 0) {
+    console.error(`❌ 密码未更新（目标用户 "${user}" 受影响行数为 0）`);
+    process.exit(1);
+  }
+
+  // 4. Best-effort cleanup of pending password reset requests for this user
+  const clearSql = buildClearPasswordResetRequestsSql(Number(userInfo.uid), userInfo.mail);
+  const clearResult = runD1SqlFile(clearSql, d1Name, remote);
+  if (clearResult.error || clearResult.status !== 0) {
+    const combined = `${clearResult.stderr}\n${clearResult.stdout}`;
+    if (!/no such table/i.test(combined)) {
+      console.warn('⚠️  未能清理待处理密码重置记录:', combined.trim().split('\n')[0] || `exit ${clearResult.status}`);
+    }
+  }
 
   console.log(`\n✅ 密码重置成功！`);
   console.log(`  用户名: ${user}`);
-  console.log(`  新密码: ${password}`);
+  console.log(`  新密码: ${passwordWasGenerated ? password : '********（使用传入的密码）'}`);
   console.log(`  目标:   ${targetLabel}`);
   console.log('');
 }
@@ -309,12 +401,14 @@ function main(): void {
   }
 
   // Auto-generate password if not provided
+  let passwordWasGenerated = false;
   if (!opts.password) {
     opts.password = generateRandomPassword();
+    passwordWasGenerated = true;
     console.log(`🎲 自动生成密码: ${opts.password}`);
   }
 
-  resetPassword(opts.user, opts.password, opts.d1Name, remote);
+  resetPassword(opts.user, opts.password, opts.d1Name, remote, passwordWasGenerated);
 }
 
 const isMainModule = Boolean(process.argv[1]) &&

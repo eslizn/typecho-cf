@@ -6,7 +6,7 @@ import { applyFilter, doHook } from '@/lib/plugin';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
 import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { validateFilteredComment, WriteFilterError } from '@/lib/write-filter';
-import { readAdminFormOrError } from '@/lib/input';
+import { parsePositiveInteger, readAdminFormOrError } from '@/lib/input';
 import { purgeCommentModerationCache } from '@/lib/comment-moderation';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
 import { i18nMessage, type I18n } from '@/lib/i18n';
@@ -27,7 +27,7 @@ export const POST: APIRoute = async ({ request, url }) => {
     textError(status, i18nMessage(key, fallback, variables), undefined, auth.i18n);
   const form = await readAdminFormOrError(request, undefined, auth.i18n);
   if (form instanceof Response) return form;
-  const coid = Number.parseInt(form.get('coid')?.toString() || url.searchParams.get('coid') || '0', 10);
+  const coid = parsePositiveInteger(form.get('coid')?.toString() || url.searchParams.get('coid') || '');
   if (!coid) return error(400, 'core.error.badRequest', {}, 'Bad Request');
   const existing = await auth.db.query.comments.findFirst({ where: eq(schema.comments.coid, coid) });
   if (!existing) return error(404, 'core.error.notFound', {}, 'Not Found');
@@ -59,7 +59,7 @@ export const POST: APIRoute = async ({ request, url }) => {
     filtered = validateFilteredComment(baseline, await applyFilter(auth.pluginCtx, 'comment:beforeSave', candidate, {
       request, formData: form, db: auth.db, options: auth.options, isLoggedIn: true, editing: true, i18n: auth.i18n,
       capabilityRuntime: auth.pluginCtx.capabilityRuntime,
-    }));
+    }), auth.i18n);
   } catch (error) {
     if (error instanceof WriteFilterError) return new Response(error.message, { status: 400 });
     throw error;

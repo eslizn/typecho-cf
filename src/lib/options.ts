@@ -382,8 +382,12 @@ function normalizeOptions(options: Record<string, unknown>): SiteOptions {
  * for imported PHP databases where the secret used to live in
  * config.inc.php.
  */
-export async function ensureSecret(db: Database): Promise<string> {
-  const existing = await getOption(db, 'secret');
+export async function ensureSecret(
+  db: Database,
+  getPrimaryDb?: () => Database,
+): Promise<string> {
+  const readDb = getPrimaryDb ? getPrimaryDb() : db;
+  const existing = await getOption(readDb, 'secret');
   if (existing) return existing;
   const secret = generateRandomString(32);
   // The initial read may race another isolate. Only fill a missing/empty
@@ -400,7 +404,7 @@ export async function ensureSecret(db: Database): Promise<string> {
   ]);
   applyReturnedCacheVersion(results);
   invalidateOptionsSnapshot();
-  const persisted = await getOption(db, 'secret');
+  const persisted = await getOption(getPrimaryDb ? getPrimaryDb() : db, 'secret');
   if (!persisted) throw new Error('Failed to initialize site signing key');
   return persisted;
 }

@@ -2,7 +2,7 @@
 // bearer auth, and the capability behind it.
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { createTestDb, type TestDatabase } from '../helpers';
-import { resetIsolateBoot } from '@/lib/isolate-boot';
+import { resetIsolateBoot, RUNTIME_SCHEMA_VERSION } from '@/lib/isolate-boot';
 
 let testDb: TestDatabase;
 
@@ -11,7 +11,7 @@ function createD1Stub() {
     prepare: (sql: string) => ({
       first: () => Promise.resolve(
         sql.includes('runtimeSchemaVersion')
-          ? { value: '20261117' }
+          ? { value: RUNTIME_SCHEMA_VERSION }
           : ({ name: 'typecho_options' } as any),
       ),
       all: () => Promise.resolve({ results: [] }),

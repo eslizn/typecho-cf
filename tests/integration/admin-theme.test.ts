@@ -4,16 +4,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as schema from '@/db/schema';
 import { createTestDb, seedAdmin, disposeTestDb, makeAuthCookie, type TestDatabase } from '../helpers';
+import { generateSecurityToken } from '@/lib/auth';
 
 let testDb: TestDatabase;
 
 vi.mock('@/db', async () => {
   const actual = await vi.importActual<typeof import('@/db')>('@/db');
   return { ...actual, getDb: (_d1: any) => testDb, schema: actual.schema };
-});
-vi.mock('@/lib/auth', async () => {
-  const actual = await vi.importActual<typeof import('@/lib/auth')>('@/lib/auth');
-  return { ...actual, requireAdminCSRF: async () => null };
 });
 
 import { POST } from '@/pages/api/admin/theme';
@@ -31,6 +28,10 @@ afterEach(async () => {
   await disposeTestDb(testDb);
 });
 
+async function csrfHeader(): Promise<string> {
+  return await generateSecurityToken(SECRET, AUTH_CODE, 1);
+}
+
 describe('POST /api/admin/theme', () => {
   it('returns 401 without auth', async () => {
     const req = new Request('https://example.com/api/admin/theme', {
@@ -42,11 +43,52 @@ describe('POST /api/admin/theme', () => {
     expect(res.status).toBe(401);
   });
 
+  it('returns 403 for non-admin users and missing CSRF tokens', async () => {
+    await testDb.insert(schema.users).values({
+      uid: 2,
+      name: 'sub',
+      password: 'hash',
+      mail: 'sub@example.com',
+      screenName: 'Sub',
+      created: 1_700_000_000,
+      activated: 0,
+      logged: 0,
+      group: 'subscriber',
+      authCode: 'sub-auth',
+    });
+    const subCookie = await makeAuthCookie(testDb, 2, 'sub-auth', SECRET);
+    const subRes = await POST({
+      request: new Request('https://example.com/api/admin/theme', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: subCookie,
+          origin: 'https://example.com',
+          'x-csrf-token': await generateSecurityToken(SECRET, 'sub-auth', 2),
+        },
+        body: JSON.stringify({ theme: 'typecho-theme-minimal' }),
+      }),
+      locals: {},
+    } as any);
+    expect(subRes.status).toBe(403);
+
+    const cookie = await makeAuthCookie(testDb, 1, AUTH_CODE, SECRET);
+    const noCsrfRes = await POST({
+      request: new Request('https://example.com/api/admin/theme', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie, origin: 'https://example.com' },
+        body: JSON.stringify({ theme: 'typecho-theme-minimal' }),
+      }),
+      locals: {},
+    } as any);
+    expect(noCsrfRes.status).toBe(403);
+  });
+
   it('returns 400 when no theme specified', async () => {
     const cookie = await makeAuthCookie(testDb, 1, AUTH_CODE, SECRET);
     const req = new Request('https://example.com/api/admin/theme', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', cookie, origin: 'https://example.com' },
+      headers: { 'content-type': 'application/json', cookie, origin: 'https://example.com', 'x-csrf-token': await csrfHeader() },
       body: JSON.stringify({}),
     });
     const res = await POST({ request: req, locals: {} } as any);
@@ -57,7 +99,7 @@ describe('POST /api/admin/theme', () => {
     const cookie = await makeAuthCookie(testDb, 1, AUTH_CODE, SECRET);
     const req = new Request('https://example.com/api/admin/theme', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', cookie, origin: 'https://example.com' },
+      headers: { 'content-type': 'application/json', cookie, origin: 'https://example.com', 'x-csrf-token': await csrfHeader() },
       body: JSON.stringify({ theme: 'nonexistent-theme' }),
     });
     const res = await POST({ request: req, locals: {} } as any);
@@ -68,7 +110,7 @@ describe('POST /api/admin/theme', () => {
     const cookie = await makeAuthCookie(testDb, 1, AUTH_CODE, SECRET);
     const req = new Request('https://example.com/api/admin/theme', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', cookie, origin: 'https://example.com' },
+      headers: { 'content-type': 'application/json', cookie, origin: 'https://example.com', 'x-csrf-token': await csrfHeader() },
       body: 'not json',
     });
     const res = await POST({ request: req, locals: {} } as any);

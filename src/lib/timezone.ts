@@ -282,6 +282,9 @@ export function getYearBounds(year: number, timezone: TimezoneSetting) {
 
 /** UTC bounds of a calendar month in the site's timezone. */
 export function getMonthBounds(year: number, month: number, timezone: TimezoneSetting) {
+  if (!Number.isSafeInteger(year) || year < 1970 || year > 9998 || !Number.isSafeInteger(month) || month < 1 || month > 12) {
+    return { start: null, end: null };
+  }
   const startOf = (y: number, m: number) => parseDateTimeLocalToTimestamp(
     `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}-01T00:00`, timezone,
   );

@@ -17,7 +17,7 @@ import { resolveI18nMessage } from '@/lib/i18n';
 import type { WebDavConfig } from './types';
 import {
   readPluginSettings, normalizeConfig, normalizeInteger, parseBoolean, normalizeRoutePath,
-  matchConfiguredWebDavRoute, resolveWebDavTarget,
+  matchConfiguredWebDavRoute, resolveWebDavTarget, WebDavClientError,
 } from './config';
 import { handleWebDavRequest, createStorageAdapter } from './protocol';
 import { clearTianyiSessionCache } from './adapters';
@@ -186,6 +186,9 @@ async function handleAdminApiRequest(request: Request, config: WebDavConfig, wor
 
       if (action === 'upload') {
         if (!file) return jsonResponse({ error: translate(i18n, 'plugin.typecho-plugin-webdav.api.fileRequired', 'Please select a file.') }, 400, jsonHeaders);
+        if (!file.name || file.name === '.' || file.name === '..' || /[/\\\0]/.test(file.name)) {
+          return jsonResponse({ error: translate(i18n, 'plugin.typecho-plugin-webdav.api.invalidFileName', 'Invalid file name.') }, 400, jsonHeaders);
+        }
         const filePath = dirPath ? `${dirPath.replace(/\/+$/, '')}/${file.name}` : file.name;
         await adapter.write(filePath, file.stream(), file.type || 'application/octet-stream', workerEnv);
         return jsonResponse({ success: true, message: translate(i18n, 'plugin.typecho-plugin-webdav.ui.uploadSuccess', 'Uploaded successfully.') }, 200, jsonHeaders);
@@ -345,7 +348,7 @@ function adminPageHtml(csrf: string, pageSize: number, i18n?: I18n): string {
 </style>
 <script>
 (function(){
-var M=${messages},csrf=${JSON.stringify(csrf)},curPath="",entries=[],renameTarget="",curPage=1,pageSize=${pageSize},totalItems=0,totalPages=1;
+var M=${messages},csrf=${safeJsonForScript(csrf)},curPath="",entries=[],renameTarget="",curPage=1,pageSize=${pageSize},totalItems=0,totalPages=1;
 function MT(k,v){var s=M[k]||k;v=v||{};Object.keys(v).forEach(function(n){s=s.split("{"+n+"}").join(String(v[n]))});return s}
 function L(s){s=String(s);if(M.sourceMap&&M.sourceMap[s])return M.sourceMap[s];if(s.indexOf("加载失败：")===0)return MT("loadingFailed",{reason:s.slice(5)});if(s.indexOf("删除失败：")===0)return MT("deleteFailed",{reason:s.slice(5)});if(s.indexOf("上传 ")===0&&s.indexOf(" 失败：")>0)return MT("uploadFailed",{reason:s.slice(3)});if(s.indexOf("创建失败：")===0)return MT("createFailed",{reason:s.slice(5)});if(s.indexOf("重命名失败：")===0)return MT("renameFailed",{reason:s.slice(6)});if(s.indexOf("创建目录失败：")===0)return MT("directoryCreateFailed",{path:s.slice(7).split(" ")[0]||"",reason:s.slice(7).replace(/^[^ ]+ /,"")});if(s.indexOf("确认删除选中的 ")===0)return MT("selectedDeleteConfirm",{count:s.slice(8).split(" 个项目")[0]||""});if(s.indexOf("确认删除 ")===0)return MT("deleteConfirm",{path:s.slice(5).replace(/ ？此操作不可撤销。$/,"")});var page=s.match(/^第 (\\d+)\\/(\\d+) 页，共 (\\d+) 项$/);if(page)return MT("pageSummary",{page:page[1],pages:page[2],count:page[3]});return s}
 var rawNotice=notice;notice=function(msg,type){return rawNotice(L(msg),type)};var rawConfirm=window.confirm.bind(window);window.confirm=function(message){return rawConfirm(L(message))};
@@ -355,7 +358,7 @@ var _noticeTimer;function notice(msg,type){clearTimeout(_noticeTimer);var n=docu
 function E(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}
 function BP(p){if(!p)return"";var a=p.split("/").filter(Boolean),h="",c="",i;for(i=0;i<a.length;i++){c+="/"+a[i];h+=' / <a href="#" data-path="'+E(c.charAt(0)==="/" ? c.slice(1) : c)+'" class="breadcrumb-link">'+E(a[i])+"</a>"}return h}
 function BS(b){if(!b||b===0)return"-";return b<1024?b+" B":b<1048576?Math.ceil(b/1024)+" KB":(b/1048576).toFixed(1)+" MB"}
-function FD(d){if(!d)return"-";try{return new Date(d).toLocaleString()}catch(e){return d}}
+function FD(d){if(!d)return"-";try{return new Date(d).toLocaleString()}catch(e){return String(d)}}
 function MI(n,f){if(f)return'<span class="folder-icon">&#128193;</span>';var x=n.split(".").pop().toLowerCase();var m={jpg:1,jpeg:1,png:1,gif:1,webp:1,svg:1,bmp:1,ico:1,avif:1,mp4:2,webm:2,avi:2,mov:2,mkv:2,mp3:3,wav:3,flac:3,aac:3,ogg:3,zip:4,rar:4,"7z":4,tar:4,gz:4,bz2:4,js:5,ts:5,jsx:5,tsx:5,py:5,rb:5,go:5,rs:5,java:5,c:5,cpp:5,h:5,css:5,html:5,xml:5,json:5,yaml:5,yml:5,pdf:6};var t=m[x]||0;if(t===1)return'<span class="file-icon file-icon--image">&#128247;</span>';if(t===2)return'<span class="file-icon file-icon--video">&#127910;</span>';if(t===3)return'<span class="file-icon file-icon--audio">&#127925;</span>';if(t===4)return'<span class="file-icon file-icon--archive">&#128230;</span>';if(t===5)return'<span class="file-icon file-icon--code">&#128221;</span>';if(t===6)return'<span class="file-icon file-icon--document">&#128214;</span>';return'<span class="file-icon">&#128196;</span>'}
 document.addEventListener("click",function(e){var t=e.target;if(t.classList.contains("pager-link")){e.preventDefault();curPage=parseInt(t.dataset.page)||1;LD(curPath,true)}if(t.classList.contains("breadcrumb-link")){e.preventDefault();LD(t.dataset.path||"")}if(t.closest(".delete-link")){e.preventDefault();var p=t.closest(".delete-link").dataset.path;if(!p||p==="/"){notice("挂载根目录不允许删除","error");return}if(confirm("确认删除 "+p+" ？此操作不可撤销。"))DI([p])}if(t.closest(".rename-link")){e.preventDefault();var l=t.closest(".rename-link");renameTarget=l.dataset.path;var nm=renameTarget.replace(/\\/+$/,"").split("/").pop()||renameTarget;document.getElementById("rename-input").value=nm;document.getElementById("rename-modal").style.display="block";document.getElementById("rename-input").focus();document.getElementById("rename-input").select()}var nav=t.closest("[data-nav]");if(nav){e.preventDefault();LD(nav.dataset.nav)}});
 async function DI(paths){try{var r=await fetch("/api/admin/webdav",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify({action:"delete",paths:paths})});if(!r.ok){var em="Server error ("+r.status+")";try{var ej=await r.json();if(ej.error)em=ej.error}catch(ex){}throw new Error(em)}var j=await r.json();if(!j.success)throw new Error(j.error);notice("删除成功","success");LD(curPath)}catch(e){notice("删除失败："+e.message,"error")}}
@@ -384,18 +387,29 @@ document.addEventListener("dragleave",function(e){e.preventDefault();dragCounter
 document.addEventListener("dragend",function(){resetDrag()});
 document.getElementById("file-list-body").addEventListener("dragover",function(e){e.preventDefault();e.dataTransfer.dropEffect="copy";var tr=e.target.closest("tr");if(tr){var cb=tr.querySelector('input[type="checkbox"]');if(cb&&cb.dataset.isFolder==="1"){if(hoveredRow&&hoveredRow!==tr)hoveredRow.classList.remove("drag-over-row");tr.classList.add("drag-over-row");hoveredRow=tr;dropTargetPath=cb.value;return}}if(hoveredRow){hoveredRow.classList.remove("drag-over-row");hoveredRow=null}dropTargetPath=curPath?curPath+"/":"/"});
 document.getElementById("file-list-body").addEventListener("dragleave",function(e){var tr=e.target.closest("tr");if(tr&&hoveredRow===tr){tr.classList.remove("drag-over-row");hoveredRow=null;dropTargetPath=curPath?curPath+"/":"/"}});
-tableWrap.addEventListener("drop",async function(e){e.preventDefault();var destPath=dropTargetPath||(curPath?curPath+"/":"/");resetDrag();var items=e.dataTransfer.items;if(!items||!items.length)return;var p=document.getElementById("upload-progress");p.style.display="block";p.value=0;var total=items.length,ok=0;for(var i=0;i<items.length;i++){try{var entry=(items[i].webkitGetAsEntry||items[i].getAsEntry).call(items[i]);if(entry)await processEntry(entry,destPath,function(v){ok+=v;p.value=Math.round(ok/total*100)})}catch(ex){}}p.style.display="none";notice("上传完成","success");LD(curPath)});
-async function processEntry(entry,dirPath,onProgress){if(!entry)return;if(entry.isFile){return new Promise(function(resolve){entry.file(function(file){uploadFile(file,dirPath).then(function(){onProgress&&onProgress(1);resolve()}).catch(function(){onProgress&&onProgress(0);resolve()})},function(){onProgress&&onProgress(0);resolve()})})}else if(entry.isDirectory){var base=dirPath;while(base.endsWith("/")&&base!=="/")base=base.slice(0,-1);var newDir=(base==="/"?"/":base+"/")+entry.name+"/";var dirOk=false;try{var mr=await fetch("/api/admin/webdav",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify({action:"mkdir",path:newDir})});dirOk=mr.ok;if(!mr.ok)throw new Error("mkdir failed");await new Promise(function(r){setTimeout(r,200)})}catch(e){notice("创建目录失败："+newDir+" "+e.message,"error");;if(!dirOk)return};var reader=entry.createReader();var subEntries=[];var batch;do{batch=await new Promise(function(resolve){reader.readEntries(resolve)});subEntries=subEntries.concat(Array.from(batch))}while(batch.length>0);for(var i=0;i<subEntries.length;i++){await processEntry(subEntries[i],newDir,onProgress)}}}
+tableWrap.addEventListener("drop",async function(e){e.preventDefault();var destPath=dropTargetPath||(curPath?curPath+"/":"/");resetDrag();var items=e.dataTransfer.items;if(!items||!items.length)return;var p=document.getElementById("upload-progress");p.style.display="block";p.value=0;var stats={total:0,done:0};function tick(v){stats.done+=v;p.value=stats.total>0?Math.min(100,Math.round(stats.done/stats.total*100)):0}for(var i=0;i<items.length;i++){try{var entry=(items[i].webkitGetAsEntry||items[i].getAsEntry).call(items[i]);if(entry)await processEntry(entry,destPath,stats,tick)}catch(ex){}}p.style.display="none";notice("上传完成","success");LD(curPath)});
+async function processEntry(entry,dirPath,stats,onProgress){if(!entry)return;if(entry.isFile){stats.total+=1;return new Promise(function(resolve){entry.file(function(file){uploadFile(file,dirPath).then(function(){onProgress(1);resolve()}).catch(function(){onProgress(0);resolve()})},function(){onProgress(0);resolve()})})}else if(entry.isDirectory){var base=dirPath;while(base.endsWith("/")&&base!=="/")base=base.slice(0,-1);var newDir=(base==="/"?"/":base+"/")+entry.name+"/";var dirOk=false;try{var mr=await fetch("/api/admin/webdav",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":csrf},body:JSON.stringify({action:"mkdir",path:newDir})});dirOk=mr.ok;if(!mr.ok)throw new Error("mkdir failed");await new Promise(function(r){setTimeout(r,200)})}catch(e){notice("创建目录失败："+newDir+" "+e.message,"error");if(!dirOk)return}var reader=entry.createReader();var subEntries=[];var batch;do{batch=await new Promise(function(resolve){reader.readEntries(resolve)});subEntries=subEntries.concat(Array.from(batch))}while(batch.length>0);for(var i=0;i<subEntries.length;i++){await processEntry(subEntries[i],newDir,stats,onProgress)}}}
 })();
 
 async function LD(p,g){curPath=p;if(!g){curPage=1}document.getElementById("breadcrumb-path").innerHTML=BP(p);document.getElementById("file-list-body").innerHTML='<tr><td colspan="5"><h6 class="typecho-list-table-title"><span class="loading">'+E(M.loading||"")+'</span></h6></td></tr>';try{var r=await fetch("/api/admin/webdav?action=list&path="+encodeURIComponent(p)+"&page="+curPage+"&pageSize="+pageSize,{headers:{"X-CSRF-Token":csrf}});if(!r.ok){var em=MT("serverError",{status:r.status});try{var ej=await r.json();if(ej.error)em=ej.error}catch(ex){}throw new Error(em)}var j=await r.json();if(!j.success)throw new Error(j.error);entries=[];var d=j.data;(d.prefixes||[]).forEach(function(x){var nm=x.replace(/\\/$/,"").split("/").pop()||x;entries.push({name:nm,isFolder:true,size:0,lastModified:"",fullKey:x})});(d.objects||[]).forEach(function(x){var nm=x.key.split("/").pop()||x.key;entries.push({name:nm,isFolder:false,size:x.size,lastModified:x.lastModified,etag:x.etag,fullKey:x.key})});totalItems=d.total||0;totalPages=d.totalPages||1;curPage=d.page||1;RT()}catch(e){document.getElementById("file-list-body").innerHTML='<tr><td colspan="5"><h6 class="typecho-list-table-title">'+E(MT("loadingFailed",{reason:e.message||e}))+'</h6></td></tr>'}}
-function RT(){var body=document.getElementById("file-list-body");if(!entries.length){body.innerHTML='<tr><td colspan="5"><h6 class="typecho-list-table-title">'+E(M.empty||"")+'</h6></td></tr>';return}var h=entries.map(function(e){var ep=(curPath?curPath+"/":"")+e.name;var dp=e.isFolder?ep+"/":ep;var ca=e.isFolder?'href="#" data-nav="'+E(dp)+'"':'href="/api/admin/webdav?action=download&path='+encodeURIComponent(ep)+'" target="_blank"';return'<tr><td><input type="checkbox" value="'+E(dp)+'" data-is-folder="'+(e.isFolder?"1":"0")+'"></td><td><a class="file-link" '+ca+'>'+MI(e.name,e.isFolder)+E(e.name)+(e.isFolder?"/":"")+'</a></td><td>'+(e.isFolder?"-":BS(e.size))+'</td><td>'+FD(e.lastModified)+'</td><td><a href="#" class="rename-link" data-path="'+E(ep)+'" data-is-folder="'+(e.isFolder?"1":"0")+'" title="'+E(M.rename||"")+'"><i class="i-edit"></i></a><a href="#" class="delete-link" data-path="'+E(dp)+'" title="'+E(M.delete||"")+'"><i class="i-delete"></i></a></td></tr>'});h.push('<tr class="webdav-pager"><td colspan="5"><div class="webdav-pager-nav">'+(curPage>1?'<a href="#" class="pager-link" data-page="'+(curPage-1)+'">&laquo; '+E(M.previous||"")+'</a>':'<span class="webdav-pager-disabled">&laquo; '+E(M.previous||"")+'</span>')+'<span>'+E(MT("pageSummary",{page:curPage,pages:totalPages,count:totalItems}))+'</span>'+(curPage<totalPages?'<a href="#" class="pager-link" data-page="'+(curPage+1)+'">'+E(M.next||"")+' &raquo;</a>':'<span class="webdav-pager-disabled">'+E(M.next||"")+' &raquo;</span>')+'</div></td></tr>');body.innerHTML=h.join("");document.querySelectorAll(".typecho-table-select-all").forEach(function(cb){cb.checked=false})}
+function RT(){var body=document.getElementById("file-list-body");if(!entries.length){body.innerHTML='<tr><td colspan="5"><h6 class="typecho-list-table-title">'+E(M.empty||"")+'</h6></td></tr>';return}var h=entries.map(function(e){var ep=(curPath?curPath+"/":"")+e.name;var dp=e.isFolder?ep+"/":ep;var ca=e.isFolder?'href="#" data-nav="'+E(dp)+'"':'href="/api/admin/webdav?action=download&path='+encodeURIComponent(ep)+'" target="_blank"';return'<tr><td><input type="checkbox" value="'+E(dp)+'" data-is-folder="'+(e.isFolder?"1":"0")+'"></td><td><a class="file-link" '+ca+'>'+MI(e.name,e.isFolder)+E(e.name)+(e.isFolder?"/":"")+'</a></td><td>'+(e.isFolder?"-":BS(e.size))+'</td><td>'+E(FD(e.lastModified))+'</td><td><a href="#" class="rename-link" data-path="'+E(ep)+'" data-is-folder="'+(e.isFolder?"1":"0")+'" title="'+E(M.rename||"")+'"><i class="i-edit"></i></a><a href="#" class="delete-link" data-path="'+E(dp)+'" title="'+E(M.delete||"")+'"><i class="i-delete"></i></a></td></tr>'});h.push('<tr class="webdav-pager"><td colspan="5"><div class="webdav-pager-nav">'+(curPage>1?'<a href="#" class="pager-link" data-page="'+(curPage-1)+'">&laquo; '+E(M.previous||"")+'</a>':'<span class="webdav-pager-disabled">&laquo; '+E(M.previous||"")+'</span>')+'<span>'+E(MT("pageSummary",{page:curPage,pages:totalPages,count:totalItems}))+'</span>'+(curPage<totalPages?'<a href="#" class="pager-link" data-page="'+(curPage+1)+'">'+E(M.next||"")+' &raquo;</a>':'<span class="webdav-pager-disabled">'+E(M.next||"")+' &raquo;</span>')+'</div></td></tr>');body.innerHTML=h.join("");document.querySelectorAll(".typecho-table-select-all").forEach(function(cb){cb.checked=false})}
 LD("");
 })();
 </script>`;
 }
 
 // --- Default Export (Plugin Entry) ---
+
+const RESERVED_WEBDAV_ROUTES = [
+  '/admin', '/api', '/install', '/feed', '/contents', '/category', '/tag',
+  '/author', '/search', '/usr', '/themes', '/css', '/js', '/img', '/vendor',
+  '/plugin-assets', '/sitemap', '/sitemap.xml', '/robots.txt',
+];
+
+function isReservedWebDavRoute(path: string): boolean {
+  const normalized = normalizeRoutePath(path);
+  return RESERVED_WEBDAV_ROUTES.some(prefix => normalized === prefix || normalized.startsWith(`${prefix}/`));
+}
 
 export default function init({ addHook, pluginId, registerTranslations, registerRouteResolver, registerAdminPath }: PluginInitContext): void {
   registerTranslations?.('en', en);
@@ -412,7 +426,16 @@ export default function init({ addHook, pluginId, registerTranslations, register
 
       try {
         const rawRoutePath = String(extra.settings?.routePath ?? '').trim();
-        if (rawRoutePath && (/[?#\\]/.test(rawRoutePath) || /[\u0000-\u0020\u007f]/.test(rawRoutePath) || rawRoutePath.includes('//') || rawRoutePath.split('/').some(seg => seg === '.' || seg === '..'))) {
+        if (
+          rawRoutePath
+          && (
+            /[?#\\]/.test(rawRoutePath)
+            || /[\u0000-\u0020\u007f]/.test(rawRoutePath)
+            || rawRoutePath.includes('//')
+            || rawRoutePath.split('/').some(seg => seg === '.' || seg === '..')
+            || isReservedWebDavRoute(rawRoutePath)
+          )
+        ) {
           throw new Error(translate(extra?.i18n, 'plugin.typecho-plugin-webdav.config.invalidRoutePath', 'Invalid WebDAV route path.'));
         }
         const config = normalizeConfig(extra.settings || {});
@@ -498,6 +521,12 @@ export default function init({ addHook, pluginId, registerTranslations, register
           const apiConfig = normalizeConfig(apiSettings);
           return { handled: true, response: await handleAdminApiRequest(extra.request, apiConfig, extra.env, extra.i18n) };
         } catch (error) {
+          if (error instanceof WebDavClientError) {
+            return {
+              handled: true,
+              response: jsonResponse({ error: error.message }, error.status, { 'Content-Type': 'application/json' }),
+            };
+          }
           console.error('[webdav] Admin API error:', error);
           return {
             handled: true,

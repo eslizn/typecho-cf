@@ -7,6 +7,7 @@
 import { describe, it, expect } from 'vitest';
 import { generateRss2, generateAtom, generateRss1 } from '@/lib/feed';
 import type { FeedConfig, FeedItem } from '@/lib/feed';
+import { clampFeedItems } from '@/lib/feed-helpers';
 import { createI18n } from '@/lib/i18n';
 
 const baseConfig: FeedConfig = {
@@ -260,5 +261,14 @@ describe('description vs content:encoded (G7-6)', () => {
     expect(xml).toContain('<subtitle>A test blog</subtitle>');
     expect(xml).toContain('<link href="https://example.com" rel="alternate" type="text/html"/>');
     expect(xml).toContain('<id>https://example.com/feed/atom</id>');
+  });
+});
+
+describe('clampFeedItems', () => {
+  it('clamps 0 to the minimum rather than falling back to the default', () => {
+    expect(clampFeedItems(0)).toBe(5);
+    expect(clampFeedItems('0')).toBe(5);
+    expect(clampFeedItems(100)).toBe(50);
+    expect(clampFeedItems('invalid')).toBe(10);
   });
 });

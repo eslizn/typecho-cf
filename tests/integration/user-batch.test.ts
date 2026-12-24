@@ -148,10 +148,14 @@ describe('POST /api/admin/user-batch', () => {
 
   // -- delete action --
 
-  it('deletes selected user', async () => {
+  it('deletes selected user and cleans up their personal options rows', async () => {
     const admin = await seedAdmin(testDb, { secret: TEST_SECRET, authCode: TEST_AUTH_CODE });
     const cookie = await makeAuthCookie(testDb, admin.uid, TEST_AUTH_CODE, TEST_SECRET);
     const target = await seedExtraUser(testDb, 'bob');
+    await testDb.insert(schema.options).values([
+      { name: 'markdown', user: target.uid, value: '1' },
+      { name: 'markdown', user: admin.uid, value: '1' },
+    ]);
 
     const req = makeBatchRequest([target.uid], cookie);
     const res = await POST({ request: req, locals: {}, url: new URL(req.url) } as any);
@@ -159,6 +163,10 @@ describe('POST /api/admin/user-batch', () => {
 
     const users = await testDb.select().from(schema.users);
     expect(users.map(u => u.uid)).not.toContain(target.uid);
+    const remainingUserOpts = await testDb.select().from(schema.options).where(eq(schema.options.user, target.uid));
+    expect(remainingUserOpts).toHaveLength(0);
+    const adminOpts = await testDb.select().from(schema.options).where(eq(schema.options.user, admin.uid));
+    expect(adminOpts).toHaveLength(1);
   });
 
   it('cannot delete self', async () => {

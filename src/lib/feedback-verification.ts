@@ -10,60 +10,20 @@
  * feedback is then `waiting` or `approved` solely according to
  * `commentsRequireModeration`.
  */
+import { isSafeOutboundUrl } from '@/lib/outbound-feedback';
+
 const VERIFY_TIMEOUT_MS = 5_000;
 /** Only this much of the source document is scanned for the backlink. */
 const MAX_SOURCE_BYTES = 256 * 1024;
 const MAX_REDIRECTS = 3;
 
-const BLOCKED_HOSTS = new Set([
-  'localhost',
-  '127.0.0.1',
-  '0.0.0.0',
-  '::1',
-  '169.254.169.254',
-]);
-const BLOCKED_SUFFIXES = ['.local', '.internal', '.localhost'];
-
 /**
- * Cheap SSRF guard: only public http(s) hosts are fetched. Cloudflare Workers
- * cannot reach the loopback/private network the way a Node server can, but the
- * plugin-facing helper is also used from tests and local dev, so the check is
- * kept explicit rather than assumed.
+ * Strict SSRF guard: delegates to `isSafeOutboundUrl` so inbound feedback
+ * verification enforces the exact same rules as outbound pingbacks (public
+ * http/https, ports 80/443, no credentials, no single-label/internal/reserved hosts).
  */
 export function isFetchableFeedbackSource(sourceUrl: string): boolean {
-  let url: URL;
-  try {
-    url = new URL(sourceUrl);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-
-  const host = url.hostname.toLowerCase().replace(/\.+$/, '');
-  if (!host || BLOCKED_HOSTS.has(host)) return false;
-  if (BLOCKED_SUFFIXES.some((suffix) => host.endsWith(suffix))) return false;
-  if (host.startsWith('[') || host.includes(':')) return false; // IPv6 literal
-
-  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (v4) {
-    const octets = v4.slice(1).map(Number);
-    if (octets.some((o) => o > 255)) return false;
-    const [a, b] = octets;
-    if (
-      a === 0
-      || a === 10
-      || (a === 100 && b >= 64 && b <= 127)
-      || a === 127
-      || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168)
-      || (a === 169 && b === 254)
-      || a >= 224
-    ) {
-      return false;
-    }
-  }
-
-  return true;
+  return isSafeOutboundUrl(sourceUrl) !== null;
 }
 
 /** True when the source document links back to `targetUrl`. */
@@ -141,9 +101,11 @@ async function readCappedText(
     while (read < maxBytes) {
       if (signal.aborted) throw new Error('feedback-verify-timeout');
       const { done, value } = await reader.read();
-      if (done) break;
-      read += value.byteLength;
-      text += decoder.decode(value, { stream: true });
+      if (done || !value) break;
+      const remaining = maxBytes - read;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      read += slice.byteLength;
+      text += decoder.decode(slice, { stream: true });
     }
     text += decoder.decode();
   } finally {
@@ -157,9 +119,28 @@ async function readCappedText(
   return text;
 }
 
+const PRECEDING_URL_CHAR = /[A-Za-z0-9._~:/-]/;
+const TRAILING_URL_CHAR = /[A-Za-z0-9._~:/?&=+%-]/;
+
+function containsWithUrlBoundary(body: string, candidate: string): boolean {
+  let fromIndex = 0;
+  while (fromIndex <= body.length - candidate.length) {
+    const idx = body.indexOf(candidate, fromIndex);
+    if (idx === -1) return false;
+    const before = idx > 0 ? body[idx - 1] : '';
+    const afterIndex = idx + candidate.length;
+    const after = afterIndex < body.length ? body[afterIndex] : '';
+    const beforeOk = !before || !PRECEDING_URL_CHAR.test(before);
+    const afterOk = !after || !TRAILING_URL_CHAR.test(after);
+    if (beforeOk && afterOk) return true;
+    fromIndex = idx + 1;
+  }
+  return false;
+}
+
 function bodyContainsTarget(body: string, sourceUrl: string, targetUrl: string): boolean {
   if (!body) return false;
-  return urlCandidates(targetUrl, sourceUrl).some((candidate) => body.includes(candidate));
+  return urlCandidates(targetUrl, sourceUrl).some((candidate) => containsWithUrlBoundary(body, candidate));
 }
 
 /**

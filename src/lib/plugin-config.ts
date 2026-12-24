@@ -5,6 +5,7 @@ import {
   applyFilter,
   getPlugin,
   getPluginConfigDefaults,
+  getPluginInitFailures,
   isPluginActive,
   loadPluginConfig,
   parsePluginConfigFormData,
@@ -15,7 +16,7 @@ import {
 import { withTimeout } from '@/lib/timeout';
 import {
   allowlistConfigSettings as allowlistSettings,
-  findTokenLimitOverflow,
+  findTokenValidationError,
   isRecord,
   maskConfigDefinitions as maskedDefinitions,
   maskConfigValues as maskValues,
@@ -57,20 +58,89 @@ export interface PluginConfigurationSaveResult {
   settings: Record<string, unknown>;
 }
 
-function assertTokenLimits(
+function assertTokenValues(
   fields: Record<string, PluginConfigField>,
   submitted: Record<string, unknown>,
   auth: AdminActionContext,
 ): void {
-  const overflow = findTokenLimitOverflow(fields, submitted);
-  if (!overflow) return;
-  // `validation_failed` is the code whose message the API surfaces to the
-  // admin; `invalid` is replaced by a generic notice.
+  const issue = findTokenValidationError(fields, submitted);
+  if (!issue) return;
+  if (issue.code === 'limit') {
+    throw new PluginConfigurationError('validation_failed', auth.i18n.t(
+      'admin.config.tokenLimitReached',
+      { max: issue.max },
+      `At most ${issue.max} tokens are allowed.`,
+    ));
+  }
+  if (issue.code === 'duplicate') {
+    throw new PluginConfigurationError('validation_failed', auth.i18n.t(
+      'admin.config.tokenDuplicate',
+      {},
+      'Duplicate access tokens are not allowed.',
+    ));
+  }
   throw new PluginConfigurationError('validation_failed', auth.i18n.t(
-    'admin.config.tokenLimitReached',
-    { max: overflow.max },
-    `At most ${overflow.max} tokens are allowed.`,
+    'admin.config.tokenInvalid',
+    {},
+    'Access tokens must be 16-128 characters using letters, digits, underscore, or hyphen.',
   ));
+}
+
+function isR2BindingLike(value: unknown): boolean {
+  return !!value
+    && typeof value === 'object'
+    && typeof (value as R2Bucket).get === 'function'
+    && typeof (value as R2Bucket).put === 'function'
+    && typeof (value as R2Bucket).delete === 'function'
+    && typeof (value as R2Bucket).head === 'function'
+    && typeof (value as R2Bucket).list === 'function';
+}
+
+async function assertR2BindingSelections(
+  fields: Record<string, PluginConfigField>,
+  values: Record<string, unknown>,
+  auth: AdminActionContext,
+): Promise<void> {
+  let availableBindings: Set<string> | null = null;
+  const loadBindings = async (): Promise<Set<string> | null> => {
+    if (availableBindings !== null) return availableBindings;
+    try {
+      const mod = await import('cloudflare:workers');
+      const runtimeEnv = (mod as unknown as { env?: Record<string, unknown> }).env;
+      if (!runtimeEnv || typeof runtimeEnv !== 'object') return null;
+      const names = new Set<string>();
+      for (const [name, value] of Object.entries(runtimeEnv)) {
+        if (isR2BindingLike(value)) names.add(name);
+      }
+      availableBindings = names;
+      return names;
+    } catch {
+      return null;
+    }
+  };
+
+  const inspect = async (defs: Record<string, PluginConfigField>, record: Record<string, unknown>): Promise<void> => {
+    for (const [key, field] of Object.entries(defs)) {
+      const val = record[key];
+      if (field.optionsSource === 'r2Bindings' && typeof val === 'string' && val.trim()) {
+        const bindings = await loadBindings();
+        if (bindings && bindings.size > 0 && !bindings.has(val.trim())) {
+          throw new PluginConfigurationError(
+            'validation_failed',
+            auth.i18n.t('admin.config.invalidR2Binding', { name: val.trim() }, `R2 binding "${val.trim()}" is not configured.`),
+          );
+        }
+      } else if (field.type === 'object' && field.itemFields && isRecord(val)) {
+        await inspect(field.itemFields, val);
+      } else if (field.type === 'repeatable' && field.itemFields && Array.isArray(val)) {
+        for (const row of val) {
+          if (isRecord(row)) await inspect(field.itemFields, row);
+        }
+      }
+    }
+  };
+
+  await inspect(fields, values);
 }
 
 function getDefinition(pluginId: string) {
@@ -103,6 +173,14 @@ export async function savePluginConfiguration(
   if (!pluginId) throw new PluginConfigurationError('invalid', '请指定插件标识');
   const { fields } = getDefinition(pluginId);
   if (!isPluginActive(auth.pluginCtx, pluginId)) {
+    const requested = auth.pluginCtx.requestedPlugins?.includes(pluginId);
+    const failed = Object.hasOwn(getPluginInitFailures(), pluginId);
+    if (requested && failed) {
+      throw new PluginConfigurationError(
+        'validation_failed',
+        auth.i18n.t('admin.config.pluginInitFailed', {}, 'The plugin is enabled but failed to initialize. Check logs and retry later.'),
+      );
+    }
     throw new PluginConfigurationError('inactive', '请先启用插件');
   }
 
@@ -112,12 +190,13 @@ export async function savePluginConfiguration(
   if (!isRecord(submitted)) {
     throw new PluginConfigurationError('invalid', '请提供配置数据');
   }
-  assertTokenLimits(fields, submitted, auth);
+  assertTokenValues(fields, submitted, auth);
 
   const defaults = getPluginConfigDefaults(pluginId);
   const previous = loadPluginConfig(auth.options, pluginId);
   const sanitized = allowlistSettings(fields, submitted, defaults);
   const restored = restoreSecrets(fields, sanitized, previous);
+  await assertR2BindingSelections(fields, restored, auth);
 
   let validation: { success?: boolean; settings?: Record<string, unknown>; error?: string };
   const validationFallback = auth.i18n.t(
@@ -162,7 +241,9 @@ export async function savePluginConfiguration(
   }
 
   const validatedInput = isRecord(validation.settings) ? validation.settings : restored;
+  assertTokenValues(fields, validatedInput, auth);
   const finalAllowed = allowlistSettings(fields, validatedInput, restored);
+  await assertR2BindingSelections(fields, finalAllowed, auth);
   const finalSettings = stripConfigRowIds(fields, restoreSecrets(fields, finalAllowed, previous)) as Record<string, unknown>;
   await setOption(auth.db, `plugin:${pluginId}`, JSON.stringify(finalSettings));
 

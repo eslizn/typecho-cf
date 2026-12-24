@@ -635,4 +635,42 @@ describe('passwordHashNeedsRehash()', () => {
     expect(passwordHashNeedsRehash('$SHA256$abc$def')).toBe(false);
     expect(passwordHashNeedsRehash('$LEGACY$xyz')).toBe(false);
   });
+
+  it('rejects non-positive and trailing-garbage PBKDF2 iterations', async () => {
+    const zero = `$PBKDF2$0$salt$${'a'.repeat(64)}`;
+    const garbage = `$PBKDF2$100abc$salt$${'a'.repeat(64)}`;
+    expect(passwordHashNeedsRehash(zero)).toBe(false);
+    expect(passwordHashNeedsRehash(garbage)).toBe(false);
+    expect(await verifyPassword('pw', zero)).toBe('wrong_password');
+    expect(await verifyPassword('pw', garbage)).toBe('wrong_password');
+  });
+});
+
+describe('auth hardening edges', () => {
+  it('uses first-wins semantics for duplicate auth cookies', () => {
+    const header = '__typecho_uid=1; __typecho_authCode=first; __typecho_uid=2; __typecho_authCode=second';
+    expect(getAuthCookies(header)).toEqual({ token: '1:first', uid: '1', code: 'first' });
+  });
+
+  it('rejects non-string JSON _ CSRF fields', async () => {
+    const response = await requireAdminCSRF(
+      new Request('https://example.com/api/admin/action', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ _: { toString: 'ignored' } }),
+      }),
+      'secret',
+      'authcode',
+      1,
+    );
+    expect(response?.status).toBe(403);
+  });
+
+  it('compares equal, unequal-length, and multibyte UTF-8 strings safely', async () => {
+    const { timeSafeEqual } = await import('@/lib/auth');
+    expect(timeSafeEqual('héllo-密钥', 'héllo-密钥')).toBe(true);
+    expect(timeSafeEqual('short', 'much-longer-secret-value')).toBe(false);
+    expect(timeSafeEqual('', 'a')).toBe(false);
+    expect(timeSafeEqual('', '')).toBe(true);
+  });
 });

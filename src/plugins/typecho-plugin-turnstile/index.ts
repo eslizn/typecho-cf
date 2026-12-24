@@ -14,6 +14,7 @@ interface TurnstileConfig {
 
 interface TurnstileVerifyResponse {
   success?: boolean;
+  hostname?: string;
 }
 
 interface MutableContext {
@@ -41,12 +42,25 @@ const DEFAULTS: TurnstileConfig = {
   size: 'normal',
 };
 
+const VALID_INPUT_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const RESERVED_INPUT_NAMES = new Set([
+  '_', 'author', 'name', 'mail', 'password', 'confirm', 'cid', 'parent', 'text', 'url', 'remember', 'referer',
+]);
+
+function normalizeInputName(raw: unknown): string {
+  const value = String(raw || '').trim();
+  if (!value || !VALID_INPUT_NAME.test(value) || RESERVED_INPUT_NAMES.has(value.toLowerCase())) {
+    return DEFAULTS.input;
+  }
+  return value;
+}
+
 function getPluginConfig(options?: Record<string, unknown>): TurnstileConfig {
   const config = parsePluginOption(options?.['plugin:typecho-plugin-turnstile'], 'turnstile');
   return {
-    sitekey: String(config.sitekey || DEFAULTS.sitekey),
-    secret: String(config.secret || DEFAULTS.secret),
-    input: String(config.input || DEFAULTS.input),
+    sitekey: String(config.sitekey || DEFAULTS.sitekey).trim(),
+    secret: String(config.secret || DEFAULTS.secret).trim(),
+    input: normalizeInputName(config.input),
     appearance: String(config.appearance || DEFAULTS.appearance),
     theme: String(config.theme || DEFAULTS.theme),
     size: String(config.size || DEFAULTS.size),
@@ -57,6 +71,22 @@ function addCspSource(directives: CspDirectives, key: string, sources: string[])
   const existing = new Set(directives[key] || []);
   for (const src of sources) existing.add(src);
   directives[key] = Array.from(existing);
+}
+
+function expectedHostnames(extra: VerificationExtra): Set<string> {
+  const hosts = new Set<string>();
+  const addUrlHost = (raw: unknown): void => {
+    if (typeof raw !== 'string' || !raw.trim()) return;
+    try {
+      const host = new URL(raw).hostname.toLowerCase();
+      if (host) hosts.add(host);
+    } catch {
+      // Ignore malformed URLs.
+    }
+  };
+  addUrlHost(extra.request?.url);
+  addUrlHost(extra.options?.siteUrl);
+  return hosts;
 }
 
 async function verifyTurnstile(token: string, secret: string, remoteIp: string): Promise<TurnstileVerifyResponse> {
@@ -113,7 +143,16 @@ function buildSnippet(options: Record<string, unknown> | undefined, formId: stri
     if (pending.timer) clearTimeout(pending.timer);
     if (pending.button) pending.button.disabled = false;
     window.__typechoTurnstilePending = null;
-    pending.form.submit();
+    pending.form.__typechoTurnstileSubmitting = true;
+    try {
+      if (typeof pending.form.requestSubmit === "function") {
+        pending.form.requestSubmit();
+      } else {
+        pending.form.submit();
+      }
+    } finally {
+      pending.form.__typechoTurnstileSubmitting = false;
+    }
   };
   window.__typechoTurnstileSetStatus = window.__typechoTurnstileSetStatus || function(containerId, message, type) {
     var status = document.getElementById(containerId + "-status");
@@ -250,7 +289,7 @@ function buildSnippet(options: Record<string, unknown> | undefined, formId: stri
     var form = document.getElementById(${targetFormId});
     if (!form) return;
     form.addEventListener("submit", function(e) {
-      if (hasToken(form)) return;
+      if (form.__typechoTurnstileSubmitting || hasToken(form)) return;
       e.preventDefault();
       var button = form.querySelector('[type="submit"]');
       if (button) button.disabled = true;
@@ -297,9 +336,16 @@ async function checkTurnstile(config: TurnstileConfig, extra: VerificationExtra)
 
   try {
     const result = await verifyTurnstile(token, config.secret, getClientIp(extra.request));
-    return result.success
-      ? null
-      : extra.i18n?.t('plugin.typecho-plugin-turnstile.message.failed', undefined, '人机验证失败') ?? '人机验证失败';
+    if (result.success !== true) {
+      return extra.i18n?.t('plugin.typecho-plugin-turnstile.message.failed', undefined, '人机验证失败') ?? '人机验证失败';
+    }
+    if (typeof result.hostname === 'string' && result.hostname.trim().length > 0) {
+      const allowed = expectedHostnames(extra);
+      if (allowed.size > 0 && !allowed.has(result.hostname.trim().toLowerCase())) {
+        return extra.i18n?.t('plugin.typecho-plugin-turnstile.message.failed', undefined, '人机验证失败') ?? '人机验证失败';
+      }
+    }
+    return null;
   } catch (err) {
     console.error('[turnstile] Verification API error:', err);
     return extra.i18n?.t(
@@ -314,7 +360,8 @@ export default function init({ addHook, pluginId, registerTranslations }: Plugin
   registerTranslations?.('en', en);
   registerTranslations?.('zh-CN', zhCN);
 
-  addHook('csp:directives', pluginId, (directives: CspDirectives) => {
+  addHook('csp:directives', pluginId, (directives: CspDirectives, extra?: { options?: Record<string, unknown> }) => {
+    if (extra?.options && !getPluginConfig(extra.options).sitekey) return directives;
     addCspSource(directives, 'script-src', [
       'https://challenges.cloudflare.com',
       'https://static.cloudflareinsights.com',
@@ -361,6 +408,16 @@ export default function init({ addHook, pluginId, registerTranslations }: Plugin
     return formHtml + snippet.bodyHtml;
   });
 
+  addHook('admin:register:head', pluginId, (headHtml: string, extra?: { options?: Record<string, unknown>; i18n?: I18n }) => {
+    const snippet = buildSnippet(extra?.options, 'register-form', extra?.i18n);
+    return headHtml + snippet.headHtml;
+  });
+
+  addHook('admin:register:form', pluginId, (formHtml: string, extra?: { options?: Record<string, unknown>; i18n?: I18n }) => {
+    const snippet = buildSnippet(extra?.options, 'register-form', extra?.i18n);
+    return formHtml + snippet.bodyHtml;
+  });
+
   addHook('user:login:before', pluginId, async (loginContext: MutableContext, extra?: VerificationExtra) => {
     if (!extra?.options) return loginContext;
 
@@ -370,6 +427,17 @@ export default function init({ addHook, pluginId, registerTranslations }: Plugin
       loginContext._rejected = msg;
     }
     return loginContext;
+  });
+
+  addHook('user:register:before', pluginId, async (registerContext: MutableContext, extra?: VerificationExtra) => {
+    if (!extra?.options) return registerContext;
+
+    const config = getPluginConfig(extra.options);
+    const msg = await checkTurnstile(config, extra);
+    if (msg) {
+      registerContext._rejected = msg;
+    }
+    return registerContext;
   });
 }
 

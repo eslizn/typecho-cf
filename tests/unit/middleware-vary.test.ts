@@ -2,17 +2,7 @@
  * G5-1/G5-2: edge cache helper hygiene + Vary fan-out.
  */
 import { describe, it, expect } from 'vitest';
-
-// We replicate the small helper the middleware uses; importing the
-// middleware itself would require an Astro runtime.
-function mergeVary(existing: string | null, additions: string[]): string {
-  const tokens = new Set<string>();
-  if (existing) {
-    for (const tok of existing.split(',')) tokens.add(tok.trim());
-  }
-  for (const tok of additions) tokens.add(tok);
-  return Array.from(tokens).filter(Boolean).join(', ');
-}
+import { mergeVary } from '@/lib/request-bootstrap';
 
 describe('mergeVary helper (G5-1)', () => {
   it('returns additions when there is no existing header', () => {

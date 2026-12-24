@@ -48,11 +48,33 @@ interface TaskRuntimeInput {
   request?: Request;
 }
 
+function pluginSecurityOptionsChanged(
+  before: Readonly<Record<string, unknown>>,
+  after: Readonly<Record<string, unknown>>,
+): boolean {
+  if (String(before.activatedPlugins ?? '') !== String(after.activatedPlugins ?? '')) return true;
+  const keys = new Set([
+    ...Object.keys(before).filter(key => key.startsWith('plugin:')),
+    ...Object.keys(after).filter(key => key.startsWith('plugin:')),
+  ]);
+  for (const key of keys) {
+    if (String(before[key] ?? '') !== String(after[key] ?? '')) return true;
+  }
+  return false;
+}
+
 /** Create an authoritative activation snapshot for a task operation. */
 export async function createTaskRuntime(input: TaskRuntimeInput): Promise<TaskRuntime> {
   const { db, primaryDb } = input;
-  const cachedOptions = await loadOptions(db);
+  const cachedOptions = await loadOptions(db, () => primaryDb);
   const options = await loadPluginSecurityOptions(primaryDb, cachedOptions);
+  if (pluginSecurityOptionsChanged(cachedOptions, options)) {
+    const { peekCacheVersion, resetCacheVersionMemo } = await import('@/lib/cache');
+    const { invalidateOptionsSnapshot } = await import('@/lib/options');
+    resetCacheVersionMemo();
+    invalidateOptionsSnapshot();
+    await peekCacheVersion(primaryDb).catch(() => undefined);
+  }
   const activePluginIds = parseActivatedPlugins(options.activatedPlugins);
   const pluginContext: HookContext = { activatedPlugins: new Set() };
 

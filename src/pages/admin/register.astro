@@ -2,10 +2,14 @@
 import { createContext } from '@/lib/context';
 import { PASSWORD_MIN_LENGTH } from '@/lib/constants';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
+import { applyFilterSafely } from '@/lib/plugin';
+import { TablesMissingError } from '@/lib/isolate-boot';
 
 let options: any = { title: 'Blog', charset: 'UTF-8', lang: 'zh_CN', allowRegister: 0 };
 let urls: any = { siteUrl: '' };
 let i18n = createCoreRequestI18n(Astro.request).i18n;
+let registerHeadHtml = '';
+let registerFormHtml = '';
 
 try {
   const ctx = await createContext(Astro.locals, Astro.request);
@@ -16,8 +20,18 @@ try {
   if (ctx.isLoggedIn) {
     return Astro.redirect('/admin/');
   }
-} catch {
-  return Astro.redirect('/install');
+
+  const hookOptions = { ...options, secret: undefined };
+  [registerHeadHtml, registerFormHtml] = await Promise.all([
+    applyFilterSafely(ctx, 'admin:register:head', '', { options: hookOptions, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime }),
+    applyFilterSafely(ctx, 'admin:register:form', '', { options: hookOptions, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime }),
+  ]);
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  if (err instanceof TablesMissingError || /no such table:\s*typecho_options/i.test(message)) {
+    return Astro.redirect('/install');
+  }
+  return new Response(i18n.t('core.error.serviceUnavailable', {}, 'Service unavailable'), { status: 500 });
 }
 
 const allowRegister = !!options.allowRegister;
@@ -33,6 +47,7 @@ const allowRegister = !!options.allowRegister;
   <link rel="stylesheet" href="/css/normalize.css" />
   <link rel="stylesheet" href="/css/grid.css" />
   <link rel="stylesheet" href="/css/admin.css" />
+  {registerHeadHtml && <Fragment set:html={registerHeadHtml} />}
 </head>
 <body class="body-100">
   <div class="typecho-login-wrap">
@@ -56,6 +71,7 @@ const allowRegister = !!options.allowRegister;
             <label for="password" class="sr-only">{i18n.t('admin.field.password', {}, 'Password')}</label>
             <input type="password" id="password" name="password" placeholder={i18n.t('admin.auth.newPasswordPlaceholder', { count: PASSWORD_MIN_LENGTH }, `Enter a password (at least ${PASSWORD_MIN_LENGTH} characters)`)} class="text-l w-100" minlength={PASSWORD_MIN_LENGTH} autocomplete="new-password" required />
           </p>
+          {registerFormHtml && <Fragment set:html={registerFormHtml} />}
           <p class="submit">
             <button type="submit" class="btn btn-l w-100 primary">{i18n.t('admin.auth.registerSubmit', {}, 'Register')}</button>
           </p>

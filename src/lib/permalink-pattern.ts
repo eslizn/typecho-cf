@@ -35,7 +35,19 @@ const CAPTURES: Record<string, string> = {
   day: '\\d{1,2}',
 };
 
+const PATTERN_CACHE_MAX = 64;
 const patternCache = new Map<string, RegExp | null>();
+
+function rememberPattern(cacheKey: string, regex: RegExp | null): RegExp | null {
+  if (patternCache.has(cacheKey)) patternCache.delete(cacheKey);
+  patternCache.set(cacheKey, regex);
+  while (patternCache.size > PATTERN_CACHE_MAX) {
+    const oldest = patternCache.keys().next().value;
+    if (oldest === undefined) break;
+    patternCache.delete(oldest);
+  }
+  return regex;
+}
 
 function tokensIn(pattern: string): string[] {
   return [...pattern.matchAll(/\{([^{}]+)\}/g)].map(match => match[1]);
@@ -96,8 +108,7 @@ export function compilePermalinkPattern(
   const cacheKey = `${kind}:${pattern}`;
   if (patternCache.has(cacheKey)) return patternCache.get(cacheKey) ?? null;
   if (!isValidPattern(pattern, kind)) {
-    patternCache.set(cacheKey, null);
-    return null;
+    return rememberPattern(cacheKey, null);
   }
 
   let source = '';
@@ -114,10 +125,8 @@ export function compilePermalinkPattern(
 
   try {
     const regex = new RegExp(`^${source}$`);
-    patternCache.set(cacheKey, regex);
-    return regex;
+    return rememberPattern(cacheKey, regex);
   } catch {
-    patternCache.set(cacheKey, null);
-    return null;
+    return rememberPattern(cacheKey, null);
   }
 }

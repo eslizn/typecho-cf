@@ -107,14 +107,25 @@ async function prepareTagPlan(db: Database, tags: string, contentId?: number): P
     .map(slug => [slug, { name, slug }] as const))).values()];
 }
 
-function buildAttachmentClaimStatements(db: Database, parent: number, authorId: number, ids: number[]) {
-  return chunkArray(ids, D1_SAFE_IN_LIST_SIZE - 3).map(chunk => db.update(schema.contents)
+function buildAttachmentClaimStatements(
+  db: Database,
+  parent: number,
+  authorId: number,
+  ids: number[],
+  requireParentType?: 'post' | 'page',
+) {
+  const parentExists = requireParentType
+    ? sql`EXISTS (SELECT 1 FROM ${schema.contents} WHERE ${schema.contents.cid} = ${parent} AND ${schema.contents.type} = ${requireParentType})`
+    : undefined;
+  const chunkSize = requireParentType ? D1_SAFE_IN_LIST_SIZE - 5 : D1_SAFE_IN_LIST_SIZE - 3;
+  return chunkArray(ids, chunkSize).map(chunk => db.update(schema.contents)
     .set({ parent })
     .where(and(
       inArray(schema.contents.cid, chunk),
       eq(schema.contents.type, 'attachment'),
       eq(schema.contents.authorId, authorId),
       or(eq(schema.contents.parent, 0), isNull(schema.contents.parent)),
+      ...(parentExists ? [parentExists] : []),
     )));
 }
 
@@ -527,7 +538,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
         request, formData, db, options, user: auth.user, action, i18n: admin.i18n,
         capabilityRuntime: pluginCtx.capabilityRuntime,
       });
-      contentData = validateFilteredContent(protectedContentData, filtered);
+      contentData = validateFilteredContent(protectedContentData, filtered, admin.i18n);
     } catch (error) {
       if (error instanceof WriteFilterError) return jsonError(400, error.message);
       throw error;
@@ -582,7 +593,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
                 for (const chunk of chunkArray(categoryIds, D1_SAFE_IN_LIST_SIZE)) {
                   createStatements.push(
                     db.update(schema.metas)
-                      .set({ count: sql`${schema.metas.count} + 1` })
+                      .set({ count: sql`COALESCE(${schema.metas.count}, 0) + 1` })
                       .where(inArray(schema.metas.mid, chunk)),
                   );
                 }
@@ -594,7 +605,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
                 for (const chunk of chunkArray(tagPlan.map((tag) => tag.slug), D1_SAFE_IN_LIST_SIZE)) {
                   createStatements.push(
                     db.update(schema.metas)
-                      .set({ count: sql`${schema.metas.count} + 1` })
+                      .set({ count: sql`COALESCE(${schema.metas.count}, 0) + 1` })
                       .where(and(
                         eq(schema.metas.type, 'tag'),
                         inArray(schema.metas.slug, chunk),
@@ -623,7 +634,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
 
     // Trigger post/page finish hooks
     const finishData = { ...contentData, cid: newCid };
-    if (!isDraft) {
+    const isPublished = !isDraft && finalPolicy.status === 'publish';
+    if (isPublished) {
       await doHook(pluginCtx, type === 'page' ? 'page:afterPublish' : 'post:afterPublish', finishData, {
         capabilityRuntime: pluginCtx.capabilityRuntime,
       });
@@ -633,7 +645,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
     });
 
     await purgeContentAndRelatedCache(db, options, newCid, finishData as typeof schema.contents.$inferSelect);
-    if (!isDraft) {
+    if (isPublished) {
       scheduleOutboundPingbacks(locals, options, finishData as typeof schema.contents.$inferSelect, now);
     }
 
@@ -643,9 +655,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
       request,
       options,
       auth.uid,
-      isDraft
-        ? i18nMessage('admin.notice.saved', 'Saved successfully.')
-        : i18nMessage('admin.notice.published', 'Published successfully.'),
+      isPublished
+        ? i18nMessage('admin.notice.published', 'Published successfully.')
+        : i18nMessage('admin.notice.saved', 'Saved successfully.'),
       isDraft ? editUrl : listUrl,
     );
   }
@@ -734,7 +746,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
           request, formData, db, options, user: auth.user, action, existing, i18n: admin.i18n,
           capabilityRuntime: pluginCtx.capabilityRuntime,
         });
-        revisionData = validateFilteredContent(revisionBaseline, filtered);
+        revisionData = validateFilteredContent(revisionBaseline, filtered, admin.i18n);
         const revisionPolicy = resolveContentWritePolicy({
           kind: existingBaseType,
           isEditor,
@@ -757,16 +769,33 @@ export const POST: APIRoute = async ({ request, locals }) => {
       // D1 serializes these write batches. The existence check and insertion
       // share one statement, so concurrent first saves reuse the same row.
       const revisionStatements = [
-        db.insert(schema.contents).select(sql`
-          SELECT NULL, NULL, NULL, 0, 0, NULL, 0, 0, NULL, 'revision', 'draft',
-            NULL, 0, '0', '0', '0', ${cid}
-          WHERE ${revisionCidRef} IS NULL
-            AND EXISTS (SELECT 1 FROM typecho_contents WHERE cid = ${cid} AND type = ${existingBaseType})
-        `),
+        db.insert(schema.contents).select((qb) => qb.select({
+          cid: sql<number>`NULL`.as('cid'),
+          title: sql<string | null>`NULL`.as('title'),
+          slug: sql<string | null>`NULL`.as('slug'),
+          created: sql<number>`0`.as('created'),
+          modified: sql<number>`0`.as('modified'),
+          text: sql<string | null>`NULL`.as('text'),
+          order: sql<number>`0`.as('order'),
+          authorId: sql<number>`0`.as('authorId'),
+          template: sql<string | null>`NULL`.as('template'),
+          type: sql<string>`'revision'`.as('type'),
+          status: sql<string>`'draft'`.as('status'),
+          password: sql<string | null>`NULL`.as('password'),
+          commentsNum: sql<number>`0`.as('commentsNum'),
+          allowComment: sql<string>`'0'`.as('allowComment'),
+          allowPing: sql<string>`'0'`.as('allowPing'),
+          allowFeed: sql<string>`'0'`.as('allowFeed'),
+          parent: sql<number>`${cid}`.as('parent'),
+        }).from(schema.contents).where(and(
+          eq(schema.contents.cid, cid),
+          eq(schema.contents.type, existingBaseType),
+          sql`${revisionCidRef} IS NULL`,
+        )).limit(1)),
         db.update(schema.contents).set(revisionData as typeof schema.contents.$inferInsert)
           .where(sql`cid = ${revisionCidRef}`).returning({ cid: schema.contents.cid }),
         ...buildCustomFieldStatements(db, revisionCidRef, formData),
-        ...buildAttachmentClaimStatements(db, cid, auth.uid, attachmentIds),
+        ...buildAttachmentClaimStatements(db, cid, auth.uid, attachmentIds, existingBaseType),
         ...buildTagMetaStatements(db, tagPlan),
         db.delete(schema.relationships).where(sql`${schema.relationships.cid} = ${revisionCidRef}`),
         ...buildContentCategoryStatements(db, revisionCidRef, categoryIds),
@@ -821,7 +850,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
         request, formData, db, options, user: auth.user, action, existing, i18n: admin.i18n,
         capabilityRuntime: pluginCtx.capabilityRuntime,
       });
-      contentData = validateFilteredContent(protectedContentData, filtered);
+      contentData = validateFilteredContent(protectedContentData, filtered, admin.i18n);
     } catch (error) {
       if (error instanceof WriteFilterError) return jsonError(400, error.message);
       throw error;
@@ -875,7 +904,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
     }, fallbackSlug);
 
     const finishData = { ...existing, ...contentData, cid };
-    if (!isDraft) {
+    const isPublished = !isDraft && finalPolicy.status === 'publish';
+    if (isPublished) {
       await doHook(pluginCtx, existingBaseType === 'page' ? 'page:afterPublish' : 'post:afterPublish', finishData, {
         capabilityRuntime: pluginCtx.capabilityRuntime,
       });
@@ -888,7 +918,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
       ...existing,
       ...contentData,
     });
-    if (!isDraft) {
+    if (isPublished) {
       scheduleOutboundPingbacks(locals, options, finishData as typeof schema.contents.$inferSelect, now);
     }
 
@@ -898,9 +928,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
       request,
       options,
       auth.uid,
-      isDraft
-        ? i18nMessage('admin.notice.saved', 'Saved successfully.')
-        : i18nMessage('admin.notice.published', 'Published successfully.'),
+      isPublished
+        ? i18nMessage('admin.notice.published', 'Published successfully.')
+        : i18nMessage('admin.notice.saved', 'Saved successfully.'),
       isDraft ? editUrl : listUrl,
     );
   }
@@ -923,11 +953,15 @@ export const POST: APIRoute = async ({ request, locals }) => {
       .where(and(eq(schema.contents.type, 'revision'), eq(schema.contents.parent, cid)));
     const revisionCids = revisions.map(revision => revision.cid);
     if (revisionCids.length > 0) {
-      await db.batch([
-        db.delete(schema.relationships).where(inArray(schema.relationships.cid, revisionCids)),
-        db.delete(schema.fields).where(inArray(schema.fields.cid, revisionCids)),
-        db.delete(schema.contents).where(inArray(schema.contents.cid, revisionCids)),
-      ]);
+      const dropStatements: any[] = [];
+      for (const chunk of chunkArray(revisionCids, D1_SAFE_IN_LIST_SIZE)) {
+        dropStatements.push(
+          db.delete(schema.relationships).where(inArray(schema.relationships.cid, chunk)),
+          db.delete(schema.fields).where(inArray(schema.fields.cid, chunk)),
+          db.delete(schema.contents).where(inArray(schema.contents.cid, chunk)),
+        );
+      }
+      await db.batch(dropStatements as [any, ...any[]]);
     }
     const editUrl = existingBaseType === 'page' ? `/admin/write-page?cid=${cid}` : `/admin/write-post?cid=${cid}`;
     return createAdminSuccessRedirect(
@@ -966,37 +1000,68 @@ export const POST: APIRoute = async ({ request, locals }) => {
       .where(and(eq(schema.contents.type, 'revision'), eq(schema.contents.parent, cid)));
     const deleteCids = [cid, ...revisions.map(revision => revision.cid)];
     const deleteStatements: any[] = [];
-    // Compute final counters from current published-post relationships, excluding
-    // the content and revision rows this atomic batch removes.
-    deleteStatements.push(db.update(schema.metas)
-      .set({
-        count: sql`(
-          SELECT COUNT(*)
-          FROM ${schema.relationships}
-          INNER JOIN ${schema.contents} ON ${schema.relationships.cid} = ${schema.contents.cid}
-          WHERE ${schema.relationships.mid} = ${schema.metas.mid}
-            AND ${schema.relationships.cid} NOT IN (${sql.join(deleteCids.map(id => sql`${id}`), sql`, `)})
-            AND ${schema.contents.type} = 'post'
-            AND ${schema.contents.status} = 'publish'
-        )`,
-      })
-      .where(and(
-        inArray(schema.metas.type, ['category', 'tag']),
-        sql`${schema.metas.mid} IN (
-          SELECT ${schema.relationships.mid}
-          FROM ${schema.relationships}
-          WHERE ${schema.relationships.cid} IN (${sql.join(deleteCids.map(id => sql`${id}`), sql`, `)})
-        )`,
-      )));
-    deleteStatements.push(
+    const buildChunkDeletes = () => chunkArray(deleteCids, D1_SAFE_IN_LIST_SIZE).flatMap((chunk) => [
       db.update(schema.contents)
         .set({ parent: 0 })
-        .where(and(eq(schema.contents.type, 'attachment'), inArray(schema.contents.parent, deleteCids))),
-      db.delete(schema.relationships).where(inArray(schema.relationships.cid, deleteCids)),
-      db.delete(schema.comments).where(inArray(schema.comments.cid, deleteCids)),
-      db.delete(schema.fields).where(inArray(schema.fields.cid, deleteCids)),
-      db.delete(schema.contents).where(inArray(schema.contents.cid, deleteCids)),
-    );
+        .where(and(eq(schema.contents.type, 'attachment'), inArray(schema.contents.parent, chunk))),
+      db.delete(schema.relationships).where(inArray(schema.relationships.cid, chunk)),
+      db.delete(schema.comments).where(inArray(schema.comments.cid, chunk)),
+      db.delete(schema.fields).where(inArray(schema.fields.cid, chunk)),
+      db.delete(schema.contents).where(inArray(schema.contents.cid, chunk)),
+    ]);
+    const livePublishedPostCountSql = sql`(
+      SELECT COUNT(*)
+      FROM ${schema.relationships}
+      INNER JOIN ${schema.contents} ON ${schema.relationships.cid} = ${schema.contents.cid}
+      WHERE ${schema.relationships.mid} = ${schema.metas.mid}
+        AND ${schema.contents.type} = 'post'
+        AND ${schema.contents.status} = 'publish'
+    )`;
+
+    if (deleteCids.length <= 45) {
+      // Recompute from live published-post relationships excluding deleteCids
+      // (no dependence on the pre-read existing.status snapshot).
+      deleteStatements.push(db.update(schema.metas)
+        .set({
+          count: sql`(
+            SELECT COUNT(*)
+            FROM ${schema.relationships}
+            INNER JOIN ${schema.contents} ON ${schema.relationships.cid} = ${schema.contents.cid}
+            WHERE ${schema.relationships.mid} = ${schema.metas.mid}
+              AND ${schema.relationships.cid} NOT IN (${sql.join(deleteCids.map(id => sql`${id}`), sql`, `)})
+              AND ${schema.contents.type} = 'post'
+              AND ${schema.contents.status} = 'publish'
+          )`,
+        })
+        .where(and(
+          inArray(schema.metas.type, ['category', 'tag']),
+          sql`${schema.metas.mid} IN (
+            SELECT ${schema.relationships.mid}
+            FROM ${schema.relationships}
+            WHERE ${schema.relationships.cid} IN (${sql.join(deleteCids.map(id => sql`${id}`), sql`, `)})
+          )`,
+        )));
+      deleteStatements.push(...buildChunkDeletes());
+    } else {
+      // For legacy posts with 45+ revisions, delete first inside the atomic
+      // batch and then live-recount affected metas in chunks under D1's cap.
+      const affectedMidSet = new Set<number>();
+      for (const chunk of chunkArray(deleteCids, D1_SAFE_IN_LIST_SIZE)) {
+        const rows = await db.selectDistinct({ mid: schema.relationships.mid })
+          .from(schema.relationships)
+          .where(inArray(schema.relationships.cid, chunk));
+        for (const row of rows) affectedMidSet.add(row.mid);
+      }
+      deleteStatements.push(...buildChunkDeletes());
+      for (const midChunk of chunkArray([...affectedMidSet], D1_SAFE_IN_LIST_SIZE - 2)) {
+        deleteStatements.push(db.update(schema.metas)
+          .set({ count: livePublishedPostCountSql })
+          .where(and(
+            inArray(schema.metas.type, ['category', 'tag']),
+            inArray(schema.metas.mid, midChunk),
+          )));
+      }
+    }
     if (isPage && options.frontPage === `page:${cid}`) {
       deleteStatements.push(
         db.update(schema.options)

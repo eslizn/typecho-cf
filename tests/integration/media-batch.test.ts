@@ -49,7 +49,7 @@ async function seedAttachment(
   authorId = 1,
 ) {
   const slug = overrides.slug || `attachment-${Date.now()}-${Math.random()}`;
-  const meta = JSON.stringify({ path: `uploads/${slug}.jpg`, type: 'image/jpeg', size: 1024 });
+  const meta = JSON.stringify({ path: `usr/uploads/${slug}.jpg`, type: 'image/jpeg', size: 1024 });
   await db.insert(schema.contents).values({
     title: 'Test File',
     slug,
@@ -219,5 +219,20 @@ describe('POST /api/admin/media-batch', () => {
     const res = await POST({ request: req, locals: {}, url: new URL(req.url) } as any);
     expect(res.status).toBe(302);
     expect(res.headers.get('location')).toContain('manage-medias');
+  });
+
+  it('refuses to call R2 BUCKET.delete for paths outside usr/uploads/', async () => {
+    const admin = await seedAdmin(testDb, { secret: TEST_SECRET, authCode: TEST_AUTH_CODE, group: 'administrator' });
+    const cookie = await makeAuthCookie(testDb, admin.uid, TEST_AUTH_CODE, TEST_SECRET);
+    const att = await seedAttachment(testDb, {
+      slug: 'unsafe-legacy',
+      text: JSON.stringify({ path: 'uploads/escape.jpg', type: 'image/jpeg', size: 100 }),
+    });
+
+    const req = makeBatchRequest([att.cid!], cookie);
+    await POST({ request: req, locals: {}, url: new URL(req.url) } as any);
+
+    expect(await testDb.select().from(schema.contents)).toHaveLength(0);
+    expect(mockBucketDelete).not.toHaveBeenCalled();
   });
 });

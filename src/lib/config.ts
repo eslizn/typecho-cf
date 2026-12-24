@@ -130,6 +130,7 @@ export function parseConfigFormData(
   configDef: Record<string, ConfigField>,
   formData: FormData,
 ): Record<string, any> {
+  const uniqueKeys = [...new Set([...formData.keys()])];
   const settings: Record<string, any> = {};
   for (const [key, field] of Object.entries(configDef)) {
     if (field.type === 'checkbox') {
@@ -140,11 +141,11 @@ export function parseConfigFormData(
         settings[key] = formData.has(key) ? '1' : '0';
       }
     } else if (field.type === 'object') {
-      settings[key] = parseObjectField(key, field, formData);
+      settings[key] = parseObjectField(key, field, formData, uniqueKeys);
     } else if (field.type === 'repeatable') {
-      settings[key] = parseRepeatableField(key, field, formData);
+      settings[key] = parseRepeatableField(key, field, formData, uniqueKeys);
     } else if (field.type === 'tokens') {
-      settings[key] = parseTokensField(key, formData);
+      settings[key] = parseTokensField(key, formData, uniqueKeys);
     } else {
       settings[key] = formData.get(key)?.toString() ?? '';
     }
@@ -152,18 +153,21 @@ export function parseConfigFormData(
   return settings;
 }
 
+const CANONICAL_ARRAY_INDEX = /^(?:0|[1-9]\d*)$/;
+
 function parseRepeatableField(
   key: string,
   field: ConfigField,
   formData: FormData,
+  uniqueKeys: readonly string[],
 ): Record<string, any>[] {
   const itemFields = field.itemFields || {};
   const rows: Record<number, Record<string, any>> = {};
   const prefixPattern = new RegExp(`^${escapeRegExp(key)}\\[(\\d+)\\](?:\\[|$)`);
 
-  for (const name of new Set([...formData.keys()])) {
+  for (const name of uniqueKeys) {
     const match = name.match(prefixPattern);
-    if (!match) continue;
+    if (!match || !CANONICAL_ARRAY_INDEX.test(match[1])) continue;
     const index = Number(match[1]);
     if (Number.isSafeInteger(index)) rows[index] ||= {};
   }
@@ -174,15 +178,15 @@ function parseRepeatableField(
       const index = Number(indexText);
       const rowPrefix = `${key}[${index}]`;
       const rowId = formData.get(`${rowPrefix}[${CONFIG_ROW_ID}]`);
-      if (typeof rowId === 'string' && /^\d+$/.test(rowId)) {
+      if (typeof rowId === 'string' && CANONICAL_ARRAY_INDEX.test(rowId)) {
         row[CONFIG_ROW_ID] = rowId;
       }
 
       let hasDeclaredValue = false;
       for (const [itemKey, itemField] of Object.entries(itemFields)) {
         const inputName = `${rowPrefix}[${itemKey}]`;
-        if (hasFormField(formData, inputName, itemField)) hasDeclaredValue = true;
-        row[itemKey] = readConfigFieldValue(formData, inputName, itemField);
+        if (hasFormField(formData, inputName, itemField, uniqueKeys)) hasDeclaredValue = true;
+        row[itemKey] = readConfigFieldValue(formData, inputName, itemField, uniqueKeys);
       }
       if (!hasDeclaredValue) return null;
       return applyRepeatableDefaults(row, itemFields);
@@ -197,15 +201,18 @@ function parseRepeatableField(
 
 /**
  * Parse a read-only access-token list. Each row carries a stable id and its
- * current value; an empty value marks a row that the save boundary fills with
- * a freshly generated token.
+ * current value; empty rows are dropped during normalization.
  */
-function parseTokensField(key: string, formData: FormData): Array<{ id: string; token: string }> {
+function parseTokensField(
+  key: string,
+  formData: FormData,
+  uniqueKeys: readonly string[],
+): Array<{ id: string; token: string }> {
   const rows: Record<number, { id: string; token: string }> = {};
   const pattern = new RegExp(`^${escapeRegExp(key)}\\[(\\d+)\\]\\[(id|token)\\]$`);
-  for (const name of new Set([...formData.keys()])) {
+  for (const name of uniqueKeys) {
     const match = name.match(pattern);
-    if (!match) continue;
+    if (!match || !CANONICAL_ARRAY_INDEX.test(match[1])) continue;
     const index = Number(match[1]);
     if (!Number.isSafeInteger(index)) continue;
     const row = rows[index] ||= { id: '', token: '' };
@@ -221,10 +228,11 @@ function parseObjectField(
   key: string,
   field: ConfigField,
   formData: FormData,
+  uniqueKeys: readonly string[],
 ): Record<string, any> {
   const values: Record<string, any> = {};
   for (const [childKey, childField] of Object.entries(field.itemFields || {})) {
-    values[childKey] = readConfigFieldValue(formData, `${key}[${childKey}]`, childField);
+    values[childKey] = readConfigFieldValue(formData, `${key}[${childKey}]`, childField, uniqueKeys);
   }
   return values;
 }
@@ -234,7 +242,7 @@ function applyRepeatableDefaults(
   itemFields: Record<string, ConfigField>,
 ): Record<string, any> {
   const result: Record<string, any> = {};
-  if (typeof row[CONFIG_ROW_ID] === 'string' && /^\d+$/.test(row[CONFIG_ROW_ID])) {
+  if (typeof row[CONFIG_ROW_ID] === 'string' && CANONICAL_ARRAY_INDEX.test(row[CONFIG_ROW_ID])) {
     result[CONFIG_ROW_ID] = row[CONFIG_ROW_ID];
   }
   for (const [key, field] of Object.entries(itemFields)) {
@@ -249,6 +257,7 @@ function readConfigFieldValue(
   formData: FormData,
   name: string,
   field: ConfigField,
+  uniqueKeys: readonly string[],
 ): unknown {
   if (field.type === 'checkbox') {
     if (field.options) {
@@ -257,21 +266,26 @@ function readConfigFieldValue(
     return formData.has(name) ? '1' : '0';
   }
   if (field.type === 'repeatable') {
-    return parseRepeatableField(name, field, formData);
+    return parseRepeatableField(name, field, formData, uniqueKeys);
   }
   if (field.type === 'object') {
-    return parseObjectField(name, field, formData);
+    return parseObjectField(name, field, formData, uniqueKeys);
   }
   if (field.type === 'tokens') {
-    return parseTokensField(name, formData);
+    return parseTokensField(name, formData, uniqueKeys);
   }
   return formData.get(name)?.toString() ?? getFieldDefault(field);
 }
 
-function hasFormField(formData: FormData, name: string, field: ConfigField): boolean {
+function hasFormField(
+  formData: FormData,
+  name: string,
+  field: ConfigField,
+  uniqueKeys: readonly string[],
+): boolean {
   if (field.type === 'repeatable' || field.type === 'object' || field.type === 'tokens') {
     const prefix = `${name}[`;
-    return [...new Set([...formData.keys()])].some(key => key.startsWith(prefix));
+    return uniqueKeys.some(key => key.startsWith(prefix));
   }
   return formData.has(name);
 }
@@ -401,14 +415,15 @@ export function restoreConfigValue(field: ConfigField, incoming: unknown, previo
   return incoming.map((row, index) => {
     if (!isRecord(row)) return {};
     const submittedRowId = row[CONFIG_ROW_ID];
-    const previousIndex = typeof submittedRowId === 'string' && /^\d+$/.test(submittedRowId)
+    const hasExplicitRowId = typeof submittedRowId === 'string' && CANONICAL_ARRAY_INDEX.test(submittedRowId);
+    const previousIndex = hasExplicitRowId
       ? Number(submittedRowId)
-      : index;
-    const previousRow = Number.isSafeInteger(previousIndex) && isRecord(previousRows[previousIndex])
+      : (incoming.length === previousRows.length ? index : -1);
+    const previousRow = previousIndex >= 0 && Number.isSafeInteger(previousIndex) && isRecord(previousRows[previousIndex])
       ? previousRows[previousIndex]
       : {};
     const restored: Record<string, unknown> = {};
-    if (typeof submittedRowId === 'string' && /^\d+$/.test(submittedRowId)) {
+    if (hasExplicitRowId) {
       // Keep the transient identity through the validation/allowlist pipeline;
       // stripConfigRowIds() removes it immediately before persistence.
       restored[CONFIG_ROW_ID] = submittedRowId;
@@ -548,6 +563,11 @@ function normalizeConfigValue(field: ConfigField, value: unknown): unknown {
         ? candidate
         : normalizeScalarFallback(field, '');
     }
+    if (field.optionsSource === 'r2Bindings') {
+      return candidate === '' || (/^[A-Za-z_][A-Za-z0-9_]*$/.test(candidate) && !disabledOptions(field).has(candidate))
+        ? candidate
+        : normalizeScalarFallback(field, '');
+    }
     if ((!field.options || Object.hasOwn(field.options, candidate)) && !disabledOptions(field).has(candidate)) {
       return candidate;
     }
@@ -577,7 +597,7 @@ function normalizeRepeatableRows(field: ConfigField, value: unknown[]): Record<s
   const itemFields = field.itemFields || {};
   return value.filter(isRecord).map((row) => {
     const clean: Record<string, unknown> = {};
-    if (typeof row[CONFIG_ROW_ID] === 'string' && /^\d+$/.test(row[CONFIG_ROW_ID])) {
+    if (typeof row[CONFIG_ROW_ID] === 'string' && CANONICAL_ARRAY_INDEX.test(row[CONFIG_ROW_ID])) {
       clean[CONFIG_ROW_ID] = row[CONFIG_ROW_ID];
     }
     for (const [key, itemField] of Object.entries(itemFields)) {
@@ -594,6 +614,11 @@ export interface TokenLimitOverflow {
   count: number;
 }
 
+export type TokenValidationIssue =
+  | { code: 'limit'; max: number; count: number }
+  | { code: 'invalid' }
+  | { code: 'duplicate' };
+
 /**
  * Detect a token list that exceeds the per-field maximum. Runs on the submitted
  * value before normalization trims it, so the save can fail loudly instead of
@@ -604,6 +629,58 @@ export function findTokenLimitOverflow(
   value: unknown,
 ): TokenLimitOverflow | null {
   return findTokenOverflowInFields(fields, isRecord(value) ? value : {});
+}
+
+/**
+ * Validate token lists before allowlist stripping so non-empty malformed or
+ * duplicate tokens fail loudly instead of disappearing silently. Empty rows
+ * remain permitted and are dropped during normalization.
+ */
+export function findTokenValidationError(
+  fields: Record<string, ConfigField>,
+  value: unknown,
+): TokenValidationIssue | null {
+  return findTokenValidationErrorInFields(fields, isRecord(value) ? value : {});
+}
+
+function findTokenValidationErrorInFields(
+  fields: Record<string, ConfigField>,
+  source: Record<string, unknown>,
+): TokenValidationIssue | null {
+  for (const [key, field] of Object.entries(fields)) {
+    const found = findTokenValidationErrorInField(field, source[key]);
+    if (found) return found;
+  }
+  return null;
+}
+
+function findTokenValidationErrorInField(field: ConfigField, value: unknown): TokenValidationIssue | null {
+  if (field.type === 'tokens') {
+    if (!Array.isArray(value)) return null;
+    const rows = value.filter(isRecord);
+    if (rows.length > CONFIG_TOKEN_MAX) return { code: 'limit', max: CONFIG_TOKEN_MAX, count: rows.length };
+    const seen = new Set<string>();
+    for (const entry of rows) {
+      const raw = typeof entry.token === 'string' ? entry.token.trim() : '';
+      if (!raw) continue;
+      if (!CONFIG_TOKEN_PATTERN.test(raw)) return { code: 'invalid' };
+      if (seen.has(raw)) return { code: 'duplicate' };
+      seen.add(raw);
+    }
+    return null;
+  }
+  const itemFields = field.itemFields || {};
+  if (field.type === 'object' && isRecord(value)) {
+    return findTokenValidationErrorInFields(itemFields, value);
+  }
+  if (field.type === 'repeatable' && Array.isArray(value)) {
+    for (const row of value) {
+      if (!isRecord(row)) continue;
+      const found = findTokenValidationErrorInFields(itemFields, row);
+      if (found) return found;
+    }
+  }
+  return null;
 }
 
 function findTokenOverflowInFields(

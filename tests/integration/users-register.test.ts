@@ -110,9 +110,13 @@ describe('users/register endpoint (G1-5)', () => {
     registerPlugin(pluginId, { id: pluginId, name: pluginId });
     const events: string[] = [];
     let beforeData: Record<string, unknown> | undefined;
+    let beforeFormData: FormData | undefined;
+    let beforeI18n: unknown;
     let afterUser: Record<string, unknown> | undefined;
     addHook('user:register:before', pluginId, (data: Record<string, unknown>, extra: any) => {
       beforeData = data;
+      beforeFormData = extra.formData;
+      beforeI18n = extra.i18n;
       events.push(`before:${extra.passwordLength}`);
       return { ...data, screenName: 'Bob Display' };
     });
@@ -134,10 +138,38 @@ describe('users/register endpoint (G1-5)', () => {
       expect(response.status).toBe(302);
       expect(beforeData).toEqual({ name: 'bob', mail: 'b@b.com', screenName: 'bob' });
       expect(beforeData).not.toHaveProperty('password');
+      expect(beforeFormData?.get('name')).toBe('bob');
+      expect(beforeFormData?.get('password')).toBeNull();
+      expect(beforeI18n).toBeTruthy();
       expect(afterUser).toMatchObject({ name: 'bob', mail: 'b@b.com', screenName: 'Bob Display' });
       expect(afterUser).not.toHaveProperty('password');
       expect(afterUser).not.toHaveProperty('authCode');
       expect(events).toEqual(['before:17', 'after']);
+    } finally {
+      removePluginHooks(pluginId);
+    }
+  });
+
+  it('rejects case-insensitive duplicate screenName with 409', async () => {
+    await seedRegistrationOpen();
+    await testDb.insert(schema.users).values({
+      name: 'alice', mail: 'alice@example.com', password: 'hash', screenName: 'AliceDisplay', group: 'subscriber', authCode: 'a',
+    });
+    const pluginId = 'register-screenname-test';
+    registerPlugin(pluginId, { id: pluginId, name: pluginId });
+    addHook('user:register:before', pluginId, (data: Record<string, unknown>) => ({
+      ...data,
+      screenName: 'alicedisplay',
+    }));
+    try {
+      await testDb.insert(schema.options).values({
+        name: 'activatedPlugins', user: 0, value: JSON.stringify([pluginId]),
+      });
+      const res = await POST({
+        request: buildRequest({ origin: SITE_URL, body: { name: 'bob', mail: 'bob@example.com', password: 'strong-secret-123' } }),
+        locals: {},
+      } as any);
+      expect(res.status).toBe(409);
     } finally {
       removePluginHooks(pluginId);
     }

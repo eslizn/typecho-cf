@@ -85,13 +85,9 @@ src/lib/context.ts      — 请求上下文（DB / options / user / CSRF）
   ├─ src/lib/plugin.ts  — setActivatedPlugins / doHook
   └─ src/lib/cache.ts
 
-src/lib/plugin.ts       — 插件系统核心（~670 行）
+src/lib/plugin.ts       — 插件系统核心（~840 行；注册表 / 生命周期 / 配置）
   ├─ 插件注册表（Map<id, PluginInfo>）
-  ├─ Hook 注册表（Map<HookPoint, HookRegistration[]>）
-  ├─ doHook() — call 钩子（副作用，无返回值）
-  ├─ applyFilter() — filter 钩子（链式变换，抛异常中断）
-  ├─ applyFilterSafely() — filter 钩子（吞异常，展示用）
-  └─ HookPoints 常量 — 70+ canonical 挂载点定义
+  └─ src/lib/hooks.ts   — Hook 注册表（Map<HookPoint, HookRegistration[]>）、doHook / applyFilter / applyFilterSafely 与 70+ canonical HookPoints 常量
 
 src/lib/theme.ts        — 主题系统
 src/integrations/theme-loader.ts   — 构建时发现主题包 → 虚拟模块
@@ -124,6 +120,7 @@ src/lib/constants.ts   — 跨模块常量（密码最小长度、slug 后缀上
 - 列名必须与 PHP Typecho 保持一致
 - Schema 定义在 `src/db/schema.ts`，修改后必须运行 `pnpm run ops db generate`；`drizzle/` 目录（迁移 SQL + meta 快照）已纳入版本控制，生成的迁移必须随 schema 变更一起提交
 - `typecho_contents_slug_unique` 是 `slug IS NOT NULL AND type IS NOT 'revision'` 的部分唯一索引；revision 可复用父内容 slug。运行时升级先按 cid 升序保留每组最低 cid 的原 slug，再将后续重复项改为 `<slug>-<cid>`；若该值已占用则追加稳定数字后缀，绝不覆盖现存 slug
+- `typecho_users_screenName` 是基于表达式 ``lower(`screenName`)``（不带表名前缀）的大小写不敏感唯一索引；运行时升级与迁移工具均先将空串/纯空白 `screenName` 归一为 `NULL`，再按 `uid` 升序为重复项追加 `-<uid>` 及稳定数字后缀
 - **禁止手动修改 `drizzle/` 目录下的迁移文件**
 - 建表 SQL 由 `src/lib/schema-sql.ts` 在运行时从 Drizzle schema 反射生成（`generateCreateSQL()` 同时输出 CREATE TABLE 与 CREATE INDEX；中间件首次命中时会在后台幂等地补齐生产库索引）
 - FTS5 搜索索引（`typecho_contents_fts` 虚拟表 + 同步触发器）由运行时引导创建/回填（`src/lib/fulltext.ts`、`isolate-boot.ts`），属于派生索引，**不纳入 Drizzle schema 与迁移**；新库安装时由 `generateCreateSQL()` 一并创建
@@ -196,7 +193,7 @@ const ip = getClientIp(request);
 
 ### 5.3 R2 文件访问
 
-通过 `src/pages/usr/uploads/[...path].ts` 代理访问。
+通过 `src/pages/usr/uploads/[...path].ts` 代理访问。该路由为「知 URL 即可访问」的静态直链代理（不查询 D1 做父文章权限检查，依赖随机/不可猜测的对象键名与边缘缓存语义），同时校验路径合法性并对 `image/svg+xml` 强制 `Content-Disposition: attachment`。
 
 ---
 
@@ -221,7 +218,7 @@ addHook(hookPoint, pluginId, handler, priority = 10)
 ### 6.2.1 懒加载初始化
 
 - 插件 `init()` **不在 build 时直接执行**；`plugin-loader.ts` 通过 `registerPluginLoaders()` 登记字面量动态 import，未激活插件的模块不会在 isolate 启动时求值
-- 真正的 `init({ addHook, pluginId })` 由异步的 `setActivatedPlugins(activatedIds)` 在第一次激活时按需触发；调用方必须 `await`，未激活的插件不会注入任何 hook
+- 真正的 `init(ctx: PluginInitContext)`（含 `addHook`、`HookPoints`、`pluginId`、`registerRouteResolver`、`registerAdminPath`、`registerCapability?`、`registerTranslations`、`registerScheduledTask`、`registerAsyncTask`、`enqueueAsyncTask`）由异步的 `setActivatedPlugins(activatedIds)` 在第一次激活时按需触发；调用方必须 `await`，未激活的插件不会注入任何 hook
 - 插件不要在模块顶层做副作用（数据库读写、外部请求、`addHook` 写入），所有注册逻辑必须放在导出的 `init()` 内
 - `plugin-loader.ts` 生成的注册代码同时以 `virtual:typecho-plugin-registry` 虚拟模块暴露，并由 `src/middleware.ts` 静态导入；保证冷启动 isolate 的第一次请求（例如直接访问插件路由 `/webdav`）在 `setActivatedPlugins` 执行前 loader 表已就绪
 
@@ -293,7 +290,7 @@ WebDAV 插件的文件管理器是完整参考实现：`admin:page` 返回包含
 `request:begin`, `request:end`, `admin:begin`, `admin:end`, `archive:init`, `archive:beforeRender`, `archive:afterRender`, `archive:index`, `archive:single`, `archive:category`, `archive:tag`, `archive:author`, `archive:date`, `archive:search`, `post:afterPublish`, `post:afterSave`, `post:beforeDelete`, `post:afterDelete`, `page:afterPublish`, `page:afterSave`, `page:beforeDelete`, `page:afterDelete`, `comment:afterCreate`, `feedback:trackback:after`, `feedback:pingback:after`, `comment:reply`, `comment:action`, `user:login:success`, `user:login:failure`, `user:logout`, `user:register:after`, `upload:after`, `upload:delete`
 
 **filter**：
-`request:route`, `admin:head`, `admin:footer`, `admin:nav`, `admin:login:head`, `admin:login:form`, `admin:page`, `admin:writePost:option`, `admin:writePost:advanceOption`, `admin:writePost:bottom`, `admin:writePage:option`, `admin:writePage:advanceOption`, `admin:writePage:bottom`, `admin:managePosts:titleActions`, `admin:profile:bottom`, `plugin:config:beforeSave`, `archive:query`, `frontend:head`, `frontend:footer`, `content:data`, `content:title`, `content:excerpt`, `content:markdown`, `content:rendered`, `comment:data`, `comment:markdown`, `comment:rendered`, `post:write`, `page:write`, `comment:beforeSave`, `feedback:trackback:before`, `feedback:pingback:before`, `user:login:before`, `user:register:before`, `upload:before`, `feed:item`, `feed:render`, `sidebar:data`, `csp:directives`
+`request:route`, `admin:head`, `admin:footer`, `admin:nav`, `admin:login:head`, `admin:login:form`, `admin:register:head`, `admin:register:form`, `admin:page`, `admin:writePost:option`, `admin:writePost:advanceOption`, `admin:writePost:bottom`, `admin:writePage:option`, `admin:writePage:advanceOption`, `admin:writePage:bottom`, `admin:managePosts:titleActions`, `admin:profile:bottom`, `plugin:config:beforeSave`, `archive:query`, `frontend:head`, `frontend:footer`, `content:data`, `content:title`, `content:excerpt`, `content:markdown`, `content:rendered`, `comment:data`, `comment:markdown`, `comment:rendered`, `post:write`, `page:write`, `comment:beforeSave`, `feedback:trackback:before`, `feedback:pingback:before`, `user:login:before`, `user:register:before`, `upload:before`, `feed:item`, `feed:render`, `sidebar:data`, `csp:directives`
 
 **动态插件动作 filter**：
 `plugin:<id>:action:authorize`, `plugin:<id>:action`
@@ -422,7 +419,7 @@ WebDAV 插件的文件管理器是完整参考实现：`admin:page` 返回包含
 - 管理接口 → `src/pages/api/admin/<name>.ts`（必须经过 `requireAdminAction(request, group)`，默认开启 CSRF + Origin 同源校验）
 - 文件格式：`.ts`，直接 `export const POST/PUT/DELETE = ...`，返回 `Response`
 - 路由由 Astro 文件系统路由自动生成
-- `src/pages/api/admin/meta.ts` 只能写入 `category` / `tag` 两类元数据，禁止接受任意 `type`；删除分类前必须拒绝默认分类与有文章关联的分类
+- `src/pages/api/admin/meta.ts` 只能写入 `category` / `tag` 两类元数据，禁止接受任意 `type`；删除默认分类必须拒绝，删除其他有文章关联的分类时将孤儿文章迁移至默认/兜底分类
 - `src/pages/api/admin/content.ts` 保存文章/页面时必须确保 `contents.slug` 唯一；DB 的 `typecho_contents_slug_unique` 部分唯一索引覆盖所有非 revision 且非空 slug，revision 可复用父级 slug。应用层先由 `resolveUniqueContentSlug` 生成 `<slug>-<cid>` 后缀，并只对该索引冲突做有界重试
 - `src/pages/api/install.ts` 的 install handler 必须用 `.returning()` 拿真实自增主键，不准硬编码 `cid:1` / `mid:1`；slug 冲突要走 `resolveSlug` 后缀策略
 - 副作用类管理操作禁止响应 GET（`delete-spam` 等），统一走 POST + CSRF
@@ -465,7 +462,7 @@ Cloudflare Workers 单个 isolate 内的模块级状态会在异步请求间交�
 
 **扩展属性**：
 - `showWhen` — 条件显示，仅适用于 `repeatable.itemFields`。格式：`{ field: "provider", value: "s3" }`，`value` 可为单值或数组
-- `optionsSource` — 动态选项源，仅适用于 `select`。支持 `"r2Bindings"`（自动读取 wrangler.jsonc 中的 R2 binding 名称），或 `{ capability, ownerPluginId?, minVersion? }`：由其他插件通过 capability 发布选项（能力需实现 `listOptions(): Array<{ value: string; label?: string }>`），解析失败时渲染空列表，字段值只做长度/可见字符校验，由插件在 `plugin:config:beforeSave` 中用同一 capability 复核
+- `optionsSource` — 动态选项源，仅适用于 `select`。支持 `"r2Bindings"`（枚举运行时 `env` 中的 R2 binding 名称，无命中时回退 `BUCKET`），或 `{ capability, ownerPluginId?, minVersion? }`：由其他插件通过 capability 发布选项（能力需实现 `listOptions(): Array<{ value: string; label?: string }>`），解析失败时渲染空列表，字段值只做长度/可见字符校验，由插件在 `plugin:config:beforeSave` 中用同一 capability 复核
 
 - `optionDisabled` — 选项值数组，适用于 `select` / `radio` / `option` 型 `checkbox`。命中该数组的选项渲染为 disabled，且服务端在保存时直接丢弃该值（即使被伪造提交）。用于「能力已预留但暂未实现」这类场景，不要用文案标注代替禁用
 - `itemFields` — 嵌套字段定义，适用于 `object` 与 `repeatable`；两者允许递归嵌套
@@ -476,7 +473,7 @@ Cloudflare Workers 单个 isolate 内的模块级状态会在异步请求间交�
 - `statusField` — 仅适用于 `collapsible` 的 `repeatable`。声明在卡片头部渲染为状态徽标的 itemFields（如 `enabled`）
 - `tokens` — 只读的密钥列表，值为 `[{ id, token }]`。页面只提供「生成 / 复制 / 删除」，没有编辑框；「生成」在**前端**用 `crypto.getRandomValues` 生成（最多 20 个，16–128 位 `A-Za-z0-9_-`），随表单提交、点保存才持久化。服务端只做校验与 allowlist，空值行不落库；超过 20 个时保存直接报错，不做静默截断，前端达到上限会禁用生成按钮。删除行即删除密钥，全部删空表示该功能不再可用。`tokens` 不做掩码，因为需要复制原文
 
-**boolean 型 select**：当选项值为 `"true"` / `"false"` 时，系统通过 `parseBoolean` 辅助函数转换为实际 boolean 存储。在 `plugin:config:beforeSave` hook 中需显式返回该字段（boolean 值），否则会被过滤丢失。
+**boolean 型 select**：`src/lib/config.ts` 不提供全局 `parseBoolean` 转换；`select` 的 `"true"` / `"false"` 选项值按字符串原样保存，需要 boolean 时由各插件在自己的 `plugin:config:beforeSave` / 规范化函数中自行转换并返回。
 
 声明 `config` 后，管理插件列表自动显示「设置」链接；主题则在「外观」卡片显示「设置」链接。
 
@@ -488,14 +485,14 @@ Cloudflare Workers 单个 isolate 内的模块级状态会在异步请求间交�
 
 - Vitest 在 Node.js 环境运行
 - `tests/__mocks__/cloudflare-workers.ts` 提供 `cloudflare:workers` 模块 stub
-- 集成测试通过 `@libsql/client` 创建内存 SQLite 数据库
+- 集成测试通过 `@libsql/client` 创建临时文件 SQLite 数据库（避开 `transaction()` 丢失 `:memory:` 句柄；`tests/helpers.ts` 通过模板库复制并自动关闭/清理 `.db`/`-wal`/`-shm`）
 
 ### 10.2 目录结构
 
 - 单元测试 → `tests/unit/<name>.test.ts`
 - API 集成测试 → `tests/integration/<name>.test.ts`
-- 插件测试 → `src/plugins/<name>/*.test.ts`（与入口同目录）；核心库单测一律放 `tests/unit/`（`src/lib/plugin.test.ts` 是历史遗留位置）
-- 模板渲染测试 → `tests/astro/<name>.test.ts`，用 Astro Container API（`experimental_AstroContainer`）真正渲染 `.astro` 组件并断言产出的 HTML；由独立工程 `vitest.astro.config.ts` 运行（`pnpm run test:astro`，CI 与 `pnpm run test` 一起跑）。不要在 `tests/unit/` 里用 `readFileSync` 断言模板源码——模板断言属于这一类渲染测试
+- 插件测试 → `src/plugins/<name>/*.test.ts`（与入口同目录）；核心库单测一律放 `tests/unit/`
+- 模板渲染测试 → `tests/astro/<name>.test.ts`，用 Astro Container API（`experimental_AstroContainer`）真正渲染 `.astro` 组件并断言产出的 HTML；由独立工程 `vitest.astro.config.ts` 运行（`pnpm run test:astro`，配置 `setupFiles: ['./tests/setup.ts']`，CI 与 `pnpm run test` 一起跑）。不要在 `tests/unit/` 里用 `readFileSync` 断言模板源码——模板断言属于这一类渲染测试
 
 ### 10.3 集成测试 mock 模式
 
@@ -521,10 +518,10 @@ vi.mock('cloudflare:workers', () => ({ env: { DB: null, BUCKET: { delete: mockFn
 
 ### 10.5 静态检查（ESLint）
 
-- `pnpm run lint` 覆盖 `src/**/*.ts`、`src/**/*.astro`、`tests/**/*.ts`、`scripts/**/*.ts`；`.astro` 同时检查 frontmatter 与内联 `<script>`（Astro processor 生成的虚拟块）
+- `pnpm run lint` 覆盖 `src/**/*.ts`、`src/**/*.astro`、`tests/**/*.ts`、`scripts/**/*.ts`、`scripts/**/*.mjs`；若 `worker-configuration.d.ts` 缺失会自动先执行 `wrangler types worker-configuration.d.ts`。`.astro` 同时检查 frontmatter 与内联 `<script>`（Astro processor 生成的虚拟块）
 - 内联客户端脚本按浏览器环境检查（声明 `$`、`HyperDown`、`Markdown`、`DOMPurify` 等 vendor 全局），保留历史 `var` 写法，不套用 Workers 运行时约束
 - 规则以 `eslint.config.mjs` 为准；`no-explicit-any` 因 D1 batch 与插件/主题动态配置边界保持关闭，新增例外需在配置中说明原因
-- Workers 运行时边界由 lint 强制检查：运行时代码禁止 `node:*` 导入与 Node 全局，客户端 IP 只能经 `getClientIp(request)` 读取，禁止 `Astro.locals.runtime.env`；例外仅限 `src/integrations/`、测试与脚本
+- Workers 运行时边界由 lint 强制检查：运行时代码禁止 `node:*` 导入与 Node 全局，客户端 IP 只能经 `getClientIp(request)` 读取，禁止 `Astro.locals.runtime.env`；例外限 `src/integrations/`、测试、脚本、`src/client/**/*.ts`、`src/plugins/*/client/**/*.ts`（浏览器环境）与 `src/lib/client-ip.ts`（统一 IP 读取）
 
 ---
 
@@ -546,13 +543,21 @@ AGENTS.md                            # 跨客户端 Agent 规格（本文件）
 .agents/
 └── skills/                          # 跨客户端 Agent Skills（SKILL.md）
 src/
+├── worker.ts                        # Cloudflare Worker 自定义入口（fetch / scheduled / queue）
 ├── middleware.ts                    # 请求入口
 ├── db/
 │   ├── index.ts                     # Drizzle DB 工厂
 │   └── schema.ts                    # 9 张表定义
 ├── lib/
-│   ├── config.ts                   # 插件/主题共用配置字段机制（解析、默认值、掩码、allowlist）
-│   ├── plugin.ts                    # 插件系统核心（Hook 总线）
+│   ├── config.ts                    # 插件/主题共用配置字段机制（解析、默认值、掩码、allowlist）
+│   ├── plugin.ts                    # 插件系统核心（注册表、生命周期、懒加载）
+│   ├── hooks.ts                     # Hook 注册表、doHook / applyFilter / applyFilterSafely 与 HookPoints
+│   ├── plugin-sdk.ts                # 插件 SDK barrel export（typecho/plugin-sdk）
+│   ├── plugin-config.ts             # 插件配置视图 + 保存流程
+│   ├── plugin-dependencies.ts       # 插件包依赖图与启停规划
+│   ├── plugin-routes.ts             # owner-scoped 插件前台路由 claim 注册表
+│   ├── capability.ts                # 通用 Capability 注册/解析
+│   ├── request-capability.ts        # 请求级 capability runtime 构建
 │   ├── theme.ts                     # 主题系统
 │   ├── theme-config.ts              # 主题配置视图 + 保存流程
 │   ├── context.ts                   # 请求上下文（复用中间件 bootstrap）
@@ -562,10 +567,14 @@ src/
 │   ├── pagination.ts                # 归档/评论 keyset 分页与总数
 │   ├── auth.ts                      # 密码哈希 + Session + CSRF
 │   ├── admin-auth.ts                # 管理后台认证中间件 + 安全重定向
+│   ├── login-rate-limit.ts          # D1 登录限速 + 内存滑动窗口限速
 │   ├── options.ts                   # 站点配置 CRUD
 │   ├── options-snapshot-generation.ts # options 快照代数失效
+│   ├── security-options.ts          # first-primary 插件启用态/配置刷新
 │   ├── default-queue-provider.ts    # 新装默认启用的任务 Queue provider id
 │   ├── cache.ts                     # 选项缓存（Cache API + cacheVersion 版本戳）
+│   ├── d1-limits.ts                 # D1 绑定参数上限分片工具
+│   ├── isolate-boot.ts              # isolate 级建表/索引/FTS 升级引导
 │   ├── fulltext.ts                  # FTS5 全文搜索（运行时索引 DDL + MATCH 表达式）
 │   ├── schema-sql.ts                # 建表 SQL 反射生成
 │   ├── sidebar.ts                   # 侧边栏/导航数据加载
@@ -583,7 +592,7 @@ src/
 │   ├── theme-loader.ts              # 构建时主题发现
 │   └── client-loader.ts             # 构建时客户端脚本打包
 ├── pages/
-│   ├── contents/                  # 内容统一渲染入口 contents/[cid].astro（文章/页面/草稿，permalink 重写目标）
+│   ├── contents/                    # 内容统一渲染入口 contents/[cid].astro（文章/页面/草稿，permalink 重写目标）
 │   ├── admin/                       # 管理后台页面
 │   │   ├── themes.astro             # 外观（主题列表/切换/设置入口）
 │   │   ├── theme-config.astro       # 主题自定义配置表单页
@@ -605,7 +614,7 @@ src/
 └── themes/                          # 内置主题（工作区包）
     └── README.md                    # 主题开发完整规范
 tests/
-├── setup.ts                         # 全局测试 setup
+├── setup.ts                         # 全局测试 setup（含 vitest.astro.config.ts）
 ├── helpers.ts                       # 测试工具函数 (createTestDb, seedAdmin, makeAuthCookie)
 ├── __mocks__/cloudflare-workers.ts  # cloudflare:workers stub + caches mock
 ├── unit/                            # 单元测试
@@ -613,6 +622,8 @@ tests/
 └── astro/                           # Astro Container 模板渲染测试
 scripts/
 ├── ops.mjs                          # 运营工具分发入口（db/user）
+├── ensure-queues.mjs                # 部署前任务 Queue 幂等预检与创建
+├── queue-deployment.mjs             # 队列/无队列部署模式配置派生
 ├── migrate.ts                       # PHP Typecho 数据迁移
 └── reset-password.ts                # 密码重置工具
 ```

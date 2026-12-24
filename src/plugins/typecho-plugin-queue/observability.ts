@@ -246,13 +246,13 @@ function createApiClient(
           },
         );
         const text = await readBoundedResponseText(response);
+        if (!response.ok) throw new Error('Cloudflare Queue API request failed');
         let body: unknown;
         try {
           body = JSON.parse(text);
         } catch {
           throw new Error('Cloudflare Queue API returned invalid JSON');
         }
-        if (!response.ok) throw new Error('Cloudflare Queue API request failed');
         return body;
       } finally {
         clearTimeout(timer);
@@ -261,11 +261,14 @@ function createApiClient(
   };
 }
 
+const OBSERVABILITY_TEXT_ENCODER = new TextEncoder();
+const OBSERVABILITY_TEXT_DECODER = new TextDecoder();
+
 async function readBoundedResponseText(response: Response): Promise<string> {
   const reader = response.body?.getReader();
   if (!reader) {
     const text = await response.text();
-    if (text.length > MAX_API_RESPONSE_BYTES) {
+    if (OBSERVABILITY_TEXT_ENCODER.encode(text).byteLength > MAX_API_RESPONSE_BYTES) {
       throw new Error('Cloudflare Queue API response is too large');
     }
     return text;
@@ -294,7 +297,7 @@ async function readBoundedResponseText(response: Response): Promise<string> {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return OBSERVABILITY_TEXT_DECODER.decode(bytes);
 }
 
 async function listApiResources(

@@ -11,6 +11,7 @@
  */
 
 import { generateIndexSQL } from '@/lib/schema-sql';
+import { chunkArray } from '@/lib/d1-limits';
 import { CONTENTS_FTS_TABLE, contentsFtsSql, ftsRebuildStatement, setFtsAvailable } from '@/lib/fulltext';
 
 /** Thrown when D1 has no typecho_options table — legitimate install-redirect case. */
@@ -27,6 +28,7 @@ interface IsolateBoot {
   passwordResetSchemaPassed: boolean;
   indexEnsurePassed: boolean;
   databaseReadyPending?: Promise<void>;
+  deferredUpgradePending?: Promise<void>;
   tableCheckPending?: Promise<void>;
   passwordResetSchemaPending?: Promise<void>;
   indexEnsurePending?: Promise<boolean>;
@@ -49,6 +51,7 @@ export function resetIsolateBoot(): void {
   state.passwordResetSchemaPassed = false;
   state.indexEnsurePassed = false;
   state.databaseReadyPending = undefined;
+  state.deferredUpgradePending = undefined;
   state.tableCheckPending = undefined;
   state.passwordResetSchemaPending = undefined;
   state.indexEnsurePending = undefined;
@@ -58,12 +61,19 @@ export function resetIsolateBoot(): void {
 // runtime password-reset upgrade or generated index set changes. A stable
 // database needs one indexed point lookup per cold isolate instead of probing
 // every table, column and index.
-export const RUNTIME_SCHEMA_VERSION = '20261117';
+export const RUNTIME_SCHEMA_VERSION = '20261224';
 const RUNTIME_SCHEMA_VERSION_KEY = 'runtimeSchemaVersion';
 const METAS_TYPE_SLUG_INDEX = 'typecho_metas_type_slug';
 const OPTIONS_USER_NAME_INDEX = 'typecho_options_user_name';
 const OPTIONS_NAME_USER_INDEX_LEGACY = 'typecho_options_name_user';
+const CONTENTS_SLUG_INDEX = 'typecho_contents_slug';
 const CONTENTS_SLUG_UNIQUE_INDEX = 'typecho_contents_slug_unique';
+const USERS_SCREEN_NAME_UNIQUE_INDEX = 'typecho_users_screenName';
+const LEGACY_DEPRECATED_INDEXES = [
+  'typecho_contents_type_status',
+  'typecho_relationships_mid',
+] as const;
+const REPAIR_BATCH_CHUNK_SIZE = 100;
 
 export async function ensureDatabaseReady(
   d1: D1Database,
@@ -124,27 +134,36 @@ export async function ensureDatabaseReady(
     // Password-reset schema is request-critical (login/reset paths). Index and
     // FTS rebuilds can be large — defer them off the hot path when possible.
     await ensurePasswordResetSchema(d1);
-    state.databaseReadyPassed = true;
 
-    const finishUpgrade = async () => {
-      const indexesOk = await ensureIndexesReady(d1);
-      // Persist the marker only after required indexes AND FTS are ready.
-      // A failed unique-index conversion must not permanently skip retries.
-      const ftsReady = await ensureFtsReady(d1);
-      if (indexesOk && ftsReady) {
-        await d1.prepare(
-          'INSERT INTO typecho_options (name, user, value) VALUES (?, ?, ?) ' +
-          'ON CONFLICT(user, name) DO UPDATE SET value=excluded.value',
-        ).bind(RUNTIME_SCHEMA_VERSION_KEY, 0, RUNTIME_SCHEMA_VERSION).run();
-      }
+    const runUpgrade = (): Promise<void> => {
+      if (state.deferredUpgradePending) return state.deferredUpgradePending;
+      const upgrade = (async () => {
+        const indexesOk = await ensureIndexesReady(d1);
+        // Persist the marker only after required indexes AND FTS are ready.
+        // A failed unique-index conversion must not permanently skip retries
+        // or lock databaseReadyPassed on this isolate.
+        const ftsReady = await ensureFtsReady(d1);
+        if (indexesOk && ftsReady) {
+          await d1.prepare(
+            'INSERT INTO typecho_options (name, user, value) VALUES (?, ?, ?) ' +
+            'ON CONFLICT(user, name) DO UPDATE SET value=excluded.value',
+          ).bind(RUNTIME_SCHEMA_VERSION_KEY, 0, RUNTIME_SCHEMA_VERSION).run();
+          state.databaseReadyPassed = true;
+        }
+      })();
+      state.deferredUpgradePending = upgrade;
+      void upgrade.finally(() => {
+        if (state.deferredUpgradePending === upgrade) state.deferredUpgradePending = undefined;
+      });
+      return upgrade;
     };
 
     if (executionContext?.waitUntil) {
       executionContext.waitUntil(
-        finishUpgrade().catch(err => console.warn('[isolate-boot] deferred schema upgrade failed:', err)),
+        runUpgrade().catch(err => console.warn('[isolate-boot] deferred schema upgrade failed:', err)),
       );
     } else {
-      await finishUpgrade();
+      await runUpgrade();
     }
   })();
   state.databaseReadyPending = pending;
@@ -297,6 +316,12 @@ async function ensureIndexesReady(d1: D1Database): Promise<boolean> {
       allOk = false;
     }
 
+    // Legacy 0000 installs made typecho_contents_slug UNIQUE, blocking
+    // revisions from reusing their parent's slug. Convert it to a plain index.
+    if (!(await ensureContentsSlugNonUnique(d1))) {
+      allOk = false;
+    }
+
     // Normalize old non-revision slug collisions before creating the partial
     // unique index. Revisions intentionally remain free to reuse their parent.
     if (!(await ensureContentsSlugUnique(d1))) {
@@ -309,10 +334,31 @@ async function ensureIndexesReady(d1: D1Database): Promise<boolean> {
       allOk = false;
     }
 
+    // Normalize empty/duplicate screenName values before enforcing
+    // case-insensitive uniqueness on typecho_users.
+    if (!(await ensureUsersScreenNameUnique(d1))) {
+      allOk = false;
+    }
+
+    // Clean up indexes superseded by composite replacements in 0001.
+    for (const legacyIndex of LEGACY_DEPRECATED_INDEXES) {
+      try {
+        await d1.prepare(`DROP INDEX IF EXISTS ${legacyIndex}`).run();
+      } catch (error) {
+        console.warn(
+          '[isolate-boot] legacy index drop skipped:',
+          legacyIndex,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+
     for (const sql of indexStatements) {
       if (sql.includes(METAS_TYPE_SLUG_INDEX)) continue;
+      if (sql.includes(`\`${CONTENTS_SLUG_INDEX}\``) || sql.includes(` ${CONTENTS_SLUG_INDEX} `)) continue;
       if (sql.includes(CONTENTS_SLUG_UNIQUE_INDEX)) continue;
       if (sql.includes(OPTIONS_USER_NAME_INDEX)) continue;
+      if (sql.includes(USERS_SCREEN_NAME_UNIQUE_INDEX)) continue;
       try {
         await d1.prepare(sql).run();
       } catch (error) {
@@ -332,6 +378,112 @@ async function ensureIndexesReady(d1: D1Database): Promise<boolean> {
     return await pending;
   } finally {
     if (state.indexEnsurePending === pending) state.indexEnsurePending = undefined;
+  }
+}
+
+/**
+ * Legacy 0000 installs created `typecho_contents_slug` as a UNIQUE index.
+ * Rebuild it as a plain index so revisions can share their parent's slug.
+ */
+async function ensureContentsSlugNonUnique(d1: D1Database): Promise<boolean> {
+  try {
+    const existing = await d1.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
+    ).bind(CONTENTS_SLUG_INDEX).first<{ sql: string | null }>();
+    const existingSql = existing?.sql ?? '';
+    if (existingSql && !/\bUNIQUE\b/i.test(existingSql)) {
+      return true;
+    }
+    if (existingSql && /\bUNIQUE\b/i.test(existingSql)) {
+      await d1.batch([
+        d1.prepare(`DROP INDEX IF EXISTS ${CONTENTS_SLUG_INDEX}`),
+        d1.prepare(`CREATE INDEX ${CONTENTS_SLUG_INDEX} ON typecho_contents (slug)`),
+      ]);
+      return true;
+    }
+    await d1.prepare(`CREATE INDEX IF NOT EXISTS ${CONTENTS_SLUG_INDEX} ON typecho_contents (slug)`).run();
+    return true;
+  } catch (error) {
+    console.warn(
+      '[isolate-boot] content slug plain index conversion failed:',
+      error instanceof Error ? error.message : String(error),
+    );
+    return false;
+  }
+}
+
+/**
+ * Normalize blank/whitespace-only screenName values to NULL and deduplicate
+ * case-insensitive collisions deterministically before adding the unique index.
+ */
+async function ensureUsersScreenNameUnique(d1: D1Database): Promise<boolean> {
+  try {
+    const existing = await d1.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
+    ).bind(USERS_SCREEN_NAME_UNIQUE_INDEX).first<{ sql: string | null }>();
+    const normalizedSql = (existing?.sql ?? '')
+      .replace(/[\s`"\[\]]/g, '')
+      .toLowerCase();
+    if (normalizedSql.includes('createuniqueindex') && normalizedSql.includes('lower(screenname)')) {
+      return true;
+    }
+
+    const result = await d1.prepare(
+      'SELECT uid, screenName FROM typecho_users ORDER BY uid ASC',
+    ).all<{ uid: number; screenName: string | null }>();
+    const rows = result.results ?? [];
+    const used = new Set<string>();
+    for (const row of rows) {
+      if (row.screenName !== null && row.screenName.trim() !== '') {
+        used.add(row.screenName.toLowerCase());
+      }
+    }
+
+    const seen = new Set<string>();
+    const repairs: D1PreparedStatement[] = [];
+    for (const row of rows) {
+      if (row.screenName === null) continue;
+      const trimmed = row.screenName.trim();
+      if (!trimmed) {
+        repairs.push(
+          d1.prepare('UPDATE typecho_users SET screenName=NULL WHERE uid=?').bind(row.uid),
+        );
+        continue;
+      }
+      const lower = row.screenName.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        continue;
+      }
+      const base = `${trimmed}-${row.uid}`;
+      let candidate = base;
+      let discriminator = 2;
+      while (used.has(candidate.toLowerCase())) {
+        candidate = `${base}-${discriminator++}`;
+      }
+      used.add(candidate.toLowerCase());
+      seen.add(candidate.toLowerCase());
+      repairs.push(
+        d1.prepare('UPDATE typecho_users SET screenName=? WHERE uid=?').bind(candidate, row.uid),
+      );
+    }
+
+    for (const chunk of chunkArray(repairs, REPAIR_BATCH_CHUNK_SIZE)) {
+      await d1.batch(chunk);
+    }
+    await d1.batch([
+      d1.prepare(`DROP INDEX IF EXISTS ${USERS_SCREEN_NAME_UNIQUE_INDEX}`),
+      d1.prepare(
+        `CREATE UNIQUE INDEX ${USERS_SCREEN_NAME_UNIQUE_INDEX} ON typecho_users (lower(\`screenName\`))`,
+      ),
+    ]);
+    return true;
+  } catch (error) {
+    console.warn(
+      '[isolate-boot] users lower(screenName) unique index failed:',
+      error instanceof Error ? error.message : String(error),
+    );
+    return false;
   }
 }
 
@@ -381,11 +533,14 @@ async function ensureContentsSlugUnique(d1: D1Database): Promise<boolean> {
       repairs.push(d1.prepare('UPDATE typecho_contents SET slug=? WHERE cid=?').bind(candidate, row.cid));
     }
 
+    for (const chunk of chunkArray(repairs, REPAIR_BATCH_CHUNK_SIZE)) {
+      await d1.batch(chunk);
+    }
+
     const createIndex =
       `CREATE UNIQUE INDEX ${CONTENTS_SLUG_UNIQUE_INDEX} ON typecho_contents (slug) ` +
       "WHERE type IS NOT 'revision' AND slug IS NOT NULL";
     await d1.batch([
-      ...repairs,
       d1.prepare(`DROP INDEX IF EXISTS ${CONTENTS_SLUG_UNIQUE_INDEX}`),
       d1.prepare(createIndex),
     ]);
@@ -495,11 +650,16 @@ async function ensureMetasTypeSlugUnique(d1: D1Database): Promise<boolean> {
         "AND type = 'category')",
       ),
       d1.prepare(
-        'UPDATE typecho_metas SET parent = (' +
+        'UPDATE typecho_metas SET parent = CASE WHEN (' +
         'SELECT MIN(keeper.mid) FROM typecho_metas AS keeper ' +
         'INNER JOIN typecho_metas AS loser ON loser.mid = typecho_metas.parent ' +
         'WHERE keeper.type = loser.type ' +
-        "AND IFNULL(keeper.slug, '') = IFNULL(loser.slug, '')) " +
+        "AND IFNULL(keeper.slug, '') = IFNULL(loser.slug, '')) = typecho_metas.mid " +
+        'THEN 0 ELSE (' +
+        'SELECT MIN(keeper.mid) FROM typecho_metas AS keeper ' +
+        'INNER JOIN typecho_metas AS loser ON loser.mid = typecho_metas.parent ' +
+        'WHERE keeper.type = loser.type ' +
+        "AND IFNULL(keeper.slug, '') = IFNULL(loser.slug, '')) END " +
         'WHERE parent IN (SELECT mid FROM typecho_metas)',
       ),
       d1.prepare(
@@ -510,7 +670,7 @@ async function ensureMetasTypeSlugUnique(d1: D1Database): Promise<boolean> {
         'UPDATE typecho_metas SET count = (' +
         'SELECT COUNT(*) FROM typecho_relationships AS r ' +
         'INNER JOIN typecho_contents AS c ON c.cid = r.cid ' +
-        "WHERE r.mid = typecho_metas.mid AND c.type <> 'revision')",
+        "WHERE r.mid = typecho_metas.mid AND c.type = 'post' AND c.status = 'publish')",
       ),
       d1.prepare(`DROP INDEX IF EXISTS ${METAS_TYPE_SLUG_INDEX}`),
       d1.prepare(

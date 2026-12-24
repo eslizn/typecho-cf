@@ -119,16 +119,16 @@ const SYSTEM_PROMPT = [
 
 function normalizeConfig(settings?: Record<string, unknown>): ScribeConfig {
   return {
-    model: String(settings?.model || '').trim(),
-    temperature: String(settings?.temperature || DEFAULTS.temperature).trim(),
-    maxTokens: String(settings?.maxTokens || DEFAULTS.maxTokens).trim(),
-    stylePostCount: String(settings?.stylePostCount || DEFAULTS.stylePostCount).trim(),
-    outputLanguage: String(settings?.outputLanguage || DEFAULTS.outputLanguage).trim(),
-    targetAudience: String(settings?.targetAudience || DEFAULTS.targetAudience).trim(),
+    model: String(settings?.model ?? '').trim(),
+    temperature: String(settings?.temperature ?? DEFAULTS.temperature).trim() || DEFAULTS.temperature,
+    maxTokens: String(settings?.maxTokens ?? DEFAULTS.maxTokens).trim() || DEFAULTS.maxTokens,
+    stylePostCount: String(settings?.stylePostCount ?? DEFAULTS.stylePostCount).trim() || DEFAULTS.stylePostCount,
+    outputLanguage: String(settings?.outputLanguage ?? DEFAULTS.outputLanguage).trim() || DEFAULTS.outputLanguage,
+    targetAudience: String(settings?.targetAudience ?? DEFAULTS.targetAudience).trim(),
     lengthPreset: normalizeLengthPreset(settings?.lengthPreset),
     factPolicy: normalizeFactPolicy(settings?.factPolicy),
-    userPrompt: String(settings?.userPrompt || DEFAULTS.userPrompt).trim(),
-    includeBodyAssets: String(settings?.includeBodyAssets || DEFAULTS.includeBodyAssets).trim(),
+    userPrompt: String(settings?.userPrompt ?? DEFAULTS.userPrompt).trim(),
+    includeBodyAssets: String(settings?.includeBodyAssets ?? DEFAULTS.includeBodyAssets).trim() || DEFAULTS.includeBodyAssets,
   };
 }
 
@@ -394,6 +394,7 @@ function streamErrorMessage(error: unknown, i18n: I18n | undefined, model: strin
   const safeMessages = [
     responseInvalid,
     aiFailed,
+    'Forbidden.',
     translate(i18n, 'plugin.typecho-plugin-scribe.message.modelMissing', `模型不存在：${model}`, { model }),
     translate(i18n, 'plugin.typecho-plugin-scribe.message.noAvailableModel', 'AI 插件中没有启用的对话模型，请先在 AI 插件中配置模型'),
     translate(i18n, 'plugin.typecho-plugin-scribe.message.unsupportedModality', '所选模型不支持本次请求的内容模态'),
@@ -553,9 +554,28 @@ function extractBodyAssets(body: string): ContentAsset[] {
     pushBodyAsset(assets, alt, match[1] || '');
   }
 
-  for (const match of body.matchAll(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>(.*?)<\/a>/gi)) {
-    const title = (match[2] || '').replace(/<[^>]+>/g, '').trim();
-    pushBodyAsset(assets, title, match[1] || '');
+  let anchorPos = 0;
+  const lowerBody = body.toLowerCase();
+  while (anchorPos < body.length) {
+    const start = lowerBody.indexOf('<a', anchorPos);
+    if (start < 0) break;
+    const nextChar = lowerBody[start + 2] || '';
+    if (nextChar !== ' ' && nextChar !== '\t' && nextChar !== '\n' && nextChar !== '\r') {
+      anchorPos = start + 2;
+      continue;
+    }
+    const openEnd = body.indexOf('>', start + 2);
+    if (openEnd < 0) break;
+    const closeStart = lowerBody.indexOf('</a>', openEnd + 1);
+    if (closeStart < 0) break;
+    const openTag = body.slice(start, openEnd + 1);
+    const hrefMatch = openTag.match(/\bhref=["']([^"']+)["']/i);
+    if (hrefMatch) {
+      const inner = body.slice(openEnd + 1, closeStart);
+      const title = inner.replace(/<[^>]+>/g, '').trim();
+      pushBodyAsset(assets, title, hrefMatch[1] || '');
+    }
+    anchorPos = closeStart + 4;
   }
 
   return assets;
@@ -747,6 +767,7 @@ async function requestDraftStream(
         loadStyleSamples(db, Number.isFinite(Number(config.stylePostCount)) ? Number(config.stylePostCount) : 0),
         loadContentAssets(db, config, payload, user, i18n),
       ]);
+      if (writer.signal.aborted) return;
       const prompt = buildPrompt(mode, payload, styleSamples, config, assets);
       const content = buildUserContent(prompt, assets, siteUrl);
       const inputText = typeof content === 'string'
@@ -825,15 +846,15 @@ async function requestDraftStream(
             if (!openingResolved) {
               const trimmedStart = pending.trimStart();
               if (!trimmedStart) continue;
-              // Hold until we know whether the opening tokens form a markdown code fence.
+              // Hold until we know whether the opening tokens form a ```markdown / ```md fence.
               if (
-                /^`{1,2}$/.test(trimmedStart)
-                || /^```(?:markdown|md)?[ \t]*$/i.test(trimmedStart)
+                /^`{1,3}$/.test(trimmedStart)
+                || /^```(?:markdown|md)[ \t]*$/i.test(trimmedStart)
                 || /^```(?:m|ma|mar|mark|markd|markdo|markdow)$/i.test(trimmedStart)
               ) {
                 continue;
               }
-              const openingMatch = trimmedStart.match(/^```(?:markdown|md)?\s+/i);
+              const openingMatch = trimmedStart.match(/^```(?:markdown|md)\s+/i);
               if (openingMatch) {
                 pending = trimmedStart.slice(openingMatch[0].length);
               }

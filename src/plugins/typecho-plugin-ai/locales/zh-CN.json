@@ -53,6 +53,9 @@
   "plugin.typecho-plugin-ai.error.model-unavailable": "模型 {model} 在 Provider {name} 上不可用。",
   "plugin.typecho-plugin-ai.error.context-window-invalid": "上下文窗口必须是正整数（tokens）。",
   "plugin.typecho-plugin-ai.error.max-output-tokens-invalid": "最大输出 Token 必须是正整数。",
+  "plugin.typecho-plugin-ai.config.streamInitialTimeoutSeconds.label": "流式首包超时（秒）",
+  "plugin.typecho-plugin-ai.config.streamInitialTimeoutSeconds.description": "等待上游响应头或流式首个 chunk 的单次超时秒数（1-120，默认 15）。",
+  "plugin.typecho-plugin-ai.error.stream-initial-timeout-invalid": "流式首包超时必须是 1 到 120 之间的整数秒。",
   "plugin.typecho-plugin-ai.error.validation-timeout": "上游模型校验超时。",
   "plugin.typecho-plugin-ai.error.validation-failed": "上游模型校验失败。"
 }

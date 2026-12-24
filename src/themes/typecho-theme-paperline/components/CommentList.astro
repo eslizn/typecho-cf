@@ -1,6 +1,6 @@
 ---
 /**
- * Default theme — Recursive comment list component
+ * Paperline theme — Recursive comment list component
  *
  * Renders a flat or nested comment tree using Astro's component recursion.
  */
@@ -27,16 +27,18 @@ const canNest = commentOptions.threaded && depth < maxDepth - 1;
 ---
 {comments.map((node) => {
   const isWaiting = node.status === 'waiting';
+  const isPing = node.type === 'trackback' || node.type === 'pingback';
   return (
   <li class:list={['comment-body', { 'comment-awaiting': isWaiting }]} id={`comment-${node.coid}`}>
     <div class="comment-author">
-      {commentOptions.showAvatar && (
+      {commentOptions.showAvatar && !isPing && (
         <img
           class="avatar"
           src={gravatarMap[node.coid] || `https://gravatar.com/avatar/?d=identicon&s=40`}
           alt={node.author}
           width="40"
           height="40"
+          loading="lazy"
         />
       )}
       <cite class="fn">
@@ -48,9 +50,11 @@ const canNest = commentOptions.threaded && depth < maxDepth - 1;
       </cite>
     </div>
     <div class="comment-meta">
-      <time datetime={new Date(node.created * 1000).toISOString()}>
-        {formatDate(node.created, commentOptions.dateFormat, commentOptions.timezone, i18n.locale)}
-      </time>
+      <a href={`${permalink}#comment-${node.coid}`}>
+        <time datetime={new Date(node.created * 1000).toISOString()}>
+          {formatDate(node.created, commentOptions.dateFormat, commentOptions.timezone, i18n.locale)}
+        </time>
+      </a>
       {isWaiting && (
         <em class="comment-awaiting-moderation">
           {i18n.t('theme.comments.awaitingModeration', {}, 'Your comment is awaiting moderation.')}

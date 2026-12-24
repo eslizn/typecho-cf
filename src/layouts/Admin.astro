@@ -170,6 +170,7 @@ const adminClientMessageJson = safeJsonForScript({
   selectFirst: t('admin.action.selectFirst', {}, 'Select an item first'),
   confirmAction: t('admin.action.confirm', {}, 'Confirm this action?'),
   return: t('admin.action.return', {}, 'Return'),
+  sortFailed: t('admin.error.operationFailed', {}, 'Operation failed'),
 });
 ---
 <!DOCTYPE html>
@@ -373,7 +374,7 @@ const adminClientMessageJson = safeJsonForScript({
               return false;
             }
           }).find('.child')
-          .append($('<li class="return"><a>' + adminClientMessages.return + '</a></li>').click(function () {
+          .append($('<li class="return"></li>').append($('<a></a>').text(adminClientMessages.return)).click(function () {
             nav.removeClass('expanded').addClass('noexpanded');
             return false;
           }));
@@ -584,7 +585,13 @@ const adminClientMessageJson = safeJsonForScript({
               method: 'POST',
               headers: { Accept: 'application/json' },
               body: fd,
-            }).catch(function () {});
+            }).then(function (resp) {
+              if (!resp.ok) {
+                alert(adminClientMessages.sortFailed || 'Operation failed');
+              }
+            }).catch(function () {
+              alert(adminClientMessages.sortFailed || 'Operation failed');
+            });
           });
         });
 

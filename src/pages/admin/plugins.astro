@@ -46,15 +46,17 @@ if (Astro.request.method === 'POST') {
 
     if (pluginId && (action === 'activate' || action === 'deactivate')) {
       const { pluginExists, setActivatedPlugins, getPluginConfigDefaults, getPluginActivationActionPlan } = await import('@/lib/plugin');
-      const { setOption } = await import('@/lib/options');
+      const { setOptionsBatch } = await import('@/lib/options');
+      const currentIds = parseActivatedPlugins(options.activatedPlugins as string | undefined);
+      const isLegacyCleanup = action === 'deactivate' && currentIds.includes(pluginId);
 
-      if (!pluginExists(pluginId)) {
+      if (!pluginExists(pluginId) && !isLegacyCleanup) {
         message = ctx.i18n.t('admin.plugin.notFound', { id: pluginId }, `Plugin "${pluginId}" does not exist`);
         messageType = 'error';
       } else {
         // Use the same dependency-aware action planner as the JSON API.
-        const currentIds = parseActivatedPlugins(options.activatedPlugins as string | undefined);
         const activationPlan = getPluginActivationActionPlan(currentIds, pluginId, action);
+        const optionWrites: Record<string, string> = {};
         if (!activationPlan.ok) {
           message = activationPlan.diagnostics
             .filter(issue => issue.pluginId === pluginId || issue.dependencyId === pluginId)
@@ -66,13 +68,8 @@ if (Astro.request.method === 'POST') {
           // Save default config values on activation (like PHP Typecho's Edit::activate)
           if (pluginHasConfig(pluginId)) {
             const defaults = getPluginConfigDefaults(pluginId);
-            if (Object.keys(defaults).length > 0) {
-              // Only save defaults if no config exists yet
-              const existing = options[`plugin:${pluginId}`];
-              if (!existing) {
-                await setOption(db, `plugin:${pluginId}`, JSON.stringify(defaults));
-                (options as any)[`plugin:${pluginId}`] = JSON.stringify(defaults);
-              }
+            if (Object.keys(defaults).length > 0 && !options[`plugin:${pluginId}`]) {
+              optionWrites[`plugin:${pluginId}`] = JSON.stringify(defaults);
             }
           }
 
@@ -91,14 +88,17 @@ if (Astro.request.method === 'POST') {
           // its configuration so a later re-enable can restore it.
           const newIds = activationPlan.effective;
           const serialized = JSON.stringify(newIds);
-          await setOption(db, 'activatedPlugins', serialized);
+          optionWrites.activatedPlugins = serialized;
+          await setOptionsBatch(db, optionWrites);
+          for (const [name, value] of Object.entries(optionWrites)) {
+            (options as any)[name] = value;
+          }
           await setActivatedPlugins(ctx, newIds);
           ctx.routeResolverFailures = refreshPluginRoutes(
             ctx.activatedPlugins,
             id => loadPluginConfig(options, id),
           );
           ctx.routeClaims = getPluginRouteClaimsSnapshot();
-          (options as any).activatedPlugins = serialized;
           // The current response must observe the new active catalog set too;
           // otherwise a just-deactivated plugin could still translate this
           // page, while a just-activated plugin would not be visible until the

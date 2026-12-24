@@ -3,6 +3,8 @@ import {
   DEFAULT_TIMEZONE,
   formatDateTimeLocal,
   formatTimezoneLabel,
+  getDayBounds,
+  getMonthBounds,
   getTimezoneOffsetSeconds,
   getTimezoneRegion,
   isIanaTimezone,
@@ -78,5 +80,14 @@ describe('curated IANA time zones', () => {
     expect(parseDateTimeLocalToTimestamp('2026-02-30T10:00', 'Asia/Shanghai')).toBeNull();
     expect(parseDateTimeLocalToTimestamp('2026-01-15 10:00', 'Asia/Shanghai')).toBeNull();
     expect(parseDateTimeLocalToTimestamp('not-a-date', 'Asia/Shanghai')).toBeNull();
+  });
+
+  it('validates getMonthBounds year/month range and handles midnight DST transitions', () => {
+    expect(getMonthBounds(1969, 12, 'UTC')).toEqual({ start: null, end: null });
+    expect(getMonthBounds(2026, 13, 'UTC')).toEqual({ start: null, end: null });
+    const santiago = getDayBounds(2025, 9, 7, 'America/Santiago');
+    expect(santiago.start).not.toBeNull();
+    expect(formatDateTimeLocal(santiago.start!, 'America/Santiago')).toBe('2025-09-07T01:00');
+    expect(formatDateTimeLocal(santiago.start! - 1, 'America/Santiago')).toBe('2025-09-06T23:59');
   });
 });

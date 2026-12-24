@@ -39,6 +39,8 @@ const CanonicalHookPoints = {
   'admin:end': 'admin:end',
   'admin:login:head': 'admin:login:head',
   'admin:login:form': 'admin:login:form',
+  'admin:register:head': 'admin:register:head',
+  'admin:register:form': 'admin:register:form',
   'admin:page': 'admin:page',
   'admin:writePost:option': 'admin:writePost:option',
   'admin:writePost:advanceOption': 'admin:writePost:advanceOption',
@@ -190,11 +192,13 @@ export function normalizeHookPoint(hookPoint: string): string {
 
 /**
  * Module-level state — safe in Cloudflare Workers because:
- * 1. Workers are single-threaded: only one request executes at a time per isolate
- * 2. pluginRegistry and hookRegistry are populated once at module init (build time)
- *    and are effectively read-only at runtime
- * 3. Per-request state (activatedPlugins) lives on RequestContext and is passed
- *    explicitly as the first argument to hook functions.
+ * 1. Workers are single-threaded per isolate
+ * 2. pluginRegistry and loader tables are registered once at module init via
+ *    virtual:typecho-plugin-registry; hookRegistry is populated lazily when a
+ *    plugin is first activated by setActivatedPlugins() and cleaned up when
+ *    deactivated or init fails
+ * 3. Per-request effective activation state (activatedPlugins) lives on
+ *    HookContext and is passed explicitly as the first argument to hook helpers.
  */
 
 /**

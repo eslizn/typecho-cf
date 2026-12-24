@@ -1,7 +1,6 @@
 import { eq, and, desc, asc, lt, gt, ne, or, isNull, inArray, sql } from 'drizzle-orm';
 import { schema, type Database } from '@/db';
 import { buildPermalink, buildCategoryLink, buildTagLink } from '@/lib/content';
-import { buildCategoryDirectoryMap } from '@/lib/category-tree';
 import { permalinkCategorySql } from '@/lib/permalink-category';
 import { renderMarkdownFiltered, stripHtmlTags } from '@/lib/markdown';
 import { generateCommentToken, hasPermission, timeSafeEqual } from '@/lib/auth';
@@ -20,6 +19,7 @@ import {
   filterContentRow,
   filterContentTitle,
   getRequestI18n,
+  loadCachedCategoryDirectoryMap,
   loadCommon,
   type ContentRow,
   type ContentTermEntry,
@@ -240,14 +240,28 @@ export async function preparePostData(
       db
         .select({ cid: schema.contents.cid, title: schema.contents.title, slug: schema.contents.slug, type: schema.contents.type, created: schema.contents.created, category: permalinkCategorySql(options.permalinkPattern) })
         .from(schema.contents)
-        .where(and(publishedPostCondition(), unprotectedPostCondition, lt(schema.contents.created, contentRow.created || 0)))
-        .orderBy(desc(schema.contents.created))
+        .where(and(
+          publishedPostCondition(),
+          unprotectedPostCondition,
+          or(
+            lt(schema.contents.created, contentRow.created || 0),
+            and(eq(schema.contents.created, contentRow.created || 0), lt(schema.contents.cid, cidNum)),
+          ),
+        ))
+        .orderBy(desc(schema.contents.created), desc(schema.contents.cid))
         .limit(1),
       db
         .select({ cid: schema.contents.cid, title: schema.contents.title, slug: schema.contents.slug, type: schema.contents.type, created: schema.contents.created, category: permalinkCategorySql(options.permalinkPattern) })
         .from(schema.contents)
-        .where(and(publishedPostCondition(), unprotectedPostCondition, gt(schema.contents.created, contentRow.created || 0)))
-        .orderBy(asc(schema.contents.created))
+        .where(and(
+          publishedPostCondition(),
+          unprotectedPostCondition,
+          or(
+            gt(schema.contents.created, contentRow.created || 0),
+            and(eq(schema.contents.created, contentRow.created || 0), gt(schema.contents.cid, cidNum)),
+          ),
+        ))
+        .orderBy(asc(schema.contents.created), asc(schema.contents.cid))
         .limit(1),
       db
         .select()
@@ -281,17 +295,7 @@ export async function preparePostData(
     postCategoryMetas.length > 0
     && (postPatternStr.includes('{directory}') || catPatternStr.includes('{directory}'))
   ) {
-    const allCats = await db
-      .select({
-        mid: schema.metas.mid,
-        name: schema.metas.name,
-        slug: schema.metas.slug,
-        parent: schema.metas.parent,
-        order: schema.metas.order,
-      })
-      .from(schema.metas)
-      .where(eq(schema.metas.type, 'category'));
-    directoryMap = buildCategoryDirectoryMap(allCats);
+    directoryMap = await loadCachedCategoryDirectoryMap(db, options.cacheVersion);
   }
   const categories = singleOptions.categories ?? postCategoryMetas.map(m => ({
     name: m.name || '',

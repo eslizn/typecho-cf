@@ -109,7 +109,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
     !isPluginMatchedRoute &&
     !path.startsWith('/admin') &&
     !path.startsWith('/api/') &&
-    !path.startsWith('/feed') &&
+    !(path === '/feed' || path.startsWith('/feed/')) &&
     !path.startsWith('/usr/')
   ) {
     const searchQuery = target.originalUrl.searchParams.get('s')?.trim();
@@ -206,7 +206,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
     !context.locals._permalinkRewrite &&
     !path.startsWith('/admin') &&
     !path.startsWith('/api/') &&
-    !path.startsWith('/feed') &&
+    !(path === '/feed' || path.startsWith('/feed/')) &&
     !path.startsWith('/usr/')
   ) {
     // ── Post permalink rewriting ──
@@ -520,25 +520,30 @@ export const onRequest = defineMiddleware(async (context, next) => {
  * Hard-coded so a misbehaving plugin can never shadow the install
  * flow, login, or admin endpoints.
  */
-function isReservedCorePath(path: string, pluginCtx?: { activatedPlugins?: Set<string> }): boolean {
-  // Collapse leading/interior duplicate slashes when checking reserved prefixes
-  // so spellings like `//admin/login` cannot sneak past into `request:route`.
+export function isReservedCorePath(path: string, pluginCtx?: { activatedPlugins?: Set<string> }): boolean {
+  // Collapse leading/interior duplicate slashes and decode percent-encoding
+  // so spellings like `//admin/login` or `/%61dmin/login` cannot sneak past.
   const collapsed = path.replace(/\/+/g, '/');
+  const decoded = decodePathnameForMatching(path);
+  const decodedCollapsed = decoded.replace(/\/+/g, '/');
+  const variants = [path, collapsed, decoded, decodedCollapsed];
   // Install, the admin shells, and the authentication endpoints stay reserved
   // even when a plugin registers an exact admin path with the same spelling.
-  if (isReservedPluginAdminPath(path) || isReservedPluginAdminPath(collapsed)) return true;
+  if (variants.some(variant => isReservedPluginAdminPath(variant))) return true;
   // Allow plugins to claim specific admin paths (registered via registerAdminPath)
   if (isPluginAdminPath(path, pluginCtx?.activatedPlugins)) return false;
-  if (collapsed === '/install' || collapsed === '/api/install') return true;
-  if (collapsed === '/admin' || collapsed.startsWith('/admin/')) return true;
-  if (collapsed === '/api/admin' || collapsed.startsWith('/api/admin/')) return true;
-  if (
-    collapsed === '/api/users/login'
-    || collapsed === '/api/users/logout'
-    || collapsed === '/api/users/register'
-    || collapsed === '/api/users/reset-password'
-  ) return true;
-  return false;
+  return variants.some(variant => (
+    variant === '/install'
+    || variant === '/api/install'
+    || variant === '/admin'
+    || variant.startsWith('/admin/')
+    || variant === '/api/admin'
+    || variant.startsWith('/api/admin/')
+    || variant === '/api/users/login'
+    || variant === '/api/users/logout'
+    || variant === '/api/users/register'
+    || variant === '/api/users/reset-password'
+  ));
 }
 
 // Retire stale public responses after changes to visibility or pagination.
@@ -562,7 +567,7 @@ function isFrontendDocumentRequest(request: Request, path: string): boolean {
     path.endsWith('/feed.xml') ||
     path.startsWith('/admin') ||
     path.startsWith('/api/') ||
-    path.startsWith('/feed') ||
+    (path === '/feed' || path.startsWith('/feed/')) ||
     path.startsWith('/usr/')
   ) return false;
   const accept = request.headers.get('accept');

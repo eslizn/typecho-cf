@@ -168,3 +168,32 @@ describe('readLoginRateLimitConfig', () => {
     expect(readLoginRateLimitConfig({ loginFailBanEnabled: true }).enabled).toBe(true);
   });
 });
+
+describe('trackSlidingWindow', () => {
+  it('enforces maxRequests and resets cleanly at windowMs boundary', async () => {
+    const { trackSlidingWindow, resetSlidingWindow } = await import('@/lib/login-rate-limit');
+    resetSlidingWindow();
+    const t0 = 1_000_000;
+    const limit = { windowSeconds: 60, maxRequests: 2 };
+    expect(trackSlidingWindow('actor-1', limit, t0)).toBe(true);
+    expect(trackSlidingWindow('actor-1', limit, t0 + 10)).toBe(true);
+    expect(trackSlidingWindow('actor-1', limit, t0 + 20)).toBe(false);
+    expect(trackSlidingWindow('actor-1', limit, t0 + 60_000 - 1)).toBe(false);
+    expect(trackSlidingWindow('actor-1', limit, t0 + 60_000)).toBe(true);
+  });
+
+  it('preserves actively blocked keys when evicting unblocked flood keys above 2048 entries', async () => {
+    const { trackSlidingWindow, resetSlidingWindow } = await import('@/lib/login-rate-limit');
+    resetSlidingWindow();
+    const t0 = 2_000_000;
+    const limit = { windowSeconds: 60, maxRequests: 2 };
+    expect(trackSlidingWindow('blocked-ip', limit, t0)).toBe(true);
+    expect(trackSlidingWindow('blocked-ip', limit, t0)).toBe(true);
+    expect(trackSlidingWindow('blocked-ip', limit, t0)).toBe(false);
+
+    for (let i = 0; i < 2100; i++) {
+      expect(trackSlidingWindow(`flood-${i}`, limit, t0 + 100)).toBe(true);
+    }
+    expect(trackSlidingWindow('blocked-ip', limit, t0 + 200)).toBe(false);
+  });
+});

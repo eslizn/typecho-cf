@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { safeParseJSON, canonicalQuery, shortDate, amzDate } from '@/plugins/typecho-plugin-webdav/adapters';
+import { safeParseJSON, decodeXml, canonicalQuery, shortDate, amzDate } from '@/plugins/typecho-plugin-webdav/adapters';
 
 describe('safeParseJSON', () => {
   it('wraps large integers in double quotes to preserve precision', () => {
@@ -47,6 +47,20 @@ describe('safeParseJSON', () => {
     const result = safeParseJSON(input);
     const ids = result.ids as string[];
     expect(ids[0]).toBe('12345678901234567890');
+  });
+
+  it('does not mutate large integer patterns inside JSON string literals', () => {
+    const input = '{"note":"ref: 12345678901234567890, done","id":12345678901234567890}';
+    expect(safeParseJSON(input)).toEqual({
+      note: 'ref: 12345678901234567890, done',
+      id: '12345678901234567890',
+    });
+  });
+});
+
+describe('decodeXml', () => {
+  it('decodes named entities, numeric entities, and CDATA segments without double unescaping', () => {
+    expect(decodeXml('a&amp;b&#x20;c&#65;<![CDATA[&lt;raw&gt;]]>')).toBe('a&b cA&lt;raw&gt;');
   });
 });
 

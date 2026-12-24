@@ -3,11 +3,21 @@ import { setOptionsBatch } from '@/lib/options';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
 import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { REQUEST_BODY_LIMITS } from '@/lib/constants';
-import { InputError, inputErrorMessage, readBoundedFormData } from '@/lib/input';
-import { parseSiteOptionsInput, SiteOptionsInputError } from '@/lib/options-input';
+import { readCachedAdminFormData } from '@/lib/auth';
+import { InputError, inputErrorMessage } from '@/lib/input';
+import { and, eq } from 'drizzle-orm';
+import { schema } from '@/db';
+import { parseFrontPageCid, parseSiteOptionsInput, SiteOptionsInputError } from '@/lib/options-input';
 import { textError } from '@/lib/http';
 import { i18nMessage, matchSupportedLocale } from '@/lib/i18n';
 import { getAvailableTranslationLocales } from '@/lib/i18n-registry';
+
+const ALLOWED_OPTIONS_PAGES = new Set([
+  '/admin/options-general',
+  '/admin/options-discussion',
+  '/admin/options-reading',
+  '/admin/options-permalink',
+]);
 
 export const POST: APIRoute = async ({ request }) => {
   const auth = await requireAdminAction(request, 'administrator');
@@ -22,9 +32,10 @@ export const POST: APIRoute = async ({ request }) => {
   let entries: Record<string, string>;
   let redirectTarget = referer;
   try {
-    const formData = await readBoundedFormData(request, REQUEST_BODY_LIMITS.adminForm);
+    const formData = await readCachedAdminFormData(request, REQUEST_BODY_LIMITS.adminForm);
     const pageField = formData.get('_page')?.toString()?.trim() || '';
-    const explicitPagePath = pageField.startsWith('/admin/options-') ? pageField.split('?')[0] : '';
+    const candidatePage = pageField.split('?')[0];
+    const explicitPagePath = ALLOWED_OPTIONS_PAGES.has(candidatePage) ? candidatePage : '';
     const sourcePath = explicitPagePath || referer.split('?')[0];
     if (explicitPagePath && !request.headers.get('referer')) {
       redirectTarget = explicitPagePath;
@@ -49,6 +60,17 @@ export const POST: APIRoute = async ({ request }) => {
     ) === null
   ) {
     return textError(400, i18nMessage('admin.error.invalidRequest', 'Invalid request.'), undefined, auth.i18n);
+  }
+
+  const frontPageCid = parseFrontPageCid(entries.frontPage);
+  if (frontPageCid !== null) {
+    const page = await auth.db.query.contents.findFirst({
+      where: and(eq(schema.contents.cid, frontPageCid), eq(schema.contents.type, 'page')),
+      columns: { cid: true },
+    });
+    if (!page) {
+      return textError(400, i18nMessage('admin.options.frontPageNotFound', 'The selected front page does not exist.'), undefined, auth.i18n);
+    }
   }
 
   await setOptionsBatch(auth.db, entries);

@@ -452,8 +452,9 @@ const { messagesJson } = Astro.props;
                     fileUploadError(uid, editorMessages.uploadFailedWithReason.replace('{name}', file.name).replace('{reason}', resp.error));
                   }
                 },
-                error: function () {
-                  fileUploadError(uid, editorMessages.uploadFailedWithReason.replace('{name}', file.name).replace('{reason}', editorMessages.uploadFailed));
+                error: function (xhr) {
+                  var reason = (xhr && xhr.responseJSON && xhr.responseJSON.error) || editorMessages.uploadFailed;
+                  fileUploadError(uid, editorMessages.uploadFailedWithReason.replace('{name}', file.name).replace('{reason}', reason));
                 }
               });
             })(files[i], i);
@@ -518,6 +519,10 @@ const { messagesJson } = Astro.props;
                   $(this).remove();
                   updateAttachmentNumber();
                 });
+              },
+              error: function (xhr) {
+                var reason = (xhr && xhr.responseJSON && xhr.responseJSON.error) || editorMessages.deleteFailed || editorMessages.uploadFailed || 'Delete failed';
+                alert(reason);
               }
             });
           });
@@ -553,9 +558,10 @@ const { messagesJson } = Astro.props;
           if (!isMarkdown) {
             var text = escapeClientHtml(title);
             var attr = text.replace(/"/g, '&quot;');
+            var safeTarget = escapeClientHtml(target).replace(/"/g, '&quot;');
             inserted = (isImage === 1 || isImage === true)
-              ? '<img src="' + target + '" alt="' + attr + '" />'
-              : '<a href="' + target + '">' + text + '</a>';
+              ? '<img src="' + safeTarget + '" alt="' + attr + '" />'
+              : '<a href="' + safeTarget + '">' + text + '</a>';
           } else {
             var label = null, maxLabel = 0, match;
             var definitionPattern = /^ {0,3}\[([^\]]+)\]:[ \t]*(\S+)/gm;

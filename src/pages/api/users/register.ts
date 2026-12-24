@@ -7,7 +7,7 @@ import { getClientIp } from '@/lib/client-ip';
 import { loginLockedUntil, recordLoginFailure } from '@/lib/login-rate-limit';
 import { InputError, inputErrorMessage, readBoundedFormData } from '@/lib/input';
 import { REGISTER_NOTICE_FLASH_COOKIE, createFlashRedirectHeaders } from '@/lib/flash';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { env } from 'cloudflare:workers';
 import { getRequestCoreContextFromLocals, getRequestI18n } from '@/lib/context';
 import { applyFilter, doHook, parseActivatedPlugins, setActivatedPlugins, type HookContext } from '@/lib/plugin';
@@ -18,12 +18,22 @@ import { textError } from '@/lib/http';
 import { isSameOriginRequest } from '@/lib/admin-auth';
 import { createRequestCapabilityRuntime } from '@/lib/request-capability';
 
-function isUniqueConstraintError(error: unknown): string | null {
+function isUniqueConstraintError(error: unknown): 'name' | 'mail' | 'screenName' | 'unknown' | null {
   const message = error instanceof Error ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}` : String(error ?? '');
   if (!/unique constraint failed/i.test(message)) return null;
+  if (/\.screenName\b|typecho_users_screenName|lower\(\s*`?"?screenName`?"?\s*\)/i.test(message)) return 'screenName';
   if (/\.mail\b|typecho_users_mail/i.test(message)) return 'mail';
   if (/\.name\b|typecho_users_name/i.test(message)) return 'name';
   return 'unknown';
+}
+
+function buildRegisterHookFormData(formData: FormData): FormData {
+  const safe = new FormData();
+  for (const [key, value] of formData.entries()) {
+    if (key === 'password' || key === 'pass' || key === 'currentPassword') continue;
+    safe.append(key, value);
+  }
+  return safe;
 }
 
 export const POST: APIRoute = async ({ request, locals }) => {
@@ -57,22 +67,27 @@ export const POST: APIRoute = async ({ request, locals }) => {
   }
 
   const clientIp = getClientIp(request);
-  const registerRateKey = `register:${clientIp}`;
-  const lockedUntil = await loginLockedUntil(primaryDb, registerRateKey, REGISTER_RATE_LIMIT);
-  if (lockedUntil > 0) {
-    const remaining = Math.max(1, Math.ceil((lockedUntil - Date.now()) / 1000));
-    return textError(
-      429,
-      i18nMessage(
-        'auth.registerRateLimited',
-        'Too many registration attempts. Please try again in {seconds} seconds.',
-        { seconds: remaining },
-      ),
-      { 'Retry-After': String(remaining), 'Cache-Control': 'no-store' },
-      i18n,
-    );
+  const executionContext = (locals as App.Locals & {
+    cfContext?: { waitUntil(promise: Promise<unknown>): void };
+  }).cfContext;
+  if (clientIp) {
+    const registerRateKey = `register:${clientIp}`;
+    const lockedUntil = await loginLockedUntil(primaryDb, registerRateKey, REGISTER_RATE_LIMIT);
+    if (lockedUntil > 0) {
+      const remaining = Math.max(1, Math.ceil((lockedUntil - Date.now()) / 1000));
+      return textError(
+        429,
+        i18nMessage(
+          'auth.registerRateLimited',
+          'Too many registration attempts. Please try again in {seconds} seconds.',
+          { seconds: remaining },
+        ),
+        { 'Retry-After': String(remaining), 'Cache-Control': 'no-store' },
+        i18n,
+      );
+    }
+    await recordLoginFailure(primaryDb, registerRateKey, REGISTER_RATE_LIMIT, Date.now(), executionContext);
   }
-  await recordLoginFailure(primaryDb, registerRateKey, REGISTER_RATE_LIMIT);
 
   let formData: FormData;
   try {
@@ -109,8 +124,10 @@ export const POST: APIRoute = async ({ request, locals }) => {
   try {
     const filtered = await applyFilter(pluginCtx, 'user:register:before', { ...registrationData }, {
       request,
+      formData: buildRegisterHookFormData(formData),
       db,
       options: { ...options, secret: undefined },
+      i18n,
       passwordLength: password.length,
       capabilityRuntime: pluginCtx.capabilityRuntime,
     });
@@ -150,7 +167,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
     primaryDb.select({ uid: schema.users.uid }).from(schema.users)
       .where(eq(schema.users.mail, registrationData.mail)).limit(1),
     primaryDb.select({ uid: schema.users.uid }).from(schema.users)
-      .where(eq(schema.users.screenName, effectiveScreenName)).limit(1),
+      .where(sql`lower(${schema.users.screenName}) = lower(${effectiveScreenName})`).limit(1),
   ]);
   if (existingName) {
     return error(409, 'auth.usernameTaken', {}, 'That username is already in use.');
@@ -172,7 +189,7 @@ export const POST: APIRoute = async ({ request, locals }) => {
       name: registrationData.name,
       mail: registrationData.mail,
       password: hashedPassword,
-      screenName: registrationData.screenName || registrationData.name,
+      screenName: effectiveScreenName,
       created: now,
       activated: now,
       logged: 0,
@@ -182,7 +199,9 @@ export const POST: APIRoute = async ({ request, locals }) => {
   } catch (caught) {
     const conflict = isUniqueConstraintError(caught);
     if (conflict === 'mail') return error(409, 'auth.emailTaken', {}, 'That email address is already in use.');
-    if (conflict) return error(409, 'auth.usernameTaken', {}, 'That username is already in use.');
+    if (conflict === 'screenName') return error(409, 'auth.screenNameTaken', {}, 'That nickname is already in use.');
+    if (conflict === 'name') return error(409, 'auth.usernameTaken', {}, 'That username is already in use.');
+    if (conflict === 'unknown') return error(409, 'auth.registrationConflict', {}, 'Registration details conflict with an existing account.');
     throw caught;
   }
 

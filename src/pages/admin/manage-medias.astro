@@ -7,6 +7,7 @@ import { schema } from '@/db';
 import { formatDate } from '@/lib/content';
 import { escapeLikePattern, parsePageNumber, withQueryParams } from '@/lib/input';
 import { getMimeIconClass, isImageAttachmentMeta } from '@/lib/upload';
+import { resolveSafeMediaUrl } from '@/lib/attachment';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -64,9 +65,7 @@ function parseMeta(text: string): Record<string, unknown> {
 }
 
 function resolveFileUrl(meta: Record<string, unknown>): string {
-  if (typeof meta.url === 'string' && meta.url) return meta.url;
-  if (typeof meta.path === 'string' && meta.path) return '/' + meta.path.replace(/^\//, '');
-  return '';
+  return resolveSafeMediaUrl(meta);
 }
 
 function formatBytes(bytes: number): string {

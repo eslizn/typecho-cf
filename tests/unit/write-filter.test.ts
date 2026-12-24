@@ -39,5 +39,6 @@ describe('write Filter validation', () => {
     expect(() => validateFilteredContent(content, { ...content, status: 'root' })).toThrow(WriteFilterError);
     expect(() => validateFilteredContent(content, { ...content, allowFeed: 'yes' })).toThrow(WriteFilterError);
     expect(() => validateFilteredContent(content, { ...content, order: Number.NaN })).toThrow(WriteFilterError);
+    expect(() => validateFilteredComment(comment, null)).toThrow(/Plugin must return an object/i);
   });
 });

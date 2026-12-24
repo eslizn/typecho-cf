@@ -115,6 +115,27 @@ export function parseBoolean(value: unknown, fallback: boolean): boolean {
   return fallback;
 }
 
+export class WebDavClientError extends Error {
+  readonly status: 400 | 409;
+
+  constructor(message: string, status: 400 | 409 = 400) {
+    super(message);
+    this.name = 'WebDavClientError';
+    this.status = status;
+  }
+}
+
+function validateS3Bucket(mount: string, bucket: string, pathStyle: boolean): void {
+  if (pathStyle) return;
+  if (
+    !/^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/i.test(bucket)
+    || bucket.includes('..')
+    || isIpLiteralHostname(bucket)
+  ) {
+    throw new Error(`挂载 ${mount} 的 bucket 名称不符合虚拟主机模式域名要求`);
+  }
+}
+
 export function parseMounts(value: unknown): StorageMount[] {
   const source = value === undefined || value === null || (typeof value === 'string' && !value.trim())
     ? DEFAULT_MOUNTS
@@ -186,6 +207,7 @@ export function parseMounts(value: unknown): StorageMount[] {
       if (!bucket || !region || !accessKeyId || !secretAccessKey) {
         throw new Error(`挂载 ${mount} 需要填写 bucket、region、accessKeyId 和 secretAccessKey`);
       }
+      validateS3Bucket(mount, bucket, pathStyle);
     }
 
     const mountConfig: StorageMount = {
@@ -210,7 +232,7 @@ export function parseMounts(value: unknown): StorageMount[] {
   });
 }
 
-function isIpLiteralHostname(hostname: string): boolean {
+export function isIpLiteralHostname(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
   if (!host) return true;
   if (host.includes(':')) return true;
@@ -220,7 +242,7 @@ function isIpLiteralHostname(hostname: string): boolean {
   return false;
 }
 
-function isPrivateOrLocalHostname(hostname: string): boolean {
+export function isPrivateOrLocalHostname(hostname: string): boolean {
   const host = hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
   if (!host) return true;
   if (
@@ -232,6 +254,23 @@ function isPrivateOrLocalHostname(hostname: string): boolean {
   ) return true;
   if (!host.includes('.')) return true;
   return false;
+}
+
+export function isPublicHttpsUrl(rawUrl: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password) return null;
+  if (isIpLiteralHostname(url.hostname) || isPrivateOrLocalHostname(url.hostname)) return null;
+  return url;
+}
+
+export function isTianyiHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.+$/, '');
+  return host === '189.cn' || host.endsWith('.189.cn');
 }
 
 function validateS3Endpoint(mount: string, endpoint: string, allowInsecureEndpoint: boolean): void {
@@ -513,8 +552,11 @@ export function matchConfiguredWebDavRoute(
   return null;
 }
 
+const MAX_BASIC_AUTH_HEADER_LENGTH = 8_192;
+
 export function parseBasicCredentials(header: string | null): { username: string; password: string } | null {
-  const match = (header || '').match(/^Basic\s+(.+)$/i);
+  if (!header || header.length > MAX_BASIC_AUTH_HEADER_LENGTH) return null;
+  const match = header.match(/^Basic\s+(.+)$/i);
   if (!match) return null;
 
   try {

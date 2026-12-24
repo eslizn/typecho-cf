@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseSiteOptionsInput, SiteOptionsInputError } from '@/lib/options-input';
+import { parseFrontPageCid, parseSiteOptionsInput, SiteOptionsInputError } from '@/lib/options-input';
 
 function parse(values: Record<string, string>, sourcePath = '/admin/options-general') {
   const formData = new FormData();
@@ -101,7 +101,14 @@ describe('parseSiteOptionsInput()', () => {
   it.each([
     '/admin/{slug}/',
     '/api/{cid}/',
+    '/attachment/{cid}/',
+    '/author/{slug}/',
+    '/blog/{slug}/',
+    '/category/{slug}/',
     '/feed/{slug}/',
+    '/search/{slug}/',
+    '/sitemap/{slug}/',
+    '/tag/{slug}/',
     '/usr/{slug}/',
     '/install/{cid}/',
     '/contents/{cid}/',
@@ -110,5 +117,12 @@ describe('parseSiteOptionsInput()', () => {
       .toThrow(SiteOptionsInputError);
     expect(() => parse({ pagePattern: pattern }, '/admin/options-permalink'))
       .toThrow(SiteOptionsInputError);
+  });
+
+  it('extracts valid static front page IDs', () => {
+    expect(parseFrontPageCid('page:42')).toBe(42);
+    expect(parseFrontPageCid('recent')).toBeNull();
+    expect(parseFrontPageCid('page:0')).toBeNull();
+    expect(parseFrontPageCid('page:abc')).toBeNull();
   });
 });

@@ -111,8 +111,9 @@ function decodeToken(token: string): { timestamp: number; signature: string } | 
   if (idx === -1) return null;
   const tsHex = token.substring(0, idx);
   const sig = token.substring(idx + 1);
+  if (!/^[0-9a-f]+$/i.test(tsHex) || !/^[0-9a-f]{64}$/i.test(sig)) return null;
   const timestamp = parseInt(tsHex, 16);
-  if (!Number.isFinite(timestamp) || timestamp < 0) return null;
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0) return null;
   return { timestamp, signature: sig };
 }
 
@@ -192,11 +193,16 @@ function buildTokenLoaderHtml(): string {
     + `.then(function(r){return r.ok?r.json():null;})`
     + `.then(function(d){if(d&&typeof d.token==='string')input.value=d.token;})`
     + `.catch(function(){});`
+    + `var submitting=false;`
     + `form.addEventListener('submit',function(e){`
-    + `if(input.value||!pending)return;`
+    + `if(submitting||input.value||!pending)return;`
     + `e.preventDefault();`
     + `var p=pending;pending=null;`
-    + `p.then(function(){form.submit();});`
+    + `p.then(function(){`
+    + `submitting=true;`
+    + `try{if(typeof form.requestSubmit==='function'){form.requestSubmit();}else{form.submit();}}`
+    + `finally{submitting=false;}`
+    + `});`
     + `});`
     + `})();</script>`;
 }
@@ -359,6 +365,41 @@ export default function init({ addHook, pluginId, registerRouteResolver, registe
     }
 
     return commentData;
+  });
+
+  addHook('plugin:config:beforeSave', pluginId, (
+    result: { success?: boolean; settings?: Record<string, unknown>; error?: string },
+    extra?: { pluginId?: string; settings?: Record<string, unknown>; i18n?: I18n },
+  ) => {
+    if (extra?.pluginId !== pluginId) return result;
+    const settings = extra.settings || {};
+    const parseNonNegativeInt = (raw: unknown, fallback: number): number | null => {
+      if (raw === undefined || raw === null || raw === '') return fallback;
+      const text = String(raw).trim();
+      if (!/^\d+$/.test(text)) return null;
+      const parsed = Number(text);
+      return Number.isSafeInteger(parsed) ? parsed : null;
+    };
+    const minTime = parseNonNegativeInt(settings.minTime, DEFAULTS.minTime);
+    const maxTime = parseNonNegativeInt(settings.maxTime, DEFAULTS.maxTime);
+    if (minTime === null || maxTime === null || maxTime < 1 || minTime > maxTime) {
+      return {
+        success: false,
+        error: extra.i18n?.t(
+          'plugin.typecho-plugin-antispam.error.timeRangeInvalid',
+          undefined,
+          '最短提交时间必须是非负整数，且不能大于最长有效时间',
+        ) ?? '最短提交时间必须是非负整数，且不能大于最长有效时间',
+      };
+    }
+    return {
+      success: true,
+      settings: {
+        ...settings,
+        minTime: String(minTime),
+        maxTime: String(maxTime),
+      },
+    };
   });
 
   addHook('frontend:footer', pluginId, (

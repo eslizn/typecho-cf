@@ -14,10 +14,12 @@ import init, {
   handleAiHttpRequest,
   isAiHttpRoutePath,
   isValidHttpBasePath,
+  normalizeAiConfig,
   normalizeBaseUrl,
   parseChatRequest,
   selectAiModel,
   validateAiConfig,
+  validateRawModelLimits,
   type AiChatResponse,
   type AiChatResult,
   type AiConfig,
@@ -120,8 +122,8 @@ describe('typecho-plugin-ai', () => {
     expect(AI_CONFIG_FIELDS.providers.itemFields?.models.itemFields?.maxOutputTokens.type).toBe('text');
   });
 
-  it('uses a short first-response budget without shortening the stream budget', () => {
-    expect(AI_REQUEST_LIMITS.initialTimeoutMs).toBe(3_000);
+  it('uses a 15s first-response budget without shortening the stream budget', () => {
+    expect(AI_REQUEST_LIMITS.initialTimeoutMs).toBe(15_000);
     expect(AI_REQUEST_LIMITS.timeoutMs).toBe(120_000);
   });
   it('publishes the chat model catalog capability for other plugins', () => {
@@ -200,8 +202,8 @@ describe('typecho-plugin-ai', () => {
       capabilityRuntime: runtime,
     });
     expect(anonymous.handled).toBe(true);
-    expect(anonymous.response.status).toBe(503);
-    expect((await anonymous.response.json()).error.code).toBe('no-available-model');
+    expect(anonymous.response.status).toBe(401);
+    expect((await anonymous.response.json()).error.code).toBe('invalid_api_key');
 
     const authorized = await routeHook({ handled: false }, {
       request: new Request('https://example.com/ai/v1/models', {
@@ -1168,7 +1170,7 @@ describe('typecho-plugin-ai', () => {
     expect(unreachable?.status).toBe(401);
   });
 
-  it('hides internal capability failure reason on 503 unless a valid Bearer token is presented', async () => {
+  it('authenticates Bearer token before resolving capability on 503 paths', async () => {
     const { context, hooks } = initContext();
     init(context);
     const route = hooks.get('request:route')!;
@@ -1187,8 +1189,8 @@ describe('typecho-plugin-ai', () => {
       options,
     });
     expect(unauth.handled).toBe(true);
-    expect(unauth.response.status).toBe(503);
-    expect((await unauth.response.json()).error.code).toBe('no-available-model');
+    expect(unauth.response.status).toBe(401);
+    expect((await unauth.response.json()).error.code).toBe('invalid_api_key');
 
     const authed = await route({ handled: false }, {
       request: new Request('https://example.com/ai/v1/models', {
@@ -1200,6 +1202,61 @@ describe('typecho-plugin-ai', () => {
     expect(authed.handled).toBe(true);
     expect(authed.response.status).toBe(503);
     expect((await authed.response.json()).error.code).toBe('unavailable');
+  });
+
+  it('allows non-streaming generation longer than initialTimeoutMs within timeoutMs', async () => {
+    const fetcher = vi.fn(async () => {
+      await new Promise<void>(resolve => setTimeout(resolve, 30));
+      return upstreamJson({
+        id: 'slow-non-stream',
+        choices: [{ message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }],
+      });
+    }) as unknown as typeof fetch;
+    const service = createAiChatService(runtime(), config(), {
+      fetcher,
+      retryBackoffMs: [0, 0, 0],
+      limits: {
+        timeoutMs: 200,
+        initialTimeoutMs: 10,
+        requestBodyBytes: 1024,
+        responseBodyBytes: 1024,
+        maxMessages: 10,
+        maxTools: 4,
+        maxToolSchemaBytes: 1024,
+        maxTextBytes: 1024,
+        maxMediaBytes: 1024,
+      },
+    });
+
+    const result = await service.generate({ model: 'chat', messages: [{ role: 'user', content: 'hi' }] });
+    expect((result as AiChatResponse).choices[0].message.content).toBe('done');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts a pending upstream fetch when the consumer cancels a retrying stream', async () => {
+    let aborted = false;
+    const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      init?.signal?.addEventListener('abort', () => { aborted = true; }, { once: true });
+      return await new Promise<Response>(() => {});
+    }) as unknown as typeof fetch;
+    const service = createAiChatService(runtime(), config(), { fetcher, retryBackoffMs: [0, 0, 0] });
+
+    const stream = await service.generate({ model: 'chat', messages: [{ role: 'user', content: 'hi' }], stream: true });
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    await (stream as ReadableStream<unknown>).cancel();
+    expect(aborted).toBe(true);
+  });
+
+  it('validates streamInitialTimeoutSeconds and rejects whitespace/control chars and /sitemap basePath', () => {
+    expect(() => validateRawModelLimits({ streamInitialTimeoutSeconds: '0' })).toThrow();
+    expect(() => validateRawModelLimits({ streamInitialTimeoutSeconds: '121' })).toThrow();
+    expect(() => validateRawModelLimits({ streamInitialTimeoutSeconds: '15.5' })).toThrow();
+    expect(() => validateRawModelLimits({ streamInitialTimeoutSeconds: '30' })).not.toThrow();
+    expect(normalizeAiConfig({ streamInitialTimeoutSeconds: '30' }).streamInitialTimeoutSeconds).toBe(30);
+    expect(normalizeAiConfig({}).streamInitialTimeoutSeconds).toBe(15);
+    expect(isValidHttpBasePath('/ai bad')).toBe(false);
+    expect(isValidHttpBasePath('/ai%0a')).toBe(false);
+    expect(isValidHttpBasePath('/sitemap')).toBe(false);
   });
 
   it('rejects out-of-range presence_penalty and frequency_penalty values', () => {

@@ -41,7 +41,7 @@ export const POST: APIRoute = async ({ request }) => {
 
   const pluginId = body.plugin || '';
   const action = body.action || '';
-  if (!/^[a-z0-9-]+$/.test(pluginId) || !action) {
+  if (!/^[a-z0-9_-]+$/.test(pluginId) || !action) {
     return jsonError(400, i18nMessage('admin.plugin.actionParamsRequired', 'A plugin and action are required.'), undefined, auth.i18n);
   }
 

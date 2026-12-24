@@ -4,6 +4,7 @@ import {
   CONFIG_TOKEN_MAX,
   CONFIG_TOKEN_PATTERN,
   findTokenLimitOverflow,
+  findTokenValidationError,
   loadConfig,
   maskConfigValue,
   maskConfigValues,
@@ -196,5 +197,47 @@ describe('token list fields', () => {
     expect(maskConfigValues({ keys: TOKEN_FIELDS.keys }, {
       keys: [{ id: 't1', token: value }],
     })).toEqual({ keys: [{ id: 't1', token: value }] });
+  });
+
+  it('rejects leading-zero array indices, malformed/duplicate tokens, cross-index secret swaps, and invalid r2Bindings names', () => {
+    const form = new FormData();
+    form.set('keys[00][id]', 't0');
+    form.set('keys[00][token]', 'A'.repeat(32));
+    form.set('keys[0][id]', 't1');
+    form.set('keys[0][token]', 'B'.repeat(32));
+    expect(parseConfigFormData(TOKEN_FIELDS, form).keys).toEqual([
+      { id: 't1', token: 'B'.repeat(32) },
+    ]);
+
+    expect(findTokenValidationError(TOKEN_FIELDS, {
+      keys: [{ id: 't1', token: 'short' }],
+    })).toEqual({ code: 'invalid' });
+    expect(findTokenValidationError(TOKEN_FIELDS, {
+      keys: [
+        { id: 't1', token: 'A'.repeat(24) },
+        { id: 't2', token: 'A'.repeat(24) },
+      ],
+    })).toEqual({ code: 'duplicate' });
+    expect(findTokenValidationError(TOKEN_FIELDS, {
+      keys: [{ id: 't1', token: '' }],
+    })).toBeNull();
+
+    const rowField: ConfigField = {
+      type: 'repeatable',
+      label: 'Rows',
+      itemFields: { apiKey: { type: 'password', label: 'API Key', default: '' } },
+    };
+    const swapped = restoreConfigValue(
+      rowField,
+      [{ apiKey: '__PLUGIN_CONFIG_SECRET__' }],
+      [{ apiKey: 'row-0-secret' }, { apiKey: 'row-1-secret' }],
+    ) as Array<{ apiKey: string }>;
+    expect(swapped[0].apiKey).toBe('');
+
+    const r2Field: Record<string, ConfigField> = {
+      bucket: { type: 'select', label: 'Bucket', optionsSource: 'r2Bindings', default: 'BUCKET' },
+    };
+    expect(allowlistConfigSettings(r2Field, { bucket: 'invalid-name!' }, { bucket: 'BUCKET' }).bucket).toBe('BUCKET');
+    expect(allowlistConfigSettings(r2Field, { bucket: 'UPLOADS_BUCKET' }, { bucket: 'BUCKET' }).bucket).toBe('UPLOADS_BUCKET');
   });
 });

@@ -5,12 +5,19 @@ import { env } from 'cloudflare:workers';
 import { PASSWORD_MIN_LENGTH } from '@/lib/constants';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
 
+const i18n = createCoreRequestI18n(Astro.request).i18n;
 const db = getDb(env.DB, 'first-primary');
 let installed = false;
 
 try {
   installed = (await getOption(db, 'installed')) === '1';
-} catch {
+} catch (error) {
+  const message = error instanceof Error
+    ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}`
+    : String(error ?? '');
+  if (!/no such table:\s*typecho_options/i.test(message)) {
+    return new Response(i18n.t('core.error.serviceUnavailable', {}, 'Service unavailable'), { status: 500 });
+  }
   // DB tables don't exist yet
 }
 
@@ -23,7 +30,6 @@ if (installed) {
 // races them to it.
 const installTokenConfigured = typeof (env as any).INSTALL_TOKEN === 'string' && (env as any).INSTALL_TOKEN.length > 0;
 
-const i18n = createCoreRequestI18n(Astro.request).i18n;
 const pageTitle = i18n.t('admin.page.install', {}, 'Install Typecho');
 ---
 <!DOCTYPE html>

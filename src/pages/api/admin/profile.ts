@@ -5,24 +5,41 @@ import {
   generateRandomString,
   hasPermission,
   hashPassword,
+  readCachedAdminFormData,
   verifyPassword,
 } from '@/lib/auth';
 import { setUserOptionsBatch, USER_WRITING_OPTION_KEYS } from '@/lib/options';
-import { PASSWORD_MIN_LENGTH } from '@/lib/constants';
+import { PASSWORD_MIN_LENGTH, REQUEST_BODY_LIMITS } from '@/lib/constants';
 import { isAdminActionResponse, requireAdminAction } from '@/lib/admin-auth';
 import { createAdminSuccessRedirect } from '@/lib/admin-flash';
-import { readAdminFormOrError } from '@/lib/input';
+import { invalidateSiteCache } from '@/lib/cache';
+import { InputError, inputErrorResponse } from '@/lib/input';
 import { normalizeHttpUrl } from '@/lib/url';
-import { eq, and, ne } from 'drizzle-orm';
+import { eq, and, ne, sql } from 'drizzle-orm';
 import { i18nMessage } from '@/lib/i18n';
 import { textError } from '@/lib/http';
+
+const SCREEN_NAME_MAX_LENGTH = 150;
+
+function isUniqueConstraintError(error: unknown): 'mail' | 'screenName' | 'unknown' | null {
+  const message = error instanceof Error ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}` : String(error ?? '');
+  if (!/unique constraint failed/i.test(message)) return null;
+  if (/\.screenName\b|typecho_users_screenName|lower\(\s*`?"?screenName`?"?\s*\)/i.test(message)) return 'screenName';
+  if (/\.mail\b|typecho_users_mail/i.test(message)) return 'mail';
+  return 'unknown';
+}
 
 export const POST: APIRoute = async ({ request }) => {
   const auth = await requireAdminAction(request, 'subscriber');
   if (isAdminActionResponse(auth)) return auth;
 
-  const formData = await readAdminFormOrError(request, undefined, auth.i18n);
-  if (formData instanceof Response) return formData;
+  let formData: FormData;
+  try {
+    formData = await readCachedAdminFormData(request, REQUEST_BODY_LIMITS.adminForm);
+  } catch (err) {
+    if (err instanceof InputError) return inputErrorResponse(err, auth.i18n);
+    throw err;
+  }
   const error = (status: number, key: string, variables: Record<string, string | number> = {}, fallback = key) =>
     textError(status, i18nMessage(key, fallback, variables), undefined, auth.i18n);
 
@@ -52,6 +69,10 @@ export const POST: APIRoute = async ({ request }) => {
   const passwordConfirm = formData.get('passwordConfirm')?.toString() || '';
   const currentPassword = formData.get('currentPassword')?.toString() || '';
 
+  if (screenName.length > SCREEN_NAME_MAX_LENGTH) {
+    return error(400, 'auth.nicknameTooLong', {}, 'The nickname is too long.');
+  }
+
   if (!mail) return error(400, 'admin.profile.emailRequired', {}, 'Email is required.');
 
   // Basic email format validation
@@ -64,7 +85,7 @@ export const POST: APIRoute = async ({ request }) => {
     auth.db.select({ uid: schema.users.uid }).from(schema.users)
       .where(and(eq(schema.users.mail, mail), ne(schema.users.uid, auth.uid))).limit(1),
     auth.db.select({ uid: schema.users.uid }).from(schema.users)
-      .where(and(eq(schema.users.screenName, screenName), ne(schema.users.uid, auth.uid))).limit(1),
+      .where(and(sql`lower(${schema.users.screenName}) = lower(${screenName})`, ne(schema.users.uid, auth.uid))).limit(1),
   ]);
   if (existingMail) {
     return error(409, 'admin.profile.emailTaken', {}, 'This email address is already used by another user.');
@@ -107,7 +128,22 @@ export const POST: APIRoute = async ({ request }) => {
     updateData.authCode = generateRandomString(32);
   }
 
-  await auth.db.update(schema.users).set(updateData).where(eq(schema.users.uid, auth.uid));
+  try {
+    await auth.db.update(schema.users).set(updateData).where(eq(schema.users.uid, auth.uid));
+  } catch (caught) {
+    const conflict = isUniqueConstraintError(caught);
+    if (conflict === 'mail') return error(409, 'admin.profile.emailTaken', {}, 'This email address is already used by another user.');
+    if (conflict === 'screenName') return error(409, 'admin.profile.screenNameTaken', {}, 'This nickname is already used by another user.');
+    if (conflict === 'unknown') return error(409, 'admin.profile.conflict', {}, 'Profile details conflict with an existing account.');
+    throw caught;
+  }
+
+  if (
+    screenName !== auth.user.screenName
+    || (Object.prototype.hasOwnProperty.call(updateData, 'url') && updateData.url !== auth.user.url)
+  ) {
+    await invalidateSiteCache(auth.db);
+  }
 
   if (password) {
     const headers = new Headers({ Location: '/admin/login?password=changed' });

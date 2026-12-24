@@ -11,29 +11,20 @@ import { getRequestI18n } from '@/lib/context';
 import { i18nMessage } from '@/lib/i18n';
 import { textError } from '@/lib/http';
 import { escapeHtml } from '@/lib/escape';
+import { isSameOriginRequest } from '@/lib/admin-auth';
 
 export const POST: APIRoute = async ({ request }) => {
   const coreI18n = createCoreRequestI18n(request).i18n;
   let i18n = coreI18n;
-  // Origin check — prevent CSRF (allow configured siteUrl origin behind TLS proxy)
-  const origin = request.headers.get('origin');
-  if (!origin) return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, i18n);
 
   const db = getDb(env.DB);
   const primaryDb = getDb(env.DB, 'first-primary');
   const options = await loadOptions(db);
   i18n = getRequestI18n(request, options);
 
-  const allowedOrigins = new Set<string>([new URL(request.url).origin]);
-  if (options.siteUrl) {
-    try { allowedOrigins.add(new URL(options.siteUrl).origin); } catch { /* ignore invalid siteUrl */ }
+  if (!isSameOriginRequest(request, options.siteUrl || new URL(request.url).origin)) {
+    return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, i18n);
   }
-  try {
-    const originUrl = new URL(origin);
-    if (!allowedOrigins.has(originUrl.origin)) {
-      return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, i18n);
-    }
-  } catch { return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, i18n); }
 
   let formData: FormData;
   try {
@@ -77,8 +68,8 @@ export const POST: APIRoute = async ({ request }) => {
   const tokenHash = await hashResetToken(token);
   const nowSec = Math.floor(Date.now() / 1000);
 
-  const [updated] = await db.batch([
-    db.update(schema.users).set({
+  const [updated] = await primaryDb.batch([
+    primaryDb.update(schema.users).set({
       password: newHash,
       authCode: newAuthCode,
     }).where(and(
@@ -90,7 +81,7 @@ export const POST: APIRoute = async ({ request }) => {
           AND ${schema.passwordResetRequests.expiresAt} >= ${nowSec}
       )`,
     )).returning({ uid: schema.users.uid }),
-    db.update(schema.passwordResetRequests).set({
+    primaryDb.update(schema.passwordResetRequests).set({
       tokenHash: null,
       expiresAt: null,
     }).where(and(

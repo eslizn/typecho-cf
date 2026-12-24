@@ -174,6 +174,7 @@ async function fetchWithSsrfGuard(
 
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location');
+      await response.body?.cancel().catch(() => undefined);
       if (!location || hop === MAX_REDIRECT_HOPS) return null;
       try {
         currentUrl = new URL(location, safe).toString();
@@ -251,10 +252,15 @@ export async function discoverPingbackEndpoint(
       },
       fetchImpl,
     );
-    if (!fetched || !fetched.response.ok) return null;
+    if (!fetched) return null;
+    if (!fetched.response.ok) {
+      await fetched.response.body?.cancel().catch(() => undefined);
+      return null;
+    }
 
     const headerEndpoint = fetched.response.headers.get('x-pingback')?.trim();
     if (headerEndpoint) {
+      await fetched.response.body?.cancel().catch(() => undefined);
       try {
         const resolved = new URL(headerEndpoint, fetched.finalUrl).toString();
         return isSafeOutboundUrl(resolved)?.toString() ?? null;
@@ -265,6 +271,7 @@ export async function discoverPingbackEndpoint(
 
     const contentType = (fetched.response.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('html') && !contentType.includes('xhtml')) {
+      await fetched.response.body?.cancel().catch(() => undefined);
       return null;
     }
 

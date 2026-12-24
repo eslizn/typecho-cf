@@ -117,8 +117,7 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
     lastBuildDate: posts[0] ? new Date((posts[0].created || 0) * 1000) : new Date(),
   };
 
-  const items: FeedItem[] = [];
-  for (const post of posts) {
+  const items: FeedItem[] = await Promise.all(posts.map(async (post) => {
     // G7-6: distinguish description (always the excerpt) from
     // content:encoded (full body, only when feedFullText is on). The
     // legacy code emitted the full body in both fields when feedFullText
@@ -132,7 +131,7 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
       undefined,
       options.timezone,
     );
-    let item: FeedItem = {
+    const item: FeedItem = {
       title: post.title || i18n.t('feed.untitled', {}, 'Untitled'),
       link,
       content: options.feedFullText ? rendered.html : '',
@@ -144,9 +143,8 @@ export const GET: APIRoute = async ({ request, locals, params }) => {
       commentsUrl: `${link}#comments`,
     };
     // Apply feed:item filter — plugins can modify each feed item
-    item = await applyFilterSafely(pluginCtx, 'feed:item', item, { i18n, capabilityRuntime: pluginCtx.capabilityRuntime });
-    items.push(item);
-  }
+    return applyFilterSafely(pluginCtx, 'feed:item', item, { i18n, capabilityRuntime: pluginCtx.capabilityRuntime });
+  }));
 
   const { xml, contentType } = renderFeedDocument(config, items, format);
 
@@ -183,7 +181,16 @@ async function generateCommentsFeed(
     whereConditions.push(eq(schema.comments.type, 'comment'));
   }
   const recentRows = await db
-    .select({ comment: schema.comments, content: schema.contents, category: permalinkCategorySql(options.permalinkPattern) })
+    .select({
+      comment: schema.comments,
+      content: {
+        cid: schema.contents.cid,
+        slug: schema.contents.slug,
+        type: schema.contents.type,
+        created: schema.contents.created,
+      },
+      category: permalinkCategorySql(options.permalinkPattern),
+    })
     .from(schema.comments)
     .innerJoin(schema.contents, eq(schema.comments.cid, schema.contents.cid))
     .where(and(...whereConditions))
@@ -203,11 +210,10 @@ async function generateCommentsFeed(
     markdown: !!options.commentsMarkdown,
     htmlTagAllowed: options.commentsHTMLTagAllowed,
   };
-  const items: FeedItem[] = [];
-  for (const { comment, content, category } of recentRows) {
+  const items: FeedItem[] = await Promise.all(recentRows.map(async ({ comment, content, category }) => {
     const renderedComment = renderCommentText(comment.text || '', commentRenderOptions);
     const plainExcerpt = stripHtmlTags(renderedComment).replace(/\s+/g, ' ').trim();
-    let item: FeedItem = {
+    const item: FeedItem = {
       title: i18n.t('feed.comment.title', { author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous') }, `${comment.author || 'Anonymous'}'s comment`),
       link: `${buildPermalink(
         { ...content, category },
@@ -221,9 +227,8 @@ async function generateCommentsFeed(
       date: new Date((comment.created || 0) * 1000),
       author: comment.author || i18n.t('feed.anonymous', {}, 'Anonymous'),
     };
-    item = await applyFilterSafely(pluginCtx, 'feed:item', item, { i18n, capabilityRuntime: pluginCtx.capabilityRuntime });
-    items.push(item);
-  }
+    return applyFilterSafely(pluginCtx, 'feed:item', item, { i18n, capabilityRuntime: pluginCtx.capabilityRuntime });
+  }));
 
   const { xml, contentType } = renderFeedDocument(config, items, format);
 

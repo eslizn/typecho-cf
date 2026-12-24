@@ -31,12 +31,19 @@ function domainError(error: unknown, json: boolean, i18n: I18n): Response {
 }
 
 export const GET: APIRoute = async ({ request, url }) => {
-  const auth = await requireAdminAction(request, 'administrator', { csrf: false });
+  const auth = await requireAdminAction(request, 'administrator', { csrf: false, plugins: true });
   if (isAdminActionResponse(auth)) {
     return jsonAdminActionError(request, auth);
   }
   try {
-    return jsonOk(getPluginConfigurationView(auth.options, url.searchParams.get('id') || ''));
+    const pluginId = (url.searchParams.get('id') || '').trim();
+    if (pluginId) {
+      const { getPlugin, isPluginActive, pluginHasConfig } = await import('@/lib/plugin');
+      if (getPlugin(pluginId) && pluginHasConfig(pluginId) && !isPluginActive(auth.pluginCtx, pluginId)) {
+        throw new PluginConfigurationError('inactive', 'Enable the plugin before editing its settings.');
+      }
+    }
+    return jsonOk(getPluginConfigurationView(auth.options, pluginId));
   } catch (error) {
     return domainError(error, true, auth.i18n);
   }

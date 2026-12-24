@@ -4,7 +4,7 @@ import { schema } from '@/db';
 import { isAdminActionResponse, requireAdminAction, safeAdminRedirectUrl } from '@/lib/admin-auth';
 import { createAdminSuccessRedirect } from '@/lib/admin-flash';
 import { deleteAttachments } from '@/lib/attachment-lifecycle';
-import { readAdminFormOrError } from '@/lib/input';
+import { parsePositiveInteger, readAdminFormOrError } from '@/lib/input';
 import { env } from 'cloudflare:workers';
 import { i18nMessage } from '@/lib/i18n';
 import { textError } from '@/lib/http';
@@ -59,7 +59,9 @@ async function handler({ request, url }: { request: Request; url: URL }) {
   if (request.method === 'POST') {
     const formData = await readAdminFormOrError(request, undefined, auth.i18n);
     if (formData instanceof Response) return formData;
-    cids = formData.getAll('cid[]').map(v => parseInt(v.toString(), 10)).filter(Boolean);
+    cids = formData.getAll('cid[]')
+      .map(v => parsePositiveInteger(v.toString()))
+      .filter((v): v is number => v !== null);
   }
 
   if (cids.length === 0) {

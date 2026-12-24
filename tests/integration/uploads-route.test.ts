@@ -208,4 +208,34 @@ describe('GET /usr/uploads/[...path]', () => {
     expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
     expect(mockBucketGet).not.toHaveBeenCalled();
   });
+
+  it('rewrites legacy inline SVG Content-Disposition to attachment while keeping safe filename', async () => {
+    mockBucketGet.mockResolvedValue({
+      body: bodyStream('<svg></svg>'),
+      httpEtag: '"inline-svg-etag"',
+      httpMetadata: {
+        contentType: 'image/svg+xml; charset=utf-8',
+        contentDisposition: 'inline; filename="icon.svg"',
+      },
+    });
+    const res = await GET({
+      params: { path: 'legacy-inline.svg' },
+      locals: {},
+      request: new Request('https://example.com/usr/uploads/legacy-inline.svg'),
+    } as any);
+    expect(res.headers.get('Content-Disposition')).toBe('attachment; filename="icon.svg"');
+  });
+
+  it('rejects empty, traversal, backslash, and double-slash paths before touching R2', async () => {
+    for (const badPath of ['', '../secret', '2026/../secret', 'a\\b.png', 'a//b.png', '/leading.png']) {
+      const res = await GET({
+        params: { path: badPath },
+        locals: {},
+        request: new Request('https://example.com/usr/uploads/bad'),
+      } as any);
+      expect(res.status, badPath).toBe(404);
+    }
+    expect(mockBucketHead).not.toHaveBeenCalled();
+    expect(mockBucketGet).not.toHaveBeenCalled();
+  });
 });

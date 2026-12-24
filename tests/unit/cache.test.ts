@@ -128,5 +128,65 @@ describe('isCacheablePublicPath()', () => {
   it('still guards admin paths under a pathological custom pattern', () => {
     const opts = { pagePattern: '/admin/{slug}/' };
     expect(isCacheablePublicPath('/admin/settings/', opts)).toBe(false);
+    expect(isCacheablePublicPath('//admin/settings/', opts)).toBe(false);
+    expect(isCacheablePublicPath('/%61dmin/settings/', opts)).toBe(false);
+    expect(isCacheablePublicPath('/%61pi/secret', { pagePattern: '/{slug}/' })).toBe(false);
+  });
+
+  it('matches /feed and /feed/ without treating /feedback as a feed', () => {
+    const opts = { pagePattern: '/pages/{slug}/' };
+    expect(isCacheablePublicPath('/feed', opts)).toBe(true);
+    expect(isCacheablePublicPath('/feed/', opts)).toBe(true);
+    expect(isCacheablePublicPath('/feedback', opts)).toBe(false);
+  });
+});
+
+describe('bumpCacheVersion monotonicity', () => {
+  it('does not regress cachedVersion when concurrent bumps resolve out of order', async () => {
+    const db = await createTestDb();
+    let resolveFirst!: (val: unknown) => void;
+    let resolveSecond!: (val: unknown) => void;
+    const first = new Promise(resolve => { resolveFirst = resolve; });
+    const second = new Promise(resolve => { resolveSecond = resolve; });
+    const originalInsert = db.insert.bind(db);
+    let call = 0;
+    vi.spyOn(db, 'insert').mockImplementation(((table: any) => {
+      const builder = originalInsert(table);
+      const originalValues = builder.values.bind(builder);
+      return {
+        ...builder,
+        values: (v: any) => {
+          const valBuilder = originalValues(v);
+          const originalOnConflict = valBuilder.onConflictDoUpdate.bind(valBuilder);
+          return {
+            ...valBuilder,
+            onConflictDoUpdate: (args: any) => {
+              const conflictBuilder = originalOnConflict(args);
+              return {
+                ...conflictBuilder,
+                returning: () => {
+                  call += 1;
+                  return call === 1 ? first : second;
+                },
+              };
+            },
+          };
+        },
+      };
+    }) as any);
+    try {
+      const p1 = bumpCacheVersion(db as any);
+      const p2 = bumpCacheVersion(db as any);
+      resolveSecond([{ value: '11' }]);
+      await p2;
+      resolveFirst([{ value: '10' }]);
+      await p1;
+      expect(await peekCacheVersion(db as any)).toBe('11');
+    } finally {
+      vi.restoreAllMocks();
+      db.$client.close();
+      await disposeTestDb(db);
+      resetCacheVersionMemo();
+    }
   });
 });

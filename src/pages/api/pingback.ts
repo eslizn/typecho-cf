@@ -29,7 +29,7 @@ function xmlParams(xml: string): string[] {
 
 function isPingbackMethod(xml: string): boolean {
   const methodMatch = xml.match(/<methodName>\s*([^<\s]+)\s*<\/methodName>/i);
-  if (!methodMatch) return true;
+  if (!methodMatch) return false;
   return methodMatch[1].toLowerCase() === 'pingback.ping';
 }
 

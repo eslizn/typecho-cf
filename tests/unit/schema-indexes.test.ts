@@ -5,33 +5,47 @@
 import { describe, it, expect } from 'vitest';
 import { generateCreateSQL, generateIndexSQL } from '@/lib/schema-sql';
 
+function emittedIndexNames(statements: string[]): Set<string> {
+  const names = new Set<string>();
+  for (const stmt of statements) {
+    const match = stmt.match(/CREATE (?:UNIQUE )?INDEX IF NOT EXISTS `(typecho_\w+)`/);
+    if (match) names.add(match[1]);
+  }
+  return names;
+}
+
 describe('schema-sql index emission (G4-1)', () => {
   const create = generateCreateSQL().join('\n');
-  const index = generateIndexSQL().join('\n');
+  const indexStatements = generateIndexSQL();
+  const indexNames = emittedIndexNames(indexStatements);
+  const index = indexStatements.join('\n');
 
-  it('emits the new content compound index', () => {
-    expect(create).toContain('typecho_contents_type_status');
-    expect(index).toContain('typecho_contents_type_status');
+  it('emits the composite content index and drops the deprecated prefix index', () => {
+    expect(indexNames.has('typecho_contents_type_status_created')).toBe(true);
+    expect(indexNames.has('typecho_contents_type_status')).toBe(false);
+    expect(emittedIndexNames(generateCreateSQL()).has('typecho_contents_type_status_created')).toBe(true);
   });
 
   it('emits the authorId scan helper', () => {
-    expect(index).toContain('typecho_contents_authorId');
+    expect(indexNames.has('typecho_contents_authorId')).toBe(true);
   });
 
-  it('emits the relationships.mid index for category/tag walks', () => {
-    expect(index).toContain('typecho_relationships_mid');
+  it('emits the relationships (mid, cid) composite index and omits the deprecated mid-only index', () => {
+    expect(indexNames.has('typecho_relationships_mid_cid')).toBe(true);
+    expect(indexNames.has('typecho_relationships_mid')).toBe(false);
   });
 
   it('emits the comment status+owner composite', () => {
-    expect(index).toContain('typecho_comments_status_owner');
+    expect(indexNames.has('typecho_comments_status_owner')).toBe(true);
   });
 
-  it('emits the user.group index', () => {
-    expect(index).toContain('typecho_users_group');
+  it('emits the user.group and case-insensitive user.screenName indexes', () => {
+    expect(indexNames.has('typecho_users_group')).toBe(true);
+    expect(indexNames.has('typecho_users_screenName')).toBe(true);
   });
 
   it('emits the meta type+slug composite', () => {
-    expect(index).toContain('typecho_metas_type_slug');
+    expect(indexNames.has('typecho_metas_type_slug')).toBe(true);
   });
 
   it('emits the FTS5 search index with trigram tokenizer and sync triggers on fresh install', () => {

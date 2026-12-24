@@ -27,6 +27,7 @@ import type {
 const AUTH_FAILURE_WINDOW_MS = 60_000;
 const AUTH_FAILURE_LIMIT = 20;
 const AUTH_FAILURE_MAX_KEYS = 1_024;
+const HTTP_REQUEST_BODY_TIMEOUT_MS = 15_000;
 const HTTP_MAX_CONCURRENT_GENERATIONS = 4;
 const failedAuth = new Map<string, { count: number; resetAt: number }>();
 let activeGenerations = 0;
@@ -36,6 +37,7 @@ export interface AiHttpHandlerOptions {
   path: string;
   config: AiConfig;
   service?: AiChatGenerationService;
+  authenticated?: boolean;
 }
 
 /**
@@ -62,14 +64,16 @@ export function isAiHttpEndpointPath(config: AiConfig, path: string): boolean {
 export async function handleAiHttpRequest(
   options: AiHttpHandlerOptions,
 ): Promise<Response | null> {
-  const { request, path, config, service } = options;
+  const { request, path, config, service, authenticated } = options;
   if (!isAiHttpRoutePath(config, path)) return null;
 
   const modelsPath = `${config.http.basePath}/v1/models`;
   const completionsPath = `${config.http.basePath}/v1/chat/completions`;
 
-  const authError = authenticateBearer(request, config.http.tokens.map(entry => entry.token));
-  if (authError) return authError;
+  if (!authenticated) {
+    const authError = authenticateBearer(request, config.http.tokens.map(entry => entry.token));
+    if (authError) return authError;
+  }
 
   if (path === modelsPath) {
     if (request.method !== 'GET') return methodNotAllowed('GET');
@@ -112,12 +116,12 @@ export async function handleAiHttpRequest(
   activeGenerations += 1;
   let handedOffStream = false;
   try {
-    const bodyDeadline = Date.now() + AI_REQUEST_LIMITS.timeoutMs;
+    const bodyDeadline = Date.now() + HTTP_REQUEST_BODY_TIMEOUT_MS;
     const body = await readBoundedJson(request, AI_REQUEST_LIMITS.requestBodyBytes, request.signal, bodyDeadline);
     const chatRequest = parseChatRequest(body);
     const result = await service.generate(chatRequest);
     if (isReadableStream(result)) {
-      const response = streamResponse(result, () => releaseGeneration());
+      const response = streamResponse(result, () => releaseGeneration(), request.signal);
       handedOffStream = true;
       return response;
     }
@@ -322,7 +326,7 @@ export function hasValidBearerToken(request: Request, tokens: ReadonlyArray<stri
   return valid;
 }
 
-function authenticateBearer(request: Request, tokens: ReadonlyArray<string>): Response | null {
+export function authenticateBearer(request: Request, tokens: ReadonlyArray<string>): Response | null {
   const key = getClientIp(request) || 'unknown';
   const now = Date.now();
   const current = failedAuth.get(key);
@@ -351,14 +355,30 @@ function authenticateBearer(request: Request, tokens: ReadonlyArray<string>): Re
       },
     });
   }
-  failedAuth.set(key, {
-    count: (state?.count ?? 0) + 1,
-    resetAt: state?.resetAt ?? now + AUTH_FAILURE_WINDOW_MS,
-  });
-  if (failedAuth.size > AUTH_FAILURE_MAX_KEYS) {
-    for (const [entryKey, entry] of failedAuth) {
-      if (entry.resetAt <= now || failedAuth.size > AUTH_FAILURE_MAX_KEYS) failedAuth.delete(entryKey);
-      if (failedAuth.size <= AUTH_FAILURE_MAX_KEYS) break;
+  if (state) {
+    failedAuth.set(key, {
+      count: state.count + 1,
+      resetAt: state.resetAt,
+    });
+  } else {
+    if (failedAuth.size >= AUTH_FAILURE_MAX_KEYS) {
+      for (const [entryKey, entry] of failedAuth) {
+        if (entry.resetAt <= now) failedAuth.delete(entryKey);
+      }
+    }
+    if (failedAuth.size >= AUTH_FAILURE_MAX_KEYS) {
+      for (const [entryKey, entry] of failedAuth) {
+        if (entry.count < AUTH_FAILURE_LIMIT) {
+          failedAuth.delete(entryKey);
+          break;
+        }
+      }
+    }
+    if (failedAuth.size < AUTH_FAILURE_MAX_KEYS) {
+      failedAuth.set(key, {
+        count: 1,
+        resetAt: now + AUTH_FAILURE_WINDOW_MS,
+      });
     }
   }
   return openAiErrorResponse(
@@ -451,16 +471,28 @@ function toPublicChatResponse(response: AiChatResponse): Record<string, unknown>
 function streamResponse(
   stream: ReadableStream<AiChatStreamChunk>,
   onComplete: () => void,
+  signal?: AbortSignal,
 ): Response {
   const reader = stream.getReader();
   const encoder = new TextEncoder();
   let sentDone = false;
   let released = false;
+  const onAbort = () => {
+    void reader.cancel().catch(() => {}).finally(complete);
+  };
   const complete = () => {
     if (released) return;
     released = true;
+    signal?.removeEventListener('abort', onAbort);
     onComplete();
   };
+  if (signal) {
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {

@@ -27,5 +27,6 @@
   "plugin.typecho-plugin-antispam.reason.expired": "This form has expired. Refresh the page and try again.",
   "plugin.typecho-plugin-antispam.reason.honeypot": "Spam-like input was detected.",
   "plugin.typecho-plugin-antispam.reason.linksNotAllowed": "Comments cannot contain links.",
-  "plugin.typecho-plugin-antispam.reason.tooManyLinks": "Comments may contain at most {count} links."
+  "plugin.typecho-plugin-antispam.reason.tooManyLinks": "Comments may contain at most {count} links.",
+  "plugin.typecho-plugin-antispam.error.timeRangeInvalid": "Minimum submit time must be a non-negative integer and no greater than maximum validity."
 }

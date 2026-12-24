@@ -1,6 +1,8 @@
 import type { APIRoute } from 'astro';
 import { getDb, schema } from '@/db';
 import { getOption, invalidateOptionsSnapshot } from '@/lib/options';
+import { getClientIp } from '@/lib/client-ip';
+import { trackSlidingWindow } from '@/lib/login-rate-limit';
 import { resetCacheVersionMemo } from '@/lib/cache';
 import { DEFAULT_QUEUE_PROVIDER_ID } from '@/lib/default-queue-provider';
 import { hashPassword, generateRandomString, timeSafeEqual } from '@/lib/auth';
@@ -16,6 +18,7 @@ import { textError } from '@/lib/http';
 import { sql } from 'drizzle-orm';
 
 const INSTALL_LOCK_TTL_SECONDS = 5 * 60;
+const INSTALL_TOKEN_RATE_LIMIT = { windowSeconds: 300, maxRequests: 10 } as const;
 // Each option binds at most three values; D1 caps each statement at 100.
 const INSTALL_OPTIONS_PER_STATEMENT = 33;
 
@@ -82,6 +85,13 @@ function expectedInstallToken(): string {
   return typeof e.INSTALL_TOKEN === 'string' ? e.INSTALL_TOKEN : '';
 }
 
+function isMissingOptionsTableError(error: unknown): boolean {
+  const message = error instanceof Error
+    ? `${error.message} ${String((error as { cause?: unknown }).cause ?? '')}`
+    : String(error ?? '');
+  return /no such table:\s*typecho_options/i.test(message);
+}
+
 export const POST: APIRoute = async ({ request }) => {
   const d1 = env.DB;
   const db = getDb(d1, 'first-primary');
@@ -112,7 +122,14 @@ export const POST: APIRoute = async ({ request }) => {
     if (installed === '1') {
       return error(403, 'install.alreadyInstalled', {}, 'Site is already installed.');
     }
-  } catch {
+  } catch (caught) {
+    if (!isMissingOptionsTableError(caught)) {
+      console.error({
+        event: 'installation_probe_failed',
+        errorType: caught instanceof Error ? caught.name : 'UnknownError',
+      });
+      return error(500, 'core.error.serviceUnavailable', {}, 'Service unavailable');
+    }
     // Tables not yet created → the install window is still open, fall through.
   }
 
@@ -134,6 +151,17 @@ export const POST: APIRoute = async ({ request }) => {
   const expected = expectedInstallToken();
   if (expected) {
     if (!timeSafeEqual(installToken, expected)) {
+      const clientIp = getClientIp(request);
+      const allowed = trackSlidingWindow(`install-token:${clientIp || 'global'}`, INSTALL_TOKEN_RATE_LIMIT);
+      if (!allowed) {
+        return error(
+          429,
+          'core.error.tooManyRequests',
+          {},
+          'Too many requests. Please try again later.',
+          { 'Retry-After': String(INSTALL_TOKEN_RATE_LIMIT.windowSeconds) },
+        );
+      }
       return error(403, 'install.tokenInvalid', {}, 'The installation token is invalid.');
     }
   } else {

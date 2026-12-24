@@ -55,6 +55,7 @@ import {
   registerCapability as registerOwnedCapability,
   resetCapabilityRegistry,
   setCapabilityActivation,
+  getCapabilityActivationGeneration,
   unregisterCapabilityOwner,
 } from '@/lib/capability';
 import type { CapabilityRegistrationInput, CapabilityRuntimeContext } from '@/lib/capability';
@@ -465,7 +466,7 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
   ctx.activationDiagnostics = diagnostics;
   ctx.activatedPlugins = new Set(orderedIds);
   const nextActivationSetKey = [...orderedIds].sort().join('\u0000');
-  if (activationSetKey !== nextActivationSetKey) {
+  if (activationSetKey !== nextActivationSetKey || getCapabilityActivationGeneration() !== activationGeneration) {
     for (const pluginId of activePluginIds) {
       if (nextActivePluginIds.has(pluginId)) continue;
       deactivatePluginRuntime(pluginId);
@@ -473,8 +474,8 @@ export async function setActivatedPlugins(ctx: HookContext, ids: string[]): Prom
     activationSetKey = nextActivationSetKey;
     activationGeneration += 1;
     activePluginIds = nextActivePluginIds;
+    setCapabilityActivation(activePluginIds, activationGeneration);
   }
-  setCapabilityActivation(activePluginIds, activationGeneration);
   ctx.activationGeneration = activationGeneration;
   if (!pluginInitContext) return;
   const dependencyNodes = pluginDependencyNodes();

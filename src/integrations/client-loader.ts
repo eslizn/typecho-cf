@@ -13,10 +13,11 @@
  * no runtime overhead beyond <script src="...">.
  */
 import type { AstroIntegration } from 'astro';
-import { existsSync, readdirSync, mkdirSync, statSync } from 'node:fs';
-import { basename, join, relative } from 'node:path';
+import { existsSync, readdirSync, mkdirSync, rmSync, statSync } from 'node:fs';
+import { basename, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { discoverPlugins, type DiscoveredPlugin } from './plugin-loader';
+import { isSafeOutputId, resolveContainedPath } from './declared-packages';
 
 interface ClientSource {
   sourcePath: string;
@@ -55,13 +56,18 @@ export function discoverPluginClients(rootDir: string): ClientSource[] {
   const plugins: DiscoveredPlugin[] = discoverPlugins(rootDir);
 
   for (const plugin of plugins) {
-    const clientDir = join(plugin.packageDir, 'client');
-    if (!existsSync(clientDir) || !statSync(clientDir).isDirectory()) continue;
+    if (!isSafeOutputId(plugin.id)) {
+      console.warn(`[client-loader] Plugin ${plugin.packageName}: invalid plugin id "${plugin.id}", skipping client assets.`);
+      continue;
+    }
+    const clientDir = resolveContainedPath(plugin.packageDir, 'client');
+    if (!clientDir || !existsSync(clientDir) || !statSync(clientDir).isDirectory()) continue;
 
     const entries = readdirSync(clientDir);
     for (const entry of entries) {
       if (!entry.endsWith('.ts')) continue;
-      const sourcePath = join(clientDir, entry);
+      const sourcePath = resolveContainedPath(clientDir, entry);
+      if (!sourcePath) continue;
       const jsName = entry.replace(/\.ts$/, '.js');
       const outDir = join(rootDir, 'public', 'plugin-assets', plugin.id);
       sources.push({
@@ -72,6 +78,22 @@ export function discoverPluginClients(rootDir: string): ClientSource[] {
     }
   }
   return sources;
+}
+
+function pruneStalePluginAssetDirs(rootDir: string, sources: ClientSource[]): void {
+  const assetsRoot = join(rootDir, 'public', 'plugin-assets');
+  if (!existsSync(assetsRoot) || !statSync(assetsRoot).isDirectory()) return;
+  const activeOutDirs = new Set(
+    sources
+      .map(src => src.outDir)
+      .filter(dir => dir.startsWith(assetsRoot + sep)),
+  );
+  for (const entry of readdirSync(assetsRoot)) {
+    const dir = join(assetsRoot, entry);
+    if (!activeOutDirs.has(dir)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 }
 
 async function compileAll(
@@ -114,6 +136,10 @@ export default function clientLoaderIntegration(): AstroIntegration {
           ...discoverCoreClients(rootDir),
           ...discoverPluginClients(rootDir),
         ];
+
+        if (command !== 'sync') {
+          pruneStalePluginAssetDirs(rootDir, allSources);
+        }
 
         if (allSources.length > 0) {
           console.log(`[client-loader] Found ${allSources.length} client source(s)`);

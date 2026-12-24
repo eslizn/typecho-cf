@@ -1,9 +1,8 @@
 ---
 /**
- * Default theme — Post detail component
+ * Paperline theme — Post detail component
  *
  * Renders a single blog post with comments section.
- * Equivalent to the original archives/[cid].astro template section.
  */
 import Base from '@/layouts/Base.astro';
 import CodeHighlight from './CodeHighlight.astro';
@@ -156,9 +155,11 @@ const totalComments = commentPagination.totalComments;
               )}
 
               {commentOptions.allowComment ? (
+                <>
+                <div id="respond-holder"></div>
                 <div id="respond" class="respond">
                   <div class="cancel-comment-reply">
-                    <a id="cancel-comment-reply-link" href="javascript:void(0)" style="display:none"
+                    <a id="cancel-comment-reply-link" href={`${post.permalink}#respond`} rel="nofollow" style="display:none"
                       onclick="return TypechoComment.cancelReply()">{t('theme.comments.cancelReply', {}, 'Cancel reply')}</a>
                   </div>
                   <h3 id="response">{t('theme.comments.add', {}, 'Add a new comment')}</h3>
@@ -216,15 +217,21 @@ const totalComments = commentPagination.totalComments;
                       var respond = this.dom('respond');
                       var cancelLink = this.dom('cancel-comment-reply-link');
                       var parentInput = this.dom('comment-parent');
+                      var holder = this.dom('respond-holder');
                       var comments = this.dom('comments');
                       if (!respond || !comments || !parentInput) return false;
                       parentInput.value = '0';
                       if (cancelLink) cancelLink.style.display = 'none';
-                      comments.appendChild(respond);
+                      if (holder && holder.parentNode) {
+                        holder.parentNode.insertBefore(respond, holder.nextSibling);
+                      } else {
+                        comments.appendChild(respond);
+                      }
                       return false;
                     }
                   };
                 </script>
+                </>
               ) : (
                 <h3>{t('theme.comments.closed', {}, 'Comments are closed')}</h3>
               )}

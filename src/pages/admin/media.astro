@@ -6,6 +6,7 @@ import { eq } from 'drizzle-orm';
 import { schema } from '@/db';
 import { formatDate } from '@/lib/content';
 import { isImageAttachmentMeta } from '@/lib/upload';
+import { resolveSafeMediaUrl } from '@/lib/attachment';
 
 const ctx = await createContext(Astro.locals, Astro.request);
 const authCheck = requireAuth(ctx);
@@ -39,11 +40,8 @@ try { meta = JSON.parse(attachment.text || '{}'); } catch {}
 const mimeType = meta.type || '';
 const isImage = isImageAttachmentMeta(meta);
 
-// Build file URL: prefer meta.url, fallback to constructing from meta.path
-let fileUrl = meta.url || '';
-if (!fileUrl && meta.path) {
-  fileUrl = '/' + meta.path.replace(/^\//, '');
-}
+// Build file URL using the shared scheme/path guard.
+const fileUrl = resolveSafeMediaUrl(meta && typeof meta === 'object' ? meta : {});
 
 // Convert absolute URL to relative path for the link input
 let relativeUrl = fileUrl;

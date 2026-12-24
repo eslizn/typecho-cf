@@ -25,7 +25,11 @@ async function handler({ request, url }: { request: Request; url: URL }) {
 
   // Special action: delete all spam (scoped to cid when filtering a single post)
   if (action === 'delete-spam') {
-    const cidFilter = parsePositiveInteger(url.searchParams.get('cid'));
+    const rawCid = url.searchParams.get('cid');
+    const cidFilter = parsePositiveInteger(rawCid);
+    if (url.searchParams.has('cid') && rawCid?.trim() !== '' && cidFilter === null) {
+      return textError(400, i18nMessage('core.error.badRequest', 'Bad Request'), undefined, auth.i18n);
+    }
     await deleteSpamCommentsForUser(auth.db, auth.user, cidFilter);
     await purgeCommentModerationCache(auth.db);
 
@@ -54,7 +58,9 @@ async function handler({ request, url }: { request: Request; url: URL }) {
     const formData = await readAdminFormOrError(request, undefined, auth.i18n);
     if (formData instanceof Response) return formData;
     coids = [...new Set(
-      formData.getAll('coid[]').map(v => parseInt(v.toString(), 10)).filter(Boolean),
+      formData.getAll('coid[]')
+        .map(v => parsePositiveInteger(v.toString()))
+        .filter((v): v is number => v !== null),
     )];
   }
 

@@ -3,6 +3,7 @@
  * Corresponds to Typecho's Widget/Base/Contents.php
  */
 import { renderPermalinkPattern } from '@/lib/permalink-pattern';
+import { escapeHtml } from '@/lib/escape';
 import { DEFAULT_TIMEZONE, getTimezoneDateParts, getTimezoneOffsetSeconds, type TimezoneSetting } from '@/lib/timezone';
 
 /**
@@ -358,4 +359,64 @@ export function getContentType(type: string | null): 'post' | 'page' | 'attachme
   if (type === 'page') return 'page';
   if (type === 'attachment') return 'attachment';
   return 'post';
+}
+
+/** Build the localized JSON payload consumed by EditorScript.astro. */
+export function buildEditorMessages(
+  t: (key: string, variables?: Record<string, string | number>, fallback?: string) => string,
+  canAutoSave: boolean,
+): Record<string, string | boolean> {
+  return {
+    bold: `${t('editor.bold', {}, 'Bold')} <strong> Ctrl+B`,
+    boldexample: t('editor.boldExample', {}, 'bold text'),
+    italic: `${t('editor.italic', {}, 'Italic')} <em> Ctrl+I`,
+    italicexample: t('editor.italicExample', {}, 'italic text'),
+    link: `${t('editor.link', {}, 'Link')} <a> Ctrl+L`,
+    linkdescription: t('editor.linkDescription', {}, 'Enter link description'),
+    quote: `${t('editor.quote', {}, 'Quote')} <blockquote> Ctrl+Q`,
+    quoteexample: t('editor.quoteExample', {}, 'quoted text'),
+    code: `${t('editor.code', {}, 'Code')} <pre><code> Ctrl+K`,
+    codeexample: t('editor.codeExample', {}, 'Enter code'),
+    image: `${t('editor.image', {}, 'Image')} <img> Ctrl+G`,
+    imagedescription: t('editor.imageDescription', {}, 'Enter image description'),
+    olist: `${t('editor.orderedList', {}, 'Numbered list')} <ol> Ctrl+O`,
+    ulist: `${t('editor.unorderedList', {}, 'Bulleted list')} <ul> Ctrl+U`,
+    litem: t('editor.listItem', {}, 'List item'),
+    heading: `${t('editor.heading', {}, 'Heading')} <h1>/<h2> Ctrl+H`,
+    headingexample: t('editor.headingExample', {}, 'heading text'),
+    hr: `${t('editor.horizontalRule', {}, 'Horizontal rule')} <hr> Ctrl+R`,
+    more: `${t('editor.more', {}, 'More separator')} <!--more--> Ctrl+M`,
+    undo: `${t('editor.undo', {}, 'Undo')} - Ctrl+Z`,
+    redo: `${t('editor.redo', {}, 'Redo')} - Ctrl+Y`,
+    redomac: `${t('editor.redoMac', {}, 'Redo')} - Ctrl+Shift+Z`,
+    fullscreen: `${t('editor.fullscreen', {}, 'Fullscreen')} - Ctrl+J`,
+    exitFullscreen: `${t('editor.exitFullscreen', {}, 'Exit fullscreen')} - Ctrl+E`,
+    fullscreenUnsupport: t('editor.fullscreenUnsupported', {}, 'This browser does not support fullscreen mode'),
+    imagedialog: `<p><b>${escapeHtml(t('editor.imageDialogTitle', {}, 'Insert image'))}</b></p><p>${escapeHtml(t('editor.imageDialogPrompt', {}, 'Enter the remote image URL below'))}</p>`,
+    linkdialog: `<p><b>${escapeHtml(t('editor.linkDialogTitle', {}, 'Insert link'))}</b></p><p>${escapeHtml(t('editor.linkDialogPrompt', {}, 'Enter the link URL below'))}</p>`,
+    ok: t('editor.ok', {}, 'OK'),
+    cancel: t('admin.action.cancel', {}, 'Cancel'),
+    help: t('editor.markdownHelp', {}, 'Markdown syntax help'),
+    compose: t('editor.compose', {}, 'Compose'),
+    preview: t('editor.preview', {}, 'Preview'),
+    fieldName: t('editor.fieldName', {}, 'Field name'),
+    stringType: t('admin.option.character', {}, 'String'),
+    integerType: t('admin.option.integer', {}, 'Integer'),
+    decimalType: t('admin.option.decimal', {}, 'Decimal'),
+    jsonType: t('admin.option.json', {}, 'JSON'),
+    attachments: t('admin.field.attachments', {}, 'Attachments'),
+    edit: t('admin.action.edit', {}, 'Edit'),
+    delete: t('admin.action.delete', {}, 'Delete'),
+    deleteDraftConfirm: t('editor.deleteDraftConfirm', {}, 'Are you sure you want to delete this draft?'),
+    unsavedChanges: t('editor.unsavedChanges', {}, 'Your changes have not been saved. Are you sure you want to leave?'),
+    autoSave: canAutoSave,
+    autoSavedAt: t('editor.autoSavedAt', { time: '{time}' }, 'Saved at {time}'),
+    insertFile: t('editor.insertFile', {}, 'Click to insert file'),
+    uploadDrop: t('editor.uploadDrop', {}, 'Drop files here'),
+    chooseFileUpload: t('editor.chooseFileUpload', {}, 'or choose a file to upload'),
+    deleteFileConfirm: t('editor.deleteFileConfirm', { name: '{name}' }, 'Are you sure you want to delete the file {name}?'),
+    deleteFailed: t('admin.error.operationFailed', {}, 'Operation failed'),
+    uploadFailed: t('editor.uploadFailed', {}, 'Upload failed'),
+    uploadFailedWithReason: t('editor.uploadFailedWithReason', { name: '{name}', reason: '{reason}' }, '{name} upload failed: {reason}'),
+  };
 }

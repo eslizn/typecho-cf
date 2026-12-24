@@ -291,4 +291,42 @@ describe('POST /api/admin/theme-config', () => {
     } as any);
     expect(res.status).toBe(404);
   });
+
+  it('returns 403 for non-admin users on GET and POST', async () => {
+    await testDb.insert(schema.users).values({
+      uid: 2,
+      name: 'sub',
+      password: 'hash',
+      mail: 'sub@example.com',
+      screenName: 'Sub',
+      created: 1_700_000_000,
+      activated: 0,
+      logged: 0,
+      group: 'subscriber',
+      authCode: 'sub-auth',
+    });
+    const subCookie = await makeAuthCookie(testDb, 2, 'sub-auth', SECRET);
+    const getRes = await GET({
+      request: new Request(`${SITE}/api/admin/theme-config?id=${THEME}`, {
+        headers: { cookie: subCookie },
+      }),
+      url: new URL(`${SITE}/api/admin/theme-config?id=${THEME}`),
+    } as any);
+    expect(getRes.status).toBe(403);
+
+    const postRes = await POST({
+      request: new Request(`${SITE}/api/admin/theme-config`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: subCookie,
+          origin: SITE,
+          'x-csrf-token': await generateSecurityToken(SECRET, 'sub-auth', 2),
+        },
+        body: JSON.stringify({ theme: THEME, settings: { footerText: 'x' } }),
+      }),
+      locals: {},
+    } as any);
+    expect(postRes.status).toBe(403);
+  });
 });

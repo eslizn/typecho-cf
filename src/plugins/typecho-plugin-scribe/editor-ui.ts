@@ -239,6 +239,7 @@ export function editorHtml(contentType: ContentType, i18n?: I18n): string {
   <div class="typecho-scribe-loader">
     <span class="typecho-scribe-loader-spinner" aria-hidden="true"></span>
     <span class="typecho-scribe-loader-text">${t('plugin.typecho-plugin-scribe.message.aiGenerating', 'AI 正在生成…')}</span>
+    <button type="button" class="btn btn-xs typecho-scribe-cancel">${t('admin.action.cancel', 'Cancel')}</button>
   </div>
 </div>
 <div class="typecho-scribe-status" role="status" aria-live="polite" aria-hidden="true">
@@ -512,7 +513,7 @@ export function editorHtml(contentType: ContentType, i18n?: I18n): string {
 
   function mergeAiCompletion(oldText, streamedText, mode) {
     var fence = String.fromCharCode(96) + '{3}';
-    var fenceStart = new RegExp('^\\\\s*' + fence + '(?:markdown|md)?\\\\s*', 'i');
+    var fenceStart = new RegExp('^\\\\s*' + fence + '(?:markdown|md)\\\\s+', 'i');
     var fenceEnd = new RegExp('\\\\s*' + fence + '\\\\s*$', 'i');
     var cleaned = (streamedText || '').replace(fenceStart, '').replace(fenceEnd, '').trim();
     if (!oldText.trim() || mode === 'generate') return cleaned;
@@ -811,6 +812,14 @@ export function editorHtml(contentType: ContentType, i18n?: I18n): string {
     updateScribeStatus({ phase: 'completed', activity: 'finalizing', elapsedMs: statusState.elapsedMs || 0 });
   }
 
+  var activeAbort = null;
+  var cancelBtn = document.querySelector('.typecho-scribe-cancel');
+  if (cancelBtn) {
+    cancelBtn.addEventListener('click', function() {
+      if (activeAbort) activeAbort.abort();
+    });
+  }
+
   async function runScribe(box, button, requestedMode) {
     if (button && button.getAttribute('aria-disabled') === 'true') return;
 
@@ -833,6 +842,10 @@ export function editorHtml(contentType: ContentType, i18n?: I18n): string {
       mode = 'generate';
     }
     var label = modeLabel(mode);
+    var controller = typeof AbortController === 'function' ? new AbortController() : null;
+    var timeoutTimer = controller ? setTimeout(function() { controller.abort(); }, 130000) : null;
+    var wasAborted = false;
+    activeAbort = controller;
 
     resetScribeStatus(mode);
     setBusy(text, button, true, label);
@@ -842,6 +855,7 @@ export function editorHtml(contentType: ContentType, i18n?: I18n): string {
       var response = await fetch('/api/admin/plugin-action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller ? controller.signal : undefined,
         body: JSON.stringify({
           _: csrf.value,
           plugin: '${PLUGIN_ID}',
@@ -862,10 +876,16 @@ export function editorHtml(contentType: ContentType, i18n?: I18n): string {
       if (window.jQuery) window.jQuery(text).trigger('input');
       showAdminNotice(messages.complete.replace('{label}', label), 'success');
     } catch (error) {
+      wasAborted = !!(controller && controller.signal.aborted);
       text.value = oldText;
       updateScribeStatus({ phase: 'failed', activity: 'finalizing' });
-      showAdminNotice(error && error.message ? error.message : 'AI 写作失败', 'error');
+      showAdminNotice(
+        wasAborted ? messages.aiFailed : (error && error.message ? error.message : 'AI 写作失败'),
+        'error'
+      );
     } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (activeAbort === controller) activeAbort = null;
       setBusy(text, button, false, label);
     }
   }

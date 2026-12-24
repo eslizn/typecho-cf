@@ -4,6 +4,7 @@ import {
   ensureDatabaseReady,
   ensureTablesReady,
   ensurePasswordResetSchema,
+  RUNTIME_SCHEMA_VERSION,
   TablesMissingError,
 } from '@/lib/isolate-boot';
 import { isFtsAvailable, resetFtsAvailability } from '@/lib/fulltext';
@@ -74,7 +75,7 @@ describe('ensureTablesReady', () => {
 
 describe('ensureDatabaseReady', () => {
   it('uses the persistent schema version fast path on a cold isolate', async () => {
-    const first = vi.fn().mockResolvedValue({ value: '20261117' });
+    const first = vi.fn().mockResolvedValue({ value: RUNTIME_SCHEMA_VERSION });
     const d1 = {
       prepare: vi.fn().mockReturnValue({ first }),
       batch: vi.fn(),
@@ -133,7 +134,7 @@ describe('ensureDatabaseReady', () => {
   });
 
   it('coalesces concurrent cold-isolate initialization', async () => {
-    let release!: (value: { user_version: number }) => void;
+    let release!: (value: { value: string }) => void;
     const first = vi.fn(() => new Promise(resolve => { release = resolve; }));
     const d1 = {
       prepare: vi.fn().mockReturnValue({ first }),
@@ -142,7 +143,7 @@ describe('ensureDatabaseReady', () => {
 
     const a = ensureDatabaseReady(d1);
     const b = ensureDatabaseReady(d1);
-    release({ value: '20261117' } as any);
+    release({ value: RUNTIME_SCHEMA_VERSION });
     await Promise.all([a, b]);
 
     expect(d1.prepare).toHaveBeenCalledOnce();
@@ -306,7 +307,7 @@ describe('ensureDatabaseReady', () => {
           })),
         };
       }
-      return { sql, first: vi.fn().mockResolvedValue(null), run: vi.fn().mockResolvedValue({}), bind: vi.fn().mockReturnThis() };
+      return { sql, first: vi.fn().mockResolvedValue(null), all: vi.fn().mockResolvedValue({ results: [] }), run: vi.fn().mockResolvedValue({}), bind: vi.fn().mockReturnThis() };
     });
     const batch = vi.fn((stmts: Array<{ sql?: string }>) => {
       if (stmts.some(stmt => String(stmt.sql || '').includes('typecho_contents_fts'))) {
@@ -320,6 +321,55 @@ describe('ensureDatabaseReady', () => {
 
     expect(markerRun).not.toHaveBeenCalled();
     expect(isFtsAvailable()).toBe(false);
+  });
+
+  it('keeps databaseReadyPassed false after a failed deferred upgrade so the next request retries', async () => {
+    const markerRun = vi.fn().mockResolvedValue({});
+    let failFts = true;
+    const prepare = vi.fn((sql: string) => {
+      if (sql.includes("name='runtimeSchemaVersion'")) {
+        return { first: vi.fn().mockResolvedValue({ value: null }) };
+      }
+      if (sql.startsWith('SELECT EXISTS')) {
+        return { first: vi.fn().mockResolvedValue({ loginFailuresExists: 1 }) };
+      }
+      if (sql.includes("name IN ('typecho_password_reset_requests'")) {
+        return { all: vi.fn().mockResolvedValue({ results: [{ name: 'typecho_password_reset_requests' }] }) };
+      }
+      if (sql.startsWith('PRAGMA table_info')) {
+        return { all: vi.fn().mockResolvedValue({
+          results: ['email', 'lastSentAt', 'uid', 'tokenHash', 'expiresAt'].map(name => ({ name })),
+        }) };
+      }
+      if (sql.startsWith('INSERT INTO typecho_options')) {
+        return { bind: vi.fn(() => ({ run: markerRun })) };
+      }
+      if (sql.includes('sqlite_master') && sql.includes('typecho_metas_type_slug')) {
+        return {
+          bind: vi.fn(() => ({
+            first: vi.fn().mockResolvedValue({ sql: 'CREATE UNIQUE INDEX typecho_metas_type_slug ON typecho_metas (type, slug)' }),
+          })),
+        };
+      }
+      return { sql, first: vi.fn().mockResolvedValue(null), all: vi.fn().mockResolvedValue({ results: [] }), run: vi.fn().mockResolvedValue({}), bind: vi.fn().mockReturnThis() };
+    });
+    const batch = vi.fn((stmts: Array<{ sql?: string }>) => {
+      if (failFts && stmts.some(stmt => String(stmt.sql || '').includes('typecho_contents_fts'))) {
+        return Promise.reject(new Error('FTS transient'));
+      }
+      return Promise.resolve([]);
+    });
+    const d1 = { prepare, batch } as unknown as D1Database;
+    let firstDeferred: Promise<unknown> | undefined;
+    await ensureDatabaseReady(d1, { waitUntil: p => { firstDeferred = p; } });
+    await firstDeferred;
+    expect(markerRun).not.toHaveBeenCalled();
+
+    failFts = false;
+    let secondDeferred: Promise<unknown> | undefined;
+    await ensureDatabaseReady(d1, { waitUntil: p => { secondDeferred = p; } });
+    await secondDeferred;
+    expect(markerRun).toHaveBeenCalledOnce();
   });
 });
 

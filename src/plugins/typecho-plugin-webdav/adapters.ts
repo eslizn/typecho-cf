@@ -1,4 +1,11 @@
-import { encodePathSegment, encodeKeyPath, withMountPrefix, hasExplicitSessionCookie } from './config';
+import {
+  encodePathSegment,
+  encodeKeyPath,
+  withMountPrefix,
+  hasExplicitSessionCookie,
+  isPublicHttpsUrl,
+  isTianyiHost,
+} from './config';
 import type { StorageMount, S3Object, S3ListResult } from './types';
 import { fetchWithTimeout } from 'typecho/plugin-sdk';
 
@@ -6,6 +13,49 @@ import { fetchWithTimeout } from 'typecho/plugin-sdk';
 
 export const TIANYI_API_BASE = 'https://cloud.189.cn';
 export const TIANYI_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const MAX_STORAGE_RESPONSE_BYTES = 2 * 1024 * 1024;
+const TIANYI_MAX_LIST_PAGES = 100;
+const MAX_DOWNLOAD_REDIRECTS = 5;
+const textDecoder = new TextDecoder();
+
+async function readBoundedResponseText(response: Response, maxBytes = MAX_STORAGE_RESPONSE_BYTES): Promise<string> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('Upstream response body is too large');
+  }
+  if (!response.body) {
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new Error('Upstream response body is too large');
+    }
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Upstream response body is too large');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return textDecoder.decode(bytes);
+}
 
 const TIANYI_ROOT_FOLDERS: Record<string, string> = {
   '同步盘': '-14',
@@ -126,8 +176,12 @@ async function rsaEncrypt(data: string, pubKeyBody: string): Promise<string> {
   block[0] = 0x00;
   block[1] = 0x02;
   crypto.getRandomValues(block.subarray(2, 2 + psLen));
+  const randomByte = new Uint8Array(1);
   for (let i = 2; i < 2 + psLen; i++) {
-    while (block[i] === 0) block[i] = (Math.random() * 255 + 1) | 0;
+    while (block[i] === 0) {
+      crypto.getRandomValues(randomByte);
+      block[i] = randomByte[0];
+    }
   }
   block[2 + psLen] = 0x00;
   block.set(msgBytes, 2 + psLen + 1);
@@ -160,30 +214,45 @@ async function followRedirects(url: string, cookies: string[], referer?: string)
   let currentReferer = referer || 'https://cloud.189.cn/';
 
   for (let i = 0; i < 10; i++) {
+    const parsedUrl = isPublicHttpsUrl(currentUrl);
+    if (!parsedUrl) {
+      throw new Error('天翼云盘登录重定向目标不合法');
+    }
+    const headers: Record<string, string> = {
+      Referer: currentReferer,
+      'User-Agent': TIANYI_UA,
+    };
+    if (isTianyiHost(parsedUrl.hostname) && collected.length > 0) {
+      headers.Cookie = collected.join('; ');
+    }
     const resp = await fetchWithTimeout(
-      currentUrl,
+      parsedUrl.toString(),
       {
         redirect: 'manual',
-        headers: {
-          Cookie: collected.join('; '),
-          Referer: currentReferer,
-          'User-Agent': TIANYI_UA,
-        },
+        headers,
       },
       10_000,
       '天翼云盘登录请求超时：cloud.189.cn 无法从当前网络访问，请在插件配置中改用已登录的 Cookie',
     );
 
-    collectCookie(collected, resp.headers);
+    if (isTianyiHost(parsedUrl.hostname)) {
+      collectCookie(collected, resp.headers);
+    }
 
     const location = resp.headers.get('Location');
     if (resp.status >= 300 && resp.status < 400 && location) {
-      currentReferer = currentUrl;
-      currentUrl = new URL(location, currentUrl).toString();
+      await resp.body?.cancel().catch(() => {});
+      const nextUrl = new URL(location, parsedUrl).toString();
+      if (!isPublicHttpsUrl(nextUrl)) {
+        throw new Error('天翼云盘登录重定向目标不合法');
+      }
+      currentReferer = parsedUrl.toString();
+      currentUrl = nextUrl;
       continue;
     }
 
-    return { finalUrl: currentUrl, cookies: collected };
+    await resp.body?.cancel().catch(() => {});
+    return { finalUrl: parsedUrl.toString(), cookies: collected };
   }
 
   return { finalUrl: currentUrl, cookies: collected };
@@ -360,8 +429,8 @@ async function loginAndValidateTianyiSession(
         cacheTianyiSession(cacheKey, cookie, generation);
         return cookie;
       }
-      cacheTianyiSession(cacheKey, cookie, generation);
-      return cookie;
+      mount.sessionCookie = '';
+      throw e;
     }
   }
 
@@ -371,8 +440,57 @@ async function loginAndValidateTianyiSession(
 // --- Tianyi API Client ---
 
 export function safeParseJSON(text: string): Record<string, unknown> {
-  const fixed = text.replace(/([:\[,]\s*)(-?\d{16,})(\s*[,}\]])/g, '$1"$2"$3');
-  return JSON.parse(fixed);
+  let result = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (text[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      result += text.slice(start, i);
+      continue;
+    }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      let prevIdx = result.length - 1;
+      while (prevIdx >= 0 && /\s/.test(result[prevIdx])) prevIdx -= 1;
+      const prev = prevIdx >= 0 ? result[prevIdx] : '';
+      let end = i + 1;
+      while (end < text.length && text[end] >= '0' && text[end] <= '9') end += 1;
+      const token = text.slice(i, end);
+      const digitCount = ch === '-' ? token.length - 1 : token.length;
+      const nextChar = text[end];
+      let nextIdx = end;
+      while (nextIdx < text.length && /\s/.test(text[nextIdx])) nextIdx += 1;
+      const nextNonSpace = nextIdx < text.length ? text[nextIdx] : '';
+      const isPlainInteger = nextChar !== '.' && nextChar !== 'e' && nextChar !== 'E';
+      if (
+        isPlainInteger
+        && digitCount >= 16
+        && (prev === ':' || prev === '[' || prev === ',')
+        && (nextNonSpace === ',' || nextNonSpace === '}' || nextNonSpace === ']')
+      ) {
+        result += `"${token}"`;
+      } else {
+        result += token;
+      }
+      i = end;
+      continue;
+    }
+    result += ch;
+    i += 1;
+  }
+  return JSON.parse(result);
 }
 
 async function tianyiApiCall(mount: StorageMount, endpoint: string, params: Record<string, string>, method = 'GET', body?: BodyInit, retriesLeft = 3): Promise<Record<string, unknown>> {
@@ -393,14 +511,15 @@ async function tianyiApiCall(mount: StorageMount, endpoint: string, params: Reco
 
   const response = await fetchWithTimeout(
     url.toString(),
-    { method, headers, body },
+    { method, headers, body, redirect: 'manual' },
     15_000,
     '天翼云盘 API 请求超时，请检查网络或改用已登录的 Cookie',
   );
 
   let json: Record<string, unknown> = {};
   let rawText = '';
-  try { rawText = await response.text(); json = safeParseJSON(rawText); } catch {
+  try { rawText = await readBoundedResponseText(response); json = safeParseJSON(rawText); } catch (error) {
+    if (error instanceof Error && error.message === 'Upstream response body is too large') throw error;
     if (!response.ok) throw new Error(`天翼云盘 API 请求失败 (${response.status})${rawText ? ': ' + rawText.slice(0, 200) : ''}`);
     return json;
   }
@@ -456,6 +575,7 @@ export async function tianyiListFiles(mount: StorageMount, folderId: string, lim
     const folders = (fileListAO.folderList || []) as Array<Record<string, unknown>>;
     const files = (fileListAO.fileList || []) as Array<Record<string, unknown>>;
     totalCount = Number(fileListAO.count || 0);
+    if (folders.length === 0 && files.length === 0) break;
 
     for (const folder of folders) {
       const folderName = String(folder.name || '');
@@ -480,7 +600,7 @@ export async function tianyiListFiles(mount: StorageMount, folderId: string, lim
     pageNum++;
 
     if (limit > 0 && collected >= needed) break;
-  } while ((pageNum - 1) * 60 < totalCount);
+  } while (pageNum <= TIANYI_MAX_LIST_PAGES && (pageNum - 1) * 60 < totalCount);
 
   return { objects, prefixes, total: totalCount };
 }
@@ -519,7 +639,7 @@ export async function tianyiResolvePath(mount: StorageMount, targetPath: string)
 
     let pageNum = 1;
     let found = false;
-    while (true) {
+    while (pageNum <= TIANYI_MAX_LIST_PAGES) {
       const result = await tianyiApiCall(mount, '/api/open/file/listFiles.action', {
         folderId: currentId,
         pageNum: String(pageNum),
@@ -528,6 +648,7 @@ export async function tianyiResolvePath(mount: StorageMount, targetPath: string)
       const fileListAO = (result.fileListAO || {}) as Record<string, unknown>;
       const folders = (fileListAO.folderList || []) as Array<Record<string, unknown>>;
       const files = (fileListAO.fileList || []) as Array<Record<string, unknown>>;
+      if (folders.length === 0 && files.length === 0) break;
 
       for (const f of folders) {
         mount._folderCache.set(`${currentId}::${String(f.name || '')}`, String(f.id || ''));
@@ -731,8 +852,8 @@ async function s3CopyObject(
     await response.body?.cancel().catch(() => {});
     return new Response(`Storage copy failed (${response.status})`, { status: 502 });
   }
-  const body = await response.text();
-  if (/<Error[\s>]/i.test(body)) return new Response('Storage copy failed', { status: 502 });
+  const body = await readBoundedResponseText(response);
+  if (/<(?:\w+:)?Error[\s>]/i.test(body)) return new Response('Storage copy failed', { status: 502 });
   return null;
 }
 
@@ -779,13 +900,38 @@ async function listR2Objects(mount: StorageMount, prefix: string, workerEnv?: Re
 
 // --- Storage Abstraction ---
 
-function decodeXml(value: string): string {
-  return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+const NAMED_XML_ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  amp: '&',
+};
+
+export function decodeXml(value: string): string {
+  return value.replace(
+    /<!\[CDATA\[([\s\S]*?)\]\]>|&#x([0-9a-f]+);|&#(\d+);|&(lt|gt|quot|apos|amp);/gi,
+    (match, cdata: string | undefined, hex: string | undefined, dec: string | undefined, named: string | undefined) => {
+      if (cdata !== undefined) return cdata;
+      if (hex !== undefined) {
+        const cp = Number.parseInt(hex, 16);
+        return Number.isSafeInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      if (dec !== undefined) {
+        const cp = Number.parseInt(dec, 10);
+        return Number.isSafeInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      return named ? (NAMED_XML_ENTITIES[named.toLowerCase()] ?? match) : match;
+    },
+  );
+}
+
+function xmlTagRegex(tagName: string, flags: string): RegExp {
+  return new RegExp(`<(?:[\\w-]+:)?${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[\\w-]+:)?${tagName}\\s*>`, flags);
+}
+
+function readXmlTag(block: string, tagName: string): string {
+  return decodeXml(block.match(xmlTagRegex(tagName, ''))?.[1] || '');
 }
 
 const S3_LIST_MAX_PAGES = 50;
@@ -817,27 +963,26 @@ export async function listObjects(mount: StorageMount, prefix: string, workerEnv
       throw new Error(`List storage failed (${response.status})`);
     }
 
-    const xml = await response.text();
+    const xml = await readBoundedResponseText(response);
     prefixes.push(
-      ...Array.from(xml.matchAll(/<CommonPrefixes>[\s\S]*?<Prefix>([\s\S]*?)<\/Prefix>[\s\S]*?<\/CommonPrefixes>/g))
-        .map(match => decodeXml(match[1] || '')),
+      ...Array.from(xml.matchAll(xmlTagRegex('CommonPrefixes', 'g')))
+        .map(match => readXmlTag(match[1] || '', 'Prefix')),
     );
     objects.push(
-      ...Array.from(xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g))
+      ...Array.from(xml.matchAll(xmlTagRegex('Contents', 'g')))
         .map((match): S3Object => {
           const block = match[1] || '';
           return {
-            key: decodeXml(block.match(/<Key>([\s\S]*?)<\/Key>/)?.[1] || ''),
-            size: Number(block.match(/<Size>([\s\S]*?)<\/Size>/)?.[1] || 0),
-            etag: decodeXml(block.match(/<ETag>([\s\S]*?)<\/ETag>/)?.[1] || ''),
-            lastModified: decodeXml(block.match(/<LastModified>([\s\S]*?)<\/LastModified>/)?.[1] || ''),
+            key: readXmlTag(block, 'Key'),
+            size: Number(readXmlTag(block, 'Size') || 0),
+            etag: readXmlTag(block, 'ETag'),
+            lastModified: readXmlTag(block, 'LastModified'),
           };
         }),
     );
 
-    const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
-    const nextTokenMatch = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
-    const nextToken = nextTokenMatch ? decodeXml(nextTokenMatch[1] || '').trim() : '';
+    const isTruncated = /<(?:[\w-]+:)?IsTruncated(?:\s[^>]*)?>\s*true\s*<\/(?:[\w-]+:)?IsTruncated\s*>/i.test(xml);
+    const nextToken = readXmlTag(xml, 'NextContinuationToken').trim();
     if (!isTruncated || !nextToken || nextToken === continuationToken) break;
     continuationToken = nextToken;
   }
@@ -1093,17 +1238,13 @@ function createS3Ops(mount: StorageMount): StorageOps {
         'delimiter': '/', 'list-type': '2', 'max-keys': '2', 'prefix': prefix,
       });
       if (!response.ok) return false;
-      const xml = await response.text();
-      if (xml.match(/<CommonPrefixes>/)) return false;
-      const contentMatches = Array.from(xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g));
+      const xml = await readBoundedResponseText(response);
+      if (/<(?:[\w-]+:)?CommonPrefixes(?:\s[^>]*)?>/.test(xml)) return false;
+      const contentMatches = Array.from(xml.matchAll(xmlTagRegex('Contents', 'g')));
       if (contentMatches.length === 0) return true;
-      const hasNonMarker = contentMatches.some(match => {
-        const block = match[1] || '';
-        const key = decodeXml(block.match(/<Key>([\s\S]*?)<\/Key>/)?.[1] || '');
-        return key !== prefix;
-      });
+      const hasNonMarker = contentMatches.some(match => readXmlTag(match[1] || '', 'Key') !== prefix);
       if (hasNonMarker) return false;
-      if (xml.includes('<IsTruncated>true</IsTruncated>')) return false;
+      if (/<(?:[\w-]+:)?IsTruncated(?:\s[^>]*)?>\s*true\s*<\/(?:[\w-]+:)?IsTruncated\s*>/i.test(xml)) return false;
       return true;
     },
   };
@@ -1122,6 +1263,28 @@ async function tianyiPollAndRename(
   if (resolved && !resolved.isFolder) await tianyiRenameFile(mount, resolved.id, destName);
 }
 
+async function fetchPublicDownload(downloadUrl: string): Promise<Response> {
+  let currentUrl = downloadUrl;
+  for (let hop = 0; hop <= MAX_DOWNLOAD_REDIRECTS; hop++) {
+    const parsed = isPublicHttpsUrl(currentUrl);
+    if (!parsed) {
+      throw new Error('天翼云盘下载链接不合法');
+    }
+    const response = await fetchWithTimeout(parsed.toString(), { redirect: 'manual' });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('Location');
+      await response.body?.cancel().catch(() => {});
+      if (!location || hop === MAX_DOWNLOAD_REDIRECTS) {
+        return new Response(`Download redirect failed (${response.status})`, { status: 502 });
+      }
+      currentUrl = new URL(location, parsed).toString();
+      continue;
+    }
+    return response;
+  }
+  return new Response('Download failed', { status: 502 });
+}
+
 function createTianyiOps(mount: StorageMount): StorageOps {
   return {
     async read(k, method, _workerEnv) {
@@ -1132,8 +1295,11 @@ function createTianyiOps(mount: StorageMount): StorageOps {
       if (method === 'HEAD') return new Response(null, { status: 200 });
       const downloadUrl = await tianyiGetDownloadUrl(mount, resolved.id);
       if (!downloadUrl) return new Response('Not Found', { status: 404 });
-      const downloadResp = await fetchWithTimeout(downloadUrl);
-      if (!downloadResp.ok) return new Response(`Download failed (${downloadResp.status})`, { status: 502 });
+      const downloadResp = await fetchPublicDownload(downloadUrl);
+      if (!downloadResp.ok) {
+        await downloadResp.body?.cancel().catch(() => {});
+        return new Response(`Download failed (${downloadResp.status})`, { status: 502 });
+      }
       return downloadResp;
     },
 
@@ -1148,12 +1314,42 @@ function createTianyiOps(mount: StorageMount): StorageOps {
       const form = new FormData();
       form.append('folderId', parent.id);
       if (body) {
-        const buf = await new Response(body).arrayBuffer();
-        form.append('file', new Blob([buf]), fileName);
+        if (body instanceof Blob) {
+          form.append('file', body, fileName);
+        } else if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+          const bytes = body instanceof ArrayBuffer ? body : body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength);
+          form.append('file', new Blob([bytes as ArrayBuffer]), fileName);
+        } else {
+          const buf = await new Response(body).arrayBuffer();
+          form.append('file', new Blob([buf]), fileName);
+        }
       }
       const uploadUrl = `${TIANYI_API_BASE}/api/open/file/uploadFile.action`;
-      const uploadResp = await fetchWithTimeout(uploadUrl, { method: 'POST', headers: { 'Cookie': cookie, 'Referer': 'https://cloud.189.cn/', 'User-Agent': TIANYI_UA }, body: form });
-      if (!uploadResp.ok) return new Response(`Upload failed (${uploadResp.status})`, { status: 502 });
+      const uploadResp = await fetchWithTimeout(uploadUrl, {
+        method: 'POST',
+        redirect: 'manual',
+        headers: { 'Cookie': cookie, 'Referer': 'https://cloud.189.cn/', 'User-Agent': TIANYI_UA },
+        body: form,
+      });
+      if (!uploadResp.ok) {
+        await uploadResp.body?.cancel().catch(() => {});
+        return new Response(`Upload failed (${uploadResp.status})`, { status: 502 });
+      }
+      const text = await readBoundedResponseText(uploadResp).catch(() => '');
+      if (text) {
+        try {
+          const json = safeParseJSON(text);
+          if (
+            json.errorCode
+            || (json.res_code !== undefined && json.res_code !== 0 && json.res_code !== '0')
+            || (json.code !== undefined && json.code !== 0 && json.code !== '0')
+          ) {
+            return new Response(`Upload failed (${String(json.res_message || json.message || json.errorCode || json.res_code || json.code)})`, { status: 502 });
+          }
+        } catch {
+          // Non-JSON success response; accept 2xx status.
+        }
+      }
       return new Response(null, { status: 201 });
     },
 

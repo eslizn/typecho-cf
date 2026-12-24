@@ -1,5 +1,6 @@
 import type { APIRoute } from 'astro';
 import { getDb, schema } from '@/db';
+import { getRequestCoreContextFromLocals } from '@/lib/context';
 import { loadOptions, computeUrls } from '@/lib/options';
 import { escapeXml } from '@/lib/escape';
 import { and, eq, isNull, lte, or, sql } from 'drizzle-orm';
@@ -7,9 +8,10 @@ import { env } from 'cloudflare:workers';
 
 const SITEMAP_SHARD_SIZE = 1000;
 
-export const GET: APIRoute = async () => {
-  const db = getDb(env.DB);
-  const options = await loadOptions(db);
+export const GET: APIRoute = async ({ locals }) => {
+  const core = getRequestCoreContextFromLocals(locals);
+  const db = core?.db ?? getDb(env.DB);
+  const options = core?.options ?? await loadOptions(db);
   const urls = computeUrls(options);
   const nowSec = Math.floor(Date.now() / 1000);
 

@@ -374,4 +374,30 @@ describe('POST /api/admin/comment-batch (delete-spam)', () => {
     expect(res.status).toBe(302);
     expect(res.headers.get('location')).toContain('manage-comments');
   });
+
+  it('delete-spam rejects invalid cid query values instead of deleting all spam', async () => {
+    const admin = await seedAdmin(testDb, { secret: TEST_SECRET, authCode: TEST_AUTH_CODE });
+    const cookie = await makeAuthCookie(testDb, admin.uid, TEST_AUTH_CODE, TEST_SECRET);
+    const post = await seedPost(testDb, 0);
+    await testDb.insert(schema.comments).values([
+      { cid: post.cid!, author: 'Spammer', text: 'spam', status: 'spam', type: 'comment', created: 1 },
+    ]);
+
+    for (const badCid of ['abc', '0', '-1']) {
+      const req = new Request(`https://example.com/api/admin/comment-batch?do=delete-spam&cid=${badCid}`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          cookie,
+          origin: 'https://example.com',
+        },
+        body: '',
+      });
+      const res = await POST({ request: req, locals: {}, url: new URL(req.url) } as any);
+      expect(res.status, `cid=${badCid}`).toBe(400);
+    }
+
+    const remaining = await testDb.select().from(schema.comments);
+    expect(remaining).toHaveLength(1);
+  });
 });

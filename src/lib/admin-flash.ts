@@ -2,13 +2,14 @@ import type { SiteOptions } from '@/lib/options';
 import { isRequestHttps, timeSafeEqual, validateAuthToken, getAuthCookies } from '@/lib/auth';
 import { getDb } from '@/db';
 import { env } from 'cloudflare:workers';
-import { safeAdminRedirectUrl } from '@/lib/admin-auth';
+import { getAuthenticatedAdminUid, safeAdminRedirectUrl } from '@/lib/admin-auth';
 import type { I18n, I18nMessage } from '@/lib/i18n';
 import { normalizeI18nMessage, resolveI18nMessage } from '@/lib/i18n';
 
 export const ADMIN_FLASH_COOKIE = '__typecho_admin_flash';
 const FLASH_TTL_SECONDS = 90;
 const MAX_MESSAGE_LENGTH = 500;
+const textEncoder = new TextEncoder();
 
 export type AdminFlashKind = 'error' | 'success';
 
@@ -25,7 +26,7 @@ interface AdminFlashPayload {
 }
 
 async function digest(value: string): Promise<string> {
-  const bytes = new TextEncoder().encode(value);
+  const bytes = textEncoder.encode(value);
   const hash = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -184,6 +185,8 @@ export function clearAdminFlash(request: Request): string {
 }
 
 export async function getAdminUserForFlash(request: Request, options: SiteOptions): Promise<number | null> {
+  const cachedUid = getAuthenticatedAdminUid(request);
+  if (cachedUid !== undefined) return cachedUid;
   const { token } = getAuthCookies(request.headers.get('cookie'));
   if (!token || !options.secret) return null;
   const auth = await validateAuthToken(token, options.secret, getDb(env.DB, 'first-primary'));

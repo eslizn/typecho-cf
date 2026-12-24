@@ -144,7 +144,7 @@ function stripWranglerPreamble(text) {
 
 /**
  * Parse the stable human-readable table emitted by `wrangler queues list`.
- * Wrangler 4.129.1 does not expose a JSON mode for this command, so parsing
+ * Wrangler 4.169.1 does not expose a JSON mode for this command, so parsing
  * is deliberately limited to the named `name` column and fails closed when
  * the output shape is unknown.
  */
@@ -233,6 +233,7 @@ export function runWrangler(args, { cwd = ROOT_DIR, capture = true } = {}) {
 
 export async function listExistingQueueNames({ runner, cwd, globalArgs }) {
   const names = new Set();
+  const seenPageSignatures = new Set();
   for (let page = 1; page <= MAX_QUEUE_LIST_PAGES; page += 1) {
     const args = ['queues', 'list', ...globalArgs, '--page', String(page)];
     const result = await runner(args, { cwd, capture: true });
@@ -242,8 +243,15 @@ export async function listExistingQueueNames({ runner, cwd, globalArgs }) {
     if (!parsed.recognized) {
       throw new Error('Unable to parse `wrangler queues list` output; deployment was stopped');
     }
-    for (const name of parsed.names) names.add(name);
     if (!parsed.hasRows) return names;
+    const signature = [...parsed.names].sort().join('\0');
+    if (seenPageSignatures.has(signature)) {
+      throw new Error(
+        `wrangler queues list returned a repeated page at page ${page}; deployment was stopped`,
+      );
+    }
+    seenPageSignatures.add(signature);
+    for (const name of parsed.names) names.add(name);
   }
   throw new Error(`Unable to finish listing Queues after ${MAX_QUEUE_LIST_PAGES} pages`);
 }

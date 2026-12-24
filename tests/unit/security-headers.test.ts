@@ -90,4 +90,25 @@ describe('applySecurityHeaders', () => {
     const csp = response.headers.get('Content-Security-Policy') || '';
     expect(csp).toContain('https://my-cdn.example');
   });
+
+  it('drops invalid CSP directive names and sources containing delimiters or control chars', () => {
+    const out = serializeCsp({
+      'default-src': ["'self'", 'https://ok.example', 'https://bad.example;script-src *', "a\nb"],
+      'bad;key': ["'none'"],
+    });
+    expect(out).toBe("default-src 'self' https://ok.example");
+  });
+
+  it('preserves mandatory directives when a plugin replaces the CSP object', async () => {
+    const { applyFilterSafely } = await import('@/lib/plugin');
+    (applyFilterSafely as any).mockImplementationOnce(async () => ({ 'img-src': ['https://cdn.example'] }));
+    const response = await applySecurityHeaders(new Response('ok'), {
+      request: new Request('https://example.com/'),
+    }, { activatedPlugins: new Set<string>() });
+    const csp = response.headers.get('Content-Security-Policy') || '';
+    expect(csp).toContain("img-src https://cdn.example");
+    expect(csp).toContain("frame-ancestors 'none'");
+    expect(csp).toContain("base-uri 'self'");
+    expect(csp).toContain("form-action 'self'");
+  });
 });

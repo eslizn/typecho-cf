@@ -108,4 +108,71 @@ describe('POST /api/install (G2-2)', () => {
     expect(response.status).toBe(302);
     expect(response.headers.get('Location')).toBe('/admin/login');
   });
+
+  it('rejects cross-origin install POSTs with 403', async () => {
+    installToken = 'real-token';
+    const req = new Request(`${SITE}/api/install`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        origin: 'https://evil.example',
+      },
+      body: new URLSearchParams({
+        installToken: 'real-token',
+        siteTitle: 'My Site',
+        userName: 'admin',
+        userPassword: 'strong-secret-123',
+        userMail: 'admin@example.com',
+      }).toString(),
+    });
+    expect((await POST({ request: req, locals: {} } as any)).status).toBe(403);
+  });
+
+  it('rate limits repeated invalid INSTALL_TOKEN attempts with 429', async () => {
+    const { resetSlidingWindow } = await import('@/lib/login-rate-limit');
+    resetSlidingWindow();
+    installToken = 'real-token';
+    const makeAttempt = () => new Request(`${SITE}/api/install`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'cf-connecting-ip': '198.51.100.77',
+      },
+      body: new URLSearchParams({
+        installToken: 'wrong-token',
+        siteTitle: 'My Site',
+        userName: 'admin',
+        userPassword: 'strong-secret-123',
+        userMail: 'admin@example.com',
+      }).toString(),
+    });
+    for (let i = 0; i < 10; i++) {
+      expect((await POST({ request: makeAttempt(), locals: {} } as any)).status).toBe(403);
+    }
+    const throttled = await POST({ request: makeAttempt(), locals: {} } as any);
+    expect(throttled.status).toBe(429);
+    expect(throttled.headers.get('Retry-After')).toBeTruthy();
+  });
+
+  it('returns 500 on transient DB errors instead of entering install flow', async () => {
+    installToken = 'real-token';
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const findFirstSpy = vi.spyOn(testDb.query.options, 'findFirst').mockRejectedValueOnce(new Error('D1 timeout'));
+    try {
+      const response = await POST({
+        request: buildRequest({
+          installToken: 'real-token',
+          siteTitle: 'My Site',
+          userName: 'admin',
+          userPassword: 'strong-secret-123',
+          userMail: 'admin@example.com',
+        }),
+        locals: {},
+      } as any);
+      expect(response.status).toBe(500);
+    } finally {
+      findFirstSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
 });

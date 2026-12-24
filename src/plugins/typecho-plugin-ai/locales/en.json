@@ -53,6 +53,9 @@
   "plugin.typecho-plugin-ai.error.model-unavailable": "Model {model} is unavailable at provider {name}.",
   "plugin.typecho-plugin-ai.error.context-window-invalid": "Context window must be a positive integer token count.",
   "plugin.typecho-plugin-ai.error.max-output-tokens-invalid": "Maximum output tokens must be a positive integer token count.",
+  "plugin.typecho-plugin-ai.config.streamInitialTimeoutSeconds.label": "Stream first-chunk timeout (seconds)",
+  "plugin.typecho-plugin-ai.config.streamInitialTimeoutSeconds.description": "Per-attempt timeout in seconds while waiting for upstream response headers or the first streaming chunk (1-120).",
+  "plugin.typecho-plugin-ai.error.stream-initial-timeout-invalid": "Stream first-chunk timeout must be an integer between 1 and 120 seconds.",
   "plugin.typecho-plugin-ai.error.validation-timeout": "Upstream model validation timed out.",
   "plugin.typecho-plugin-ai.error.validation-failed": "Upstream model validation failed."
 }

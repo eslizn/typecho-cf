@@ -13,6 +13,7 @@ import { doHook, parseActivatedPlugins, setActivatedPlugins, type HookContext } 
 import { getRequestCoreContextFromLocals } from '@/lib/context';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
 import { createRequestCapabilityRuntime } from '@/lib/request-capability';
+import { isSameOriginRequest } from '@/lib/admin-auth';
 
 /**
  * Logout — POST only to actually clear cookies. The CSRF risk of clearing
@@ -29,19 +30,8 @@ export const POST: APIRoute = async ({ request, locals }) => {
     options = await loadOptions(db);
   }
 
-  const allowedOrigins = new Set<string>([new URL(request.url).origin]);
-  if (options?.siteUrl) {
-    try { allowedOrigins.add(new URL(options.siteUrl).origin); } catch { /* ignore invalid siteUrl */ }
-  }
-  const source = request.headers.get('origin') || request.headers.get('referer');
-  if (source) {
-    try {
-      if (!allowedOrigins.has(new URL(source).origin)) {
-        return new Response(i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
-      }
-    } catch {
-      return new Response(i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
-    }
+  if (!isSameOriginRequest(request, options?.siteUrl || new URL(request.url).origin)) {
+    return new Response(i18n.t('core.error.forbidden', {}, 'Forbidden'), { status: 403 });
   }
 
   // Rotate authCode server-side so any stolen/copied session cookie is revoked

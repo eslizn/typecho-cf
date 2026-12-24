@@ -4,6 +4,7 @@ import { LOGIN_ERROR_FLASH_COOKIE, REGISTER_NOTICE_FLASH_COOKIE, clearFlashCooki
 import { applyFilterSafely } from '@/lib/plugin';
 import { safeAdminRedirectUrl } from '@/lib/admin-auth';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
+import { TablesMissingError } from '@/lib/isolate-boot';
 
 let options: any = { title: 'Blog', charset: 'UTF-8', lang: 'zh_CN', description: '' };
 let urls: any = { siteUrl: '' };
@@ -22,13 +23,17 @@ try {
     return Astro.redirect('/admin/');
   }
 
+  const hookOptions = { ...options, secret: undefined };
   [loginHeadHtml, loginFormHtml] = await Promise.all([
-    applyFilterSafely(ctx, 'admin:login:head', '', { options, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime }),
-    applyFilterSafely(ctx, 'admin:login:form', '', { options, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime }),
+    applyFilterSafely(ctx, 'admin:login:head', '', { options: hookOptions, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime }),
+    applyFilterSafely(ctx, 'admin:login:form', '', { options: hookOptions, i18n: ctx.i18n, capabilityRuntime: ctx.capabilityRuntime }),
   ]);
-} catch {
-  // DB not initialized - redirect to install
-  return Astro.redirect('/install');
+} catch (err) {
+  const message = err instanceof Error ? err.message : String(err ?? '');
+  if (err instanceof TablesMissingError || /no such table:\s*typecho_options/i.test(message)) {
+    return Astro.redirect('/install');
+  }
+  return new Response(i18n.t('core.error.serviceUnavailable', {}, 'Service unavailable'), { status: 500 });
 }
 
 const cookieHeader = Astro.request.headers.get('cookie');

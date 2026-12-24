@@ -19,6 +19,12 @@
       "license": "MIT",
       "tags": ["ai", "openai", "multimodal", "tools", "capability"],
       "config": {
+        "streamInitialTimeoutSeconds": {
+          "type": "text",
+          "label": "Stream first-chunk timeout (seconds)",
+          "default": "15",
+          "description": "Per-attempt timeout in seconds while waiting for upstream response headers or the first streaming chunk (1-120)."
+        },
         "http": {
           "type": "object",
           "label": "HTTP compatibility endpoint",

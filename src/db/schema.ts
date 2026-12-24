@@ -17,6 +17,9 @@ export const users = sqliteTable('typecho_users', {
 }, (table) => [
   uniqueIndex('typecho_users_name').on(table.name),
   uniqueIndex('typecho_users_mail').on(table.mail),
+  // Case-insensitive uniqueness matches comment impersonation protection;
+  // SQLite expression indexes must omit table prefixes.
+  uniqueIndex('typecho_users_screenName').on(sql`lower(\`screenName\`)`),
   // G4-1: scan-by-role for "list administrators" / permission counts.
   index('typecho_users_group').on(table.group),
 ]);

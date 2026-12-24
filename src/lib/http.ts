@@ -16,6 +16,7 @@ import type { I18n, I18nMessage } from '@/lib/i18n';
 import { normalizeI18nMessage, resolveI18nMessage } from '@/lib/i18n';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json' } as const;
+const MAX_I18N_PARAMS_HEADER_LENGTH = 1024;
 export type HttpMessage = string | I18nMessage;
 
 export function textError(status: number, message: HttpMessage, extraHeaders?: HeadersInit, i18n?: I18n): Response {
@@ -27,7 +28,10 @@ export function textError(status: number, message: HttpMessage, extraHeaders?: H
   if (descriptor) {
     headers.set('X-Typecho-I18n-Code', descriptor.key);
     if (descriptor.variables && Object.keys(descriptor.variables).length > 0) {
-      headers.set('X-Typecho-I18n-Params', JSON.stringify(descriptor.variables));
+      const serialized = JSON.stringify(descriptor.variables);
+      if (serialized.length <= MAX_I18N_PARAMS_HEADER_LENGTH) {
+        headers.set('X-Typecho-I18n-Params', serialized);
+      }
     }
   }
   return new Response(resolveI18nMessage(message, i18n), { status, headers });

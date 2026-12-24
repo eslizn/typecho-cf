@@ -39,7 +39,7 @@ export function getFlashCookieValue(cookieHeader: string | null, name: string, i
     try {
       const decoded = decodeURIComponent(rawValue.join('='));
       const descriptor = parseFlashDescriptor(decoded);
-      return descriptor ? resolveI18nMessage(descriptor, i18n) : decoded;
+      return descriptor ? resolveI18nMessage(descriptor, i18n) : decoded.slice(0, MAX_FLASH_LENGTH);
     } catch {
       return '';
     }

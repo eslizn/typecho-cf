@@ -37,7 +37,7 @@ Typecho-CF 的 AI 能力插件：把多个 OpenAI 兼容 Provider/模型收敛�
 - 配置的 `basePath` 本身及其所有子路径都由 AI 插件接管；目前只有上表两个成功接口，其他路径返回 OpenAI 风格 JSON 404，不会落到核心 HTML 404
 - 成功接口路径带尾斜杠仍不匹配；例如 `/v1/models/` 会由插件返回 `endpoint_not_found`
 - 中间件对携带 `Authorization` 的请求禁用边缘缓存（读与写都跳过），避免缓存绕过 Bearer 鉴权
-- capability 解析失败时返回 503：带 `Authorization` 的调用方会拿到具体原因（`unavailable` / `ambiguous` / `version-mismatch` / `factory-failed`），匿名探测只拿到笼统错误码；同时输出 `ai_http_capability_unavailable` 结构化日志
+- 请求在解析 capability 之前先完成 Bearer 鉴权与失败限流；未认证请求返回 401，已认证请求在 capability 不可用时返回 503 及具体原因（`unavailable` / `ambiguous` / `version-mismatch` / `factory-failed`），同时输出 `ai_http_capability_unavailable` 结构化日志
 
 ### 已知限制（有意为之）
 
@@ -71,4 +71,4 @@ service.generate(request, {
 
 流式 Chat 请求会尽量请求 OpenAI 兼容的 `stream_options.include_usage`。Provider 明确拒绝该选项时，AI 插件会移除该选项重试一次；即使没有精确 usage，正文流也会继续，并保留估算标记。
 
-上游请求等待响应头或流式首个 chunk 的单次尝试预算为 3 秒；发生超时、网络错误、429 或 5xx 时最多自动重试 3 次，并使用短暂退避。流式请求一旦已经向消费者交付 chunk，不再重试，以避免重复内容和重复计费。流开始后的持续生成仍受原有 120 秒总时限约束。
+上游请求等待响应头或流式首个 chunk 的单次尝试预算默认为 15 秒（可通过插件配置 `streamInitialTimeoutSeconds` 在 1–120 秒间调整）；发生超时、网络错误、429 或 5xx 时最多自动重试 3 次，并使用短暂退避。流式请求一旦已经向消费者交付 chunk，不再重试，以避免重复内容和重复计费。流开始后的持续生成以及非流式完整响应均受 120 秒总时限约束。

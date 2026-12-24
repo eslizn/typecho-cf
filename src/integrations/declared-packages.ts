@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 export interface DeclaredPackage {
   packageName: string;
@@ -105,10 +105,14 @@ export function discoverRuntimePackages(rootDir: string): RuntimePackage[] {
   return packages;
 }
 
+const discoveryCache = new Map<string, { packages: RuntimePackage[]; dependencies: RuntimePackageDependency[] }>();
+
 /** Resolve dependency declarations together with their package targets. */
 export function discoverRuntimePackageDependencies(
   rootDir: string,
 ): { packages: RuntimePackage[]; dependencies: RuntimePackageDependency[] } {
+  const cached = discoveryCache.get(rootDir);
+  if (cached) return cached;
   const packages = discoverRuntimePackages(rootDir);
   const byDirectory = new Map(packages.map(packageInfo => [packageInfo.packageDir, packageInfo]));
   const dependencies: RuntimePackageDependency[] = [];
@@ -126,7 +130,31 @@ export function discoverRuntimePackageDependencies(
     }
   }
 
-  return { packages, dependencies };
+  const result = { packages, dependencies };
+  discoveryCache.set(rootDir, result);
+  return result;
+}
+
+/** Validate a package-relative asset/entry path stays inside baseDir without absolute paths, backslashes, or .. segments. */
+export function resolveContainedPath(baseDir: string, rawRelativePath: string): string | null {
+  if (typeof rawRelativePath !== 'string') return null;
+  const trimmed = rawRelativePath.trim();
+  if (!trimmed || trimmed.includes('\\') || trimmed.includes('\0')) return null;
+  const normalized = trimmed.replace(/^(?:\.\/)+/, '');
+  if (!normalized || normalized.startsWith('/') || normalized.split('/').some(seg => seg === '..')) return null;
+  const resolvedBase = resolve(baseDir);
+  const resolvedTarget = resolve(resolvedBase, normalized);
+  const rel = relative(resolvedBase, resolvedTarget);
+  if (!rel || rel.startsWith('..') || rel.includes('\\') || isAbsolute(rel)) return null;
+  return resolvedTarget;
+}
+
+/** Validate a theme/plugin ID is safe as a single path segment under public/. */
+export function isSafeOutputId(id: string): boolean {
+  if (typeof id !== 'string') return false;
+  const trimmed = id.trim();
+  if (!trimmed || trimmed === '.' || trimmed === '..') return false;
+  return !/[/\\\0]/.test(trimmed) && !trimmed.includes('..');
 }
 
 function readPackageJson(path: string): Record<string, unknown> | null {
@@ -183,7 +211,7 @@ function resolvePackageDirectory(
 ): string | undefined {
   const candidates: string[] = [];
   if (specifier.startsWith('file:')) {
-    candidates.push(join(parentDir, specifier.slice('file:'.length)));
+    candidates.push(resolve(parentDir, specifier.slice('file:'.length)));
   } else {
     let current = parentDir;
     while (true) {

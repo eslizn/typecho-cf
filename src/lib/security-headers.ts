@@ -49,12 +49,36 @@ export function addCspSource(directives: CspDirectives, key: string, sources: st
   directives[key] = Array.from(existing);
 }
 
+const CSP_DIRECTIVE_NAME_RE = /^[a-z0-9-]+$/i;
+const CSP_INVALID_SOURCE_RE = /[;\r\n\s]/;
+const MANDATORY_CSP_DIRECTIVES = ['frame-ancestors', 'base-uri', 'form-action'] as const;
+
 export function serializeCsp(directives: CspDirectives): string {
   return Object.entries(directives)
-    .filter(([, srcs]) => Array.isArray(srcs) && srcs.length > 0)
-    .map(([key, srcs]) => `${key} ${srcs.filter((s): s is string => typeof s === 'string' && s.length > 0).join(' ')}`)
+    .filter(([key, srcs]) => CSP_DIRECTIVE_NAME_RE.test(key) && Array.isArray(srcs) && srcs.length > 0)
+    .map(([key, srcs]) => {
+      const validSources = srcs.filter(
+        (s): s is string => typeof s === 'string' && s.length > 0 && !CSP_INVALID_SOURCE_RE.test(s),
+      );
+      return validSources.length > 0 ? `${key} ${validSources.join(' ')}` : '';
+    })
     .filter((entry) => entry.includes(' '))
     .join('; ');
+}
+
+function ensureMandatoryDirectives(directives: CspDirectives): CspDirectives {
+  const defaults = defaultCspDirectives();
+  const merged: CspDirectives = { ...directives };
+  for (const key of MANDATORY_CSP_DIRECTIVES) {
+    const existing = merged[key];
+    const hasValid = Array.isArray(existing) && existing.some(
+      (s): s is string => typeof s === 'string' && s.length > 0 && !CSP_INVALID_SOURCE_RE.test(s),
+    );
+    if (!hasValid) {
+      merged[key] = defaults[key];
+    }
+  }
+  return merged;
 }
 
 export interface SecurityHeaderContext {
@@ -111,7 +135,7 @@ export async function applySecurityHeaders(
       } catch {
         // Plugin failures already logged by applyFilterSafely.
       }
-      cspString = serializeCsp(directives) || serializeCsp(defaultCspDirectives());
+      cspString = serializeCsp(ensureMandatoryDirectives(directives)) || serializeCsp(defaultCspDirectives());
     } else {
       cspString = serializeCsp(defaultCspDirectives());
     }

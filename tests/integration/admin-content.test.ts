@@ -948,4 +948,56 @@ describe('POST /api/admin/content', () => {
     expect(deleteRes.status).toBe(302);
     expect(await testDb.select().from(schema.fields).where(eq(schema.fields.cid, post.cid))).toHaveLength(0);
   });
+
+  it('does not fire post:afterPublish when a contributor submits a post for review', async () => {
+    const [contributor] = await testDb.insert(schema.users).values({
+      name: 'writer',
+      mail: 'writer@example.com',
+      password: 'unused',
+      authCode: 'writer-auth',
+      group: 'contributor',
+    }).returning();
+    const cookie = await makeAuthCookie(testDb, contributor.uid, 'writer-auth', TEST_SECRET);
+    mockDoHook.mockClear();
+
+    const req = await makeContentRequest({
+      do: 'create',
+      type: 'post',
+      title: 'Contributor Submission',
+      text: 'Needs review',
+      status: 'publish',
+    }, cookie);
+    const res = await POST({ request: req, locals: {} } as any);
+    expect(res.status).toBe(302);
+    expect(mockDoHook.mock.calls.map((call: any[]) => call[1])).toEqual(['post:afterSave']);
+    const saved = await testDb.query.contents.findFirst({ where: eq(schema.contents.title, 'Contributor Submission') });
+    expect(saved?.status).toBe('waiting');
+  });
+
+  it('chunks deletions cleanly when a post has 50 legacy revisions', async () => {
+    const [cat] = await testDb.insert(schema.metas).values({ name: 'RevCat', slug: 'revcat', type: 'category', count: 1 }).returning();
+    const [post] = await testDb.insert(schema.contents).values({
+      title: 'Many Revisions',
+      slug: 'many-revisions',
+      type: 'post',
+      status: 'publish',
+      authorId: 1,
+    }).returning();
+    await testDb.insert(schema.relationships).values({ cid: post.cid, mid: cat.mid });
+    await testDb.insert(schema.contents).values(
+      Array.from({ length: 50 }, (_, idx) => ({
+        title: `Rev ${idx}`,
+        slug: post.slug,
+        type: 'revision',
+        status: 'draft',
+        parent: post.cid,
+        authorId: 1,
+      })),
+    );
+    const cookie = await makeAuthCookie(testDb, 1, TEST_AUTH_CODE, TEST_SECRET);
+    const req = await makeContentRequest({ do: 'delete', cid: String(post.cid) }, cookie);
+    expect((await POST({ request: req, locals: {} } as any)).status).toBe(302);
+    expect(await testDb.select().from(schema.contents)).toHaveLength(0);
+    expect((await testDb.query.metas.findFirst({ where: eq(schema.metas.mid, cat.mid) }))?.count).toBe(0);
+  });
 });

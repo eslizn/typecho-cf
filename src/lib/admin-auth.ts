@@ -70,6 +70,12 @@ export function isSameOriginRequest(request: Request, siteUrl: string): boolean 
   return false;
 }
 
+const authenticatedAdminUids = new WeakMap<Request, number>();
+
+export function getAuthenticatedAdminUid(request: Request): number | undefined {
+  return authenticatedAdminUids.get(request);
+}
+
 export async function requireAdminAction(
   request: Request,
   requiredGroup: string,
@@ -102,6 +108,7 @@ export async function requireAdminAction(
   if (!auth) {
     return textError(401, i18nMessage('core.error.unauthorized', 'Unauthorized'), undefined, errorI18n);
   }
+  authenticatedAdminUids.set(request, auth.uid);
   if (!hasPermission(auth.user.group || 'visitor', requiredGroup)) {
     return textError(403, i18nMessage('core.error.forbidden', 'Forbidden'), undefined, errorI18n);
   }

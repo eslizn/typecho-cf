@@ -1,7 +1,8 @@
 import { sql } from 'drizzle-orm';
 import { schema, type Database } from '@/db';
 import { hasPermission } from '@/lib/auth';
-import { parseAttachmentMeta, type AttachmentMeta } from '@/lib/attachment';
+import { isSafeUploadObjectPath, parseAttachmentMeta, type AttachmentMeta } from '@/lib/attachment';
+import { invalidateSiteCache } from '@/lib/cache';
 import { doHook, type HookContext } from '@/lib/plugin';
 import type { SiteOptions } from '@/lib/options';
 
@@ -64,8 +65,14 @@ export async function deleteAttachments(
       continue;
     }
     const meta = parseAttachmentMeta(row.text);
-    const path = typeof meta.path === 'string' && meta.path.trim() ? meta.path : null;
-    if (!path) recordOrphanRisk(result, cid, 'metadata_path_missing');
+    const rawPath = typeof meta.path === 'string' && meta.path.trim() ? meta.path : null;
+    let path: string | null = rawPath;
+    if (!rawPath) {
+      recordOrphanRisk(result, cid, 'metadata_path_missing');
+    } else if (!isSafeUploadObjectPath(rawPath)) {
+      recordOrphanRisk(result, cid, 'metadata_path_invalid');
+      path = null;
+    }
     targets.push({ cid, meta, path });
   }
 
@@ -76,16 +83,19 @@ export async function deleteAttachments(
       const chunk = targetIds.slice(offset, offset + D1_IN_CHUNK_SIZE);
       const deleteList = sql.join(chunk.map(id => sql`${id}`), sql`, `);
       deleteStatements.push(
+        context.db.delete(schema.comments)
+          .where(sql`${schema.comments.cid} IN (${deleteList})`),
+        context.db.delete(schema.fields)
+          .where(sql`${schema.fields.cid} IN (${deleteList})`),
+        context.db.delete(schema.relationships)
+          .where(sql`${schema.relationships.cid} IN (${deleteList})`),
         context.db.delete(schema.contents)
-          .where(sql`${schema.contents.cid} IN (${deleteList})`),
+          .where(sql`${schema.contents.cid} IN (${deleteList}) AND ${schema.contents.type} = 'attachment'`),
       );
     }
-    if (deleteStatements.length === 1) {
-      await deleteStatements[0];
-    } else {
-      await context.db.batch(deleteStatements as [any, ...any[]]);
-    }
+    await context.db.batch(deleteStatements as [any, ...any[]]);
     result.deleted.push(...targetIds);
+    await invalidateSiteCache(context.db);
   }
 
   // External side effects (R2 object removal and plugin hooks) run only after
@@ -119,7 +129,7 @@ export async function deleteAttachments(
 function recordOrphanRisk(
   result: AttachmentDeletionResult,
   cid: number,
-  reason: 'metadata_path_missing' | 'r2_delete_failed',
+  reason: 'metadata_path_missing' | 'metadata_path_invalid' | 'r2_delete_failed',
   error?: unknown,
 ): void {
   if (!result.orphanRisk.includes(cid)) result.orphanRisk.push(cid);

@@ -1,15 +1,29 @@
 import type { APIRoute } from 'astro';
 import { getFromR2 } from '@/lib/upload';
+import { isValidUploadRelativePath } from '@/lib/attachment';
 import { applySecurityHeaders } from '@/lib/security-headers';
 import { getRequestCoreContextFromLocals } from '@/lib/context';
 import { createCoreRequestI18n } from '@/lib/i18n-runtime';
 import { env } from 'cloudflare:workers';
 
+function forceSvgAttachmentDisposition(raw: string | undefined): string {
+  if (!raw) return 'attachment';
+  const trimmed = raw.trim();
+  if (/^attachment(?:\s*;|$)/i.test(trimmed)) return trimmed;
+  // Extract a safe filename parameter from legacy inline disposition if present.
+  const filenameMatch = trimmed.match(/;\s*(filename\*?\s*=\s*(?:"[^"\\\r\n]*"|[^\s;,\r\n]+))/i);
+  return filenameMatch ? `attachment; ${filenameMatch[1]}` : 'attachment';
+}
+
 export const GET: APIRoute = async ({ params, locals, request }) => {
-  const path = `usr/uploads/${params.path}`;
+  const relativePath = params.path || '';
+  const i18n = getRequestCoreContextFromLocals(locals)?.i18n ?? createCoreRequestI18n(request).i18n;
+  if (!isValidUploadRelativePath(relativePath)) {
+    return new Response(i18n.t('core.error.notFound', {}, 'Not Found'), { status: 404 });
+  }
+  const path = `usr/uploads/${relativePath}`;
   const bucket = env.BUCKET;
   const cache = caches.default;
-  const i18n = getRequestCoreContextFromLocals(locals)?.i18n ?? createCoreRequestI18n(request).i18n;
 
   try {
     // Cache API entries are local to a PoP, so deleting one cache key from an
@@ -48,9 +62,10 @@ export const GET: APIRoute = async ({ params, locals, request }) => {
     // G5-6: SVGs may contain inline scripts. Even though the upload
     // pipeline already pins Content-Disposition: attachment for them,
     // we re-pin here in case the bucket has older entries created
-    // before the SVG hardening landed (including parameterized MIME values).
+    // before the SVG hardening landed (including parameterized MIME values
+    // or legacy `inline` dispositions).
     if (baseMime === 'image/svg+xml') {
-      headers.set('Content-Disposition', object.httpMetadata?.contentDisposition || 'attachment');
+      headers.set('Content-Disposition', forceSvgAttachmentDisposition(object.httpMetadata?.contentDisposition));
     } else if (object.httpMetadata?.contentDisposition) {
       headers.set('Content-Disposition', object.httpMetadata.contentDisposition);
     }

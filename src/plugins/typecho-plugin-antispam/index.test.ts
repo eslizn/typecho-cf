@@ -64,6 +64,7 @@ describe('typecho-plugin-antispam', () => {
     expect([...hooks.keys()].sort()).toEqual([
       'comment:beforeSave',
       'frontend:footer',
+      'plugin:config:beforeSave',
       'request:route',
     ]);
     const resolver = hooks.getRouteResolver();
@@ -352,5 +353,61 @@ describe('typecho-plugin-antispam', () => {
     });
 
     expect(result).toBe('');
+  });
+
+  it('rejects time tokens with non-hex timestamp suffixes', async () => {
+    const hooks = collectHooks();
+    const handler = hooks.get('comment:beforeSave')!;
+    const valid = await generateValidToken('test-site-secret-key');
+    const [tsHex, sig] = valid.split(':');
+    const formData = new FormData();
+    formData.set(TOKEN_FIELD, `${tsHex}xyz:${sig}`);
+
+    const result = await handler({}, {
+      options: options({ timeCheck: true, honeypot: false, linkCheck: false, minTime: 0, mode: 'discard' }),
+      formData,
+      request: new Request('https://blog.example.com/post'),
+    });
+
+    expect(result._rejected).toBeTruthy();
+  });
+
+  it('uses requestSubmit with re-entrancy guard in the client token loader', () => {
+    const hooks = collectHooks();
+    const handler = hooks.get('frontend:footer')!;
+
+    const html = handler('', {
+      options: { ...options({ honeypot: false, timeCheck: true }), secret: 'test-secret' },
+      pageContext: { hasComments: true },
+    });
+
+    expect(html).toContain('form.requestSubmit()');
+    expect(html).toContain('submitting');
+  });
+
+  it('validates minTime and maxTime bounds in plugin:config:beforeSave', () => {
+    const hooks = collectHooks();
+    const beforeSave = hooks.get('plugin:config:beforeSave')!;
+
+    const inverted = beforeSave({ success: true }, {
+      pluginId: 'typecho-plugin-antispam',
+      settings: { minTime: '100', maxTime: '50' },
+    });
+    expect(inverted.success).toBe(false);
+
+    const nonInteger = beforeSave({ success: true }, {
+      pluginId: 'typecho-plugin-antispam',
+      settings: { minTime: '1.5', maxTime: '60' },
+    });
+    expect(nonInteger.success).toBe(false);
+
+    const ok = beforeSave({ success: true }, {
+      pluginId: 'typecho-plugin-antispam',
+      settings: { minTime: '0', maxTime: '120' },
+    });
+    expect(ok).toEqual({
+      success: true,
+      settings: { minTime: '0', maxTime: '120' },
+    });
   });
 });

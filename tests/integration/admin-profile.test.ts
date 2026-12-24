@@ -207,4 +207,27 @@ describe('POST /api/admin/profile', () => {
     const res = await POST({ request: req, locals: {} } as any);
     expect(res.status).toBe(400);
   });
+
+  it('rejects case-insensitive duplicate screenName and invalidates site cache on public update', async () => {
+    const { eq } = await import('drizzle-orm');
+    await testDb.insert(schema.users).values({
+      name: 'other', mail: 'other@example.com', screenName: 'TakenNick', group: 'subscriber', authCode: 'other-code',
+    });
+    const cookie = await makeAuthCookie(testDb, 1, AUTH_CODE, SECRET);
+    const conflictReq = new Request('https://example.com/api/admin/profile', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie, origin: 'https://example.com' },
+      body: new URLSearchParams({ mail: 'admin@example.com', screenName: 'takennick' }).toString(),
+    });
+    expect((await POST({ request: conflictReq, locals: {} } as any)).status).toBe(409);
+
+    const okReq = new Request('https://example.com/api/admin/profile', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie, origin: 'https://example.com' },
+      body: new URLSearchParams({ mail: 'admin@example.com', screenName: 'FreshNick' }).toString(),
+    });
+    expect((await POST({ request: okReq, locals: {} } as any)).status).toBe(302);
+    const cacheVersion = await testDb.query.options.findFirst({ where: eq(schema.options.name, 'cacheVersion') });
+    expect(Number(cacheVersion?.value)).toBeGreaterThanOrEqual(1);
+  });
 });

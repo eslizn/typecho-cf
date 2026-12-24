@@ -1,5 +1,6 @@
 import type { APIRoute } from 'astro';
 import { getDb, schema } from '@/db';
+import { getRequestCoreContextFromLocals } from '@/lib/context';
 import { loadOptions, computeUrls } from '@/lib/options';
 import { buildPermalink } from '@/lib/content';
 import { permalinkCategorySql } from '@/lib/permalink-category';
@@ -13,15 +14,16 @@ interface SitemapCursor {
   cid: number;
 }
 
-export const GET: APIRoute = async ({ params, url }) => {
+export const GET: APIRoute = async ({ params, url, locals }) => {
   const part = parsePart(params.part);
   const cursor = parseCursor(url.searchParams.get('cursor'));
   if (!part || (part > 1 && !cursor) || (url.searchParams.has('cursor') && !cursor)) {
     return new Response('Not Found', { status: 404 });
   }
 
-  const db = getDb(env.DB);
-  const options = await loadOptions(db);
+  const core = getRequestCoreContextFromLocals(locals);
+  const db = core?.db ?? getDb(env.DB);
+  const options = core?.options ?? await loadOptions(db);
   const urls = computeUrls(options);
   const nowSec = Math.floor(Date.now() / 1000);
   const conditions = [publicContentFilter(nowSec)];

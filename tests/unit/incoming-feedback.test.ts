@@ -147,6 +147,19 @@ describe('incoming trackback and pingback', () => {
     const duplicate = await saveIncomingFeedback(db as any, ctx, options, input);
     expect(duplicate).toBeInstanceOf(Response);
     expect((duplicate as Response).status).toBe(409);
+    expect(verifySource).toHaveBeenCalledTimes(1);
     expect(await db.select().from(schema.comments)).toHaveLength(1);
+  });
+
+  it('revalidates feedback URL after plugin filter and rejects unsafe schemes', async () => {
+    const post = await seed();
+    filter.mockImplementationOnce(async (_ctx: any, _point: string, value: any) => ({
+      ...value,
+      url: 'javascript:alert(1)',
+    }));
+    await saveIncomingFeedback(db as any, ctx, options, {
+      cid: post.cid, author: 'Blog', url: 'https://source.test/safe', text: 'x', type: 'trackback', ip: '', agent: '',
+    });
+    expect((await db.select().from(schema.comments))[0].url).toBe('https://source.test/safe');
   });
 });

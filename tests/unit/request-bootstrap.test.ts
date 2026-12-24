@@ -138,3 +138,52 @@ describe('mergeVary()', () => {
       .toBe('Accept, Cookie, Accept-Encoding');
   });
 });
+
+describe('plugin route snapshot caching and monotonicity', () => {
+  it('caches matching snapshots and prevents stale non-authoritative refreshes from overwriting newer claims', async () => {
+    const {
+      isPluginRoute,
+      markPluginRouteResolverReady,
+      registerPluginRouteResolver,
+      resetPluginRouteRegistry,
+      resolvePluginRoutesSnapshot,
+    } = await import('@/lib/plugin-routes');
+    resetPluginRouteRegistry();
+    const resolver = vi.fn(({ config }: { config: Readonly<Record<string, unknown>> }) => [
+      { path: String(config.path), match: 'prefix' as const },
+    ]);
+    registerPluginRouteResolver('owner', resolver);
+    markPluginRouteResolverReady('owner');
+
+    try {
+      const first = resolvePluginRoutesSnapshot(
+        new Set(['owner']),
+        () => ({ path: '/v2' }),
+        { version: 2, authoritative: true, cacheKey: '1:2:owner' },
+      );
+      expect(isPluginRoute('/v2/file', first.claims)).toBe(true);
+      expect(isPluginRoute('/v2/file')).toBe(true);
+      expect(resolver).toHaveBeenCalledTimes(1);
+
+      const cached = resolvePluginRoutesSnapshot(
+        new Set(['owner']),
+        () => ({ path: '/should-not-read' }),
+        { version: 2, authoritative: false, cacheKey: '1:2:owner' },
+      );
+      expect(cached.claims).toBe(first.claims);
+      expect(resolver).toHaveBeenCalledTimes(1);
+
+      const stale = resolvePluginRoutesSnapshot(
+        new Set(['owner']),
+        () => ({ path: '/v1' }),
+        { version: 1, authoritative: false, cacheKey: '0:1:owner' },
+      );
+      expect(isPluginRoute('/v1/file', stale.claims)).toBe(true);
+      // Module-level claims stay at authoritative version 2.
+      expect(isPluginRoute('/v2/file')).toBe(true);
+      expect(isPluginRoute('/v1/file')).toBe(false);
+    } finally {
+      resetPluginRouteRegistry();
+    }
+  });
+});

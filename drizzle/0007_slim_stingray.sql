@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX `typecho_users_screenName` ON `typecho_users` (lower(`screenName`));

@@ -56,12 +56,59 @@ export type TaskQueueDashboardState =
 
 const MAX_VALID_DATE_MS = 8_640_000_000_000_000;
 
+function isNullableFiniteNumber(value: unknown): boolean {
+  return value === null || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function isNullableString(value: unknown): boolean {
+  return value === null || typeof value === 'string';
+}
+
+function isQueueMetricsSnapshot(value: unknown): value is QueueMetricsSnapshot {
+  if (value === null) return true;
+  if (typeof value !== 'object') return false;
+  const item = value as Partial<QueueMetricsSnapshot>;
+  return isNullableFiniteNumber(item.backlogCount)
+    && isNullableFiniteNumber(item.backlogBytes)
+    && isNullableFiniteNumber(item.oldestMessageTimestampMs);
+}
+
+function isQueueSettingsSnapshot(value: unknown): value is QueueSettingsSnapshot {
+  if (value === null) return true;
+  if (typeof value !== 'object') return false;
+  const item = value as Partial<QueueSettingsSnapshot>;
+  return isNullableFiniteNumber(item.deliveryDelaySeconds)
+    && (item.deliveryPaused === null || typeof item.deliveryPaused === 'boolean')
+    && isNullableFiniteNumber(item.retentionPeriodSeconds);
+}
+
+function isQueueConsumerSnapshot(value: unknown): value is QueueConsumerSnapshot {
+  if (value === null || typeof value !== 'object') return false;
+  const item = value as Partial<QueueConsumerSnapshot>;
+  return isNullableString(item.consumerId)
+    && (item.type === 'worker' || item.type === 'http_pull' || item.type === 'unknown')
+    && isNullableString(item.queueName)
+    && isNullableString(item.scriptName)
+    && isNullableFiniteNumber(item.batchSize)
+    && (item.maxConcurrency === 'automatic' || isNullableFiniteNumber(item.maxConcurrency))
+    && isNullableFiniteNumber(item.maxRetries)
+    && isNullableFiniteNumber(item.maxWaitTimeMs)
+    && isNullableFiniteNumber(item.retryDelaySeconds)
+    && isNullableFiniteNumber(item.visibilityTimeoutMs);
+}
+
 function isQueueResourceSnapshot(value: unknown): value is QueueResourceSnapshot {
   if (value === null || typeof value !== 'object') return false;
-  const item = value as { key?: unknown; name?: unknown; consumers?: unknown };
+  const item = value as Partial<QueueResourceSnapshot>;
   return typeof item.key === 'string'
     && typeof item.name === 'string'
-    && Array.isArray(item.consumers);
+    && isNullableString(item.queueId)
+    && isQueueMetricsSnapshot(item.metrics)
+    && (item.metricsSource === 'binding' || item.metricsSource === 'api' || item.metricsSource === 'unavailable')
+    && isQueueSettingsSnapshot(item.settings)
+    && typeof item.apiResourceFound === 'boolean'
+    && Array.isArray(item.consumers)
+    && item.consumers.every(isQueueConsumerSnapshot);
 }
 
 function isQueueDashboardSnapshot(value: unknown): value is QueueDashboardSnapshot {
@@ -124,7 +171,10 @@ export async function readTaskQueueDashboard(
   if (resolved.reason === 'ambiguous' || resolved.reason === 'version-mismatch') {
     return { state: resolved.reason, snapshot: null };
   }
-  if (resolved.reason === 'factory-failed' || defaultProvider.initializationFailed) {
+  if (resolved.reason === 'factory-failed') {
+    return { state: 'initialization-failed', snapshot: null };
+  }
+  if (defaultProvider.initializationFailed && !resolved.candidates?.length) {
     return { state: 'initialization-failed', snapshot: null };
   }
   if (defaultProvider.requested || resolved.candidates?.length) {

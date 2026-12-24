@@ -13,6 +13,7 @@
  */
 
 import { schema, type Database } from '@/db';
+import { REGISTER_RATE_LIMIT } from '@/lib/constants';
 import { and, eq, lt, sql } from 'drizzle-orm';
 
 type LoginRateLimitDatabase = Pick<Database, 'query' | 'insert' | 'delete'>;
@@ -33,6 +34,9 @@ export const DEFAULT_LOGIN_RATE_LIMIT: LoginRateLimitConfig = {
   maxFailures: 5,
   banSeconds: 900,
 };
+
+const AUTO_PURGE_INTERVAL_MS = 10 * 60_000;
+let lastAutoPurgeAt = 0;
 
 /**
  * Read login rate-limit configuration from the merged options object.
@@ -58,9 +62,9 @@ export function readLoginRateLimitConfig(options: Record<string, unknown>): Logi
 }
 
 /**
- * Returns the lock expiry in milliseconds, or 0 if not locked. If the ban
- * has already expired we opportunistically delete the row to keep the
- * table small under long-running attacks.
+ * Returns the lock expiry in milliseconds, or 0 if not locked. Expired bans
+ * are intentionally left in place so ongoing sliding-window attempts keep
+ * accumulating; out-of-band cleanup runs via `purgeExpiredLoginFailures`.
  */
 export async function loginLockedUntil(
   db: LoginRateLimitDatabase,
@@ -72,8 +76,6 @@ export async function loginLockedUntil(
   const row = await db.query.loginFailures.findFirst({ where: eq(schema.loginFailures.ip, ip) });
   if (!row) return 0;
   if (row.bannedUntil > now) return row.bannedUntil;
-  // Ban expired or never set — treat as unlocked. We do NOT delete the
-  // row here so an ongoing sliding-window attack keeps accumulating.
   return 0;
 }
 
@@ -82,6 +84,7 @@ export async function recordLoginFailure(
   ip: string,
   config: LoginRateLimitConfig,
   now = Date.now(),
+  executionContext?: { waitUntil(promise: Promise<unknown>): void } | null,
 ): Promise<void> {
   if (!config.enabled || !ip) return;
   const windowMs = config.windowSeconds * 1000;
@@ -113,6 +116,22 @@ export async function recordLoginFailure(
         end`,
       },
     });
+
+  // Throttled best-effort cleanup (at most once per 10 minutes per isolate)
+  // so typecho_login_failures stays bounded even if Cron is not enabled.
+  if (
+    typeof (db as { delete?: unknown }).delete === 'function'
+    && (lastAutoPurgeAt === 0 || now - lastAutoPurgeAt >= AUTO_PURGE_INTERVAL_MS)
+  ) {
+    lastAutoPurgeAt = now;
+    const retentionSeconds = Math.max(config.windowSeconds, REGISTER_RATE_LIMIT.windowSeconds);
+    const cleanup = purgeExpiredLoginFailures(db, retentionSeconds, now).catch(() => undefined);
+    if (executionContext?.waitUntil) {
+      executionContext.waitUntil(cleanup);
+    } else {
+      void cleanup;
+    }
+  }
 }
 
 export async function clearLoginFailures(db: LoginRateLimitDatabase, ip: string): Promise<void> {
@@ -122,12 +141,11 @@ export async function clearLoginFailures(db: LoginRateLimitDatabase, ip: string)
 
 /**
  * Delete rows whose window and ban have both expired. Callers can invoke
- * this from a scheduled job — never inline on the request path.
+ * this from a scheduled job or throttled background task.
  *
- * Pass `windowSeconds` (from the current LoginRateLimitConfig) to also
- * clean up rows whose sliding window has aged out even though a ban was
- * never issued. Without this, an IP that got 1 failure and then vanished
- * leaves a permanent row.
+ * Pass `windowSeconds` (taking the max of login and registration windows)
+ * to also clean up rows whose sliding window has aged out even though a ban
+ * was never issued.
  */
 export async function purgeExpiredLoginFailures(
   db: LoginRateLimitDatabase,
@@ -153,6 +171,7 @@ export async function purgeExpiredLoginFailures(
 
 interface SlidingWindowState {
   count: number;
+  maxRequests: number;
   windowStartedAt: number;
   expiresAt: number;
 }
@@ -163,6 +182,29 @@ const slidingWindows = new Map<string, SlidingWindowState>();
 export interface SlidingWindowConfig {
   windowSeconds: number;
   maxRequests: number;
+}
+
+function evictSlidingWindows(now: number): void {
+  if (slidingWindows.size <= SLIDING_WINDOW_MAX_KEYS) return;
+  for (const [entryKey, entry] of slidingWindows) {
+    if (entry.expiresAt <= now) {
+      slidingWindows.delete(entryKey);
+    }
+  }
+  if (slidingWindows.size <= SLIDING_WINDOW_MAX_KEYS) return;
+  // Prefer evicting unblocked entries first so a flood of new keys cannot
+  // displace active bans before their window expires.
+  for (const [entryKey, entry] of slidingWindows) {
+    if (slidingWindows.size <= SLIDING_WINDOW_MAX_KEYS) break;
+    if (entry.count < entry.maxRequests) {
+      slidingWindows.delete(entryKey);
+    }
+  }
+  while (slidingWindows.size > SLIDING_WINDOW_MAX_KEYS) {
+    const oldestKey = slidingWindows.keys().next().value;
+    if (oldestKey === undefined) break;
+    slidingWindows.delete(oldestKey);
+  }
 }
 
 /**
@@ -178,24 +220,19 @@ export function trackSlidingWindow(
 ): boolean {
   const windowMs = config.windowSeconds * 1000;
   const state = slidingWindows.get(key);
-  if (!state || now - state.windowStartedAt > windowMs) {
+  if (!state || now - state.windowStartedAt >= windowMs) {
     // Refresh insertion order so eviction drops oldest entries first.
     slidingWindows.delete(key);
-    slidingWindows.set(key, { count: 1, windowStartedAt: now, expiresAt: now + windowMs });
-    if (slidingWindows.size > SLIDING_WINDOW_MAX_KEYS) {
-      for (const [entryKey, entry] of slidingWindows) {
-        if (entry.expiresAt <= now) {
-          slidingWindows.delete(entryKey);
-        }
-      }
-      while (slidingWindows.size > SLIDING_WINDOW_MAX_KEYS) {
-        const oldestKey = slidingWindows.keys().next().value;
-        if (oldestKey === undefined) break;
-        slidingWindows.delete(oldestKey);
-      }
-    }
+    slidingWindows.set(key, {
+      count: 1,
+      maxRequests: config.maxRequests,
+      windowStartedAt: now,
+      expiresAt: now + windowMs,
+    });
+    evictSlidingWindows(now);
     return true;
   }
+  state.maxRequests = config.maxRequests;
   if (state.count >= config.maxRequests) return false;
   state.count += 1;
   return true;
@@ -204,4 +241,5 @@ export function trackSlidingWindow(
 /** For tests only. */
 export function resetSlidingWindow(): void {
   slidingWindows.clear();
+  lastAutoPurgeAt = 0;
 }
